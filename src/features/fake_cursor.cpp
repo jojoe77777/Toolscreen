@@ -59,6 +59,17 @@ struct CursorPixelStoreStateGuard {
     CursorPixelStoreStateGuard(const CursorPixelStoreStateGuard&) = delete;
     CursorPixelStoreStateGuard& operator=(const CursorPixelStoreStateGuard&) = delete;
 };
+
+// Cursors also load between frames, when the game expects its own texture to stay bound.
+struct CursorTextureBindingGuard {
+    GLint boundTexture = 0;
+
+    CursorTextureBindingGuard() { glGetIntegerv(GL_TEXTURE_BINDING_2D, &boundTexture); }
+    ~CursorTextureBindingGuard() { BindTextureDirect(GL_TEXTURE_2D, static_cast<GLuint>(boundTexture)); }
+
+    CursorTextureBindingGuard(const CursorTextureBindingGuard&) = delete;
+    CursorTextureBindingGuard& operator=(const CursorTextureBindingGuard&) = delete;
+};
 } // namespace
 
 struct CursorDef {
@@ -105,29 +116,32 @@ static void ScanCursorDefinitionsLocked() {
         }
 
         std::filesystem::path cursorsPath = std::filesystem::path(toolscreenPath) / "cursors";
-        LogCategory("cursor_textures", "[CursorTextures] Scanning for custom cursors at: " + cursorsPath.string());
+        const std::string cursorsPathUtf8 = WideToUtf8(cursorsPath.wstring());
+        LogCategory("cursor_textures", "[CursorTextures] Scanning for custom cursors at: " + cursorsPathUtf8);
 
         if (!std::filesystem::exists(cursorsPath)) {
-            LogCategory("cursor_textures", "[CursorTextures] Custom cursors folder does not exist: " + cursorsPath.string());
+            LogCategory("cursor_textures", "[CursorTextures] Custom cursors folder does not exist: " + cursorsPathUtf8);
             LogCategory("cursor_textures", "[CursorTextures] To add custom cursors, create this folder and add .cur or .ico files");
         } else if (!std::filesystem::is_directory(cursorsPath)) {
-            LogCategory("cursor_textures", "[CursorTextures] ERROR: Cursors path exists but is not a directory: " + cursorsPath.string());
+            LogCategory("cursor_textures", "[CursorTextures] ERROR: Cursors path exists but is not a directory: " + cursorsPathUtf8);
         } else {
             int customCursorsFound = 0;
             int filesSkipped = 0;
             for (const auto& entry : std::filesystem::directory_iterator(cursorsPath)) {
-                if (entry.is_regular_file()) {
-                    auto ext = entry.path().extension().string();
-                    std::transform(ext.begin(), ext.end(), ext.begin(), ::tolower);
+                std::error_code fileError; // One unreadable file must not hide the others
+                if (entry.is_regular_file(fileError)) {
+                    std::wstring ext = entry.path().extension().wstring();
+                    std::transform(ext.begin(), ext.end(), ext.begin(), ::towlower);
 
-                    if (ext == ".cur" || ext == ".ico") {
-                        std::string filename = entry.path().filename().stem().string();
+                    if (ext == L".cur" || ext == L".ico") {
+                        std::string filename = WideToUtf8(entry.path().stem().wstring());
                         std::wstring filepath = entry.path().wstring();
 
-                        UINT loadType = (ext == ".ico") ? IMAGE_ICON : IMAGE_CURSOR;
+                        UINT loadType = (ext == L".ico") ? IMAGE_ICON : IMAGE_CURSOR;
 
                         AVAILABLE_CURSORS.push_back({ filename, filepath, loadType });
-                        LogCategory("cursor_textures", "[CursorTextures] Found custom cursor: " + filename + " (" + ext + ")");
+                        LogCategory("cursor_textures",
+                                    "[CursorTextures] Found custom cursor: " + filename + " (" + WideToUtf8(ext) + ")");
                         customCursorsFound++;
                     } else {
                         filesSkipped++;
@@ -138,8 +152,8 @@ static void ScanCursorDefinitionsLocked() {
                                                std::to_string(filesSkipped) + " non-cursor file(s)");
         }
     } catch (const std::filesystem::filesystem_error& e) {
-        LogCategory("cursor_textures", "[CursorTextures] ERROR: Filesystem error scanning cursors folder: " + std::string(e.what()));
-        LogCategory("cursor_textures", "[CursorTextures] Error code: " + std::to_string(e.code().value()) + " - " + e.code().message());
+        LogCategory("cursor_textures", "[CursorTextures] ERROR: Filesystem error scanning cursors folder: " +
+                                           std::to_string(e.code().value()) + " - " + WindowsErrorText(e.code().value()));
     } catch (const std::exception& e) {
         LogCategory("cursor_textures", "[CursorTextures] ERROR: Exception scanning cursors folder: " + std::string(e.what()));
     } catch (...) { LogCategory("cursor_textures", "[CursorTextures] ERROR: Unknown exception scanning cursors folder"); }
@@ -443,8 +457,10 @@ static bool LoadSingleCursor(const std::wstring& path, UINT loadType, int size, 
     const bool createOpenGLTexture =
         GetRenderBackend() != RenderBackend::Vulkan;
     std::optional<CursorPixelStoreStateGuard> pixelStoreGuard;
+    std::optional<CursorTextureBindingGuard> textureBindingGuard;
     if (createOpenGLTexture) {
         pixelStoreGuard.emplace();
+        textureBindingGuard.emplace();
         glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
         glPixelStorei(GL_UNPACK_SKIP_PIXELS, 0);
         glPixelStorei(GL_UNPACK_SKIP_ROWS, 0);

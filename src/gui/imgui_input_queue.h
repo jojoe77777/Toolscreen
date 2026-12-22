@@ -14,6 +14,7 @@
 extern std::atomic<bool> g_imguiWantCaptureMouse;
 extern std::atomic<bool> g_imguiWantCaptureKeyboard;
 extern std::atomic<bool> g_imguiAnyItemActive;
+extern std::atomic<bool> g_imguiWantTextInput;
 
 // Enqueue relevant Win32 messages for ImGui.
 bool ImGuiInputQueue_EnqueueWin32Message(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam);
@@ -21,6 +22,10 @@ bool ImGuiInputQueue_EnqueueWin32Message(HWND hWnd, UINT msg, WPARAM wParam, LPA
 void ImGuiInputQueue_EnqueueFocus(bool focused);
 
 void ImGuiInputQueue_Clear();
+
+// Makes the next drain forget every key and button ImGui still holds, whose release it will not get once the GUI is closed.
+// Also clears the published capture state. Safe to call from any thread.
+void ImGuiInputQueue_RequestReset();
 
 void ImGuiInputQueue_ResetMouseCapture(HWND hWnd);
 

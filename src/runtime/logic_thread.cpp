@@ -15,7 +15,7 @@
 bool PublishConfigSnapshotIfUnchanged(const std::shared_ptr<const Config>& expectedSnapshot, const Config& config);
 
 std::atomic<bool> g_logicThreadRunning{ false };
-static std::thread g_logicThread;
+static std::thread& g_logicThread = *new std::thread; // never destroyed, see g_monitorThread
 static std::atomic<bool> g_logicThreadShouldStop{ false };
 
 extern std::atomic<bool> g_graphicsHookDetected;
@@ -620,7 +620,6 @@ static void LogicThreadFunc() {
     const auto tickInterval = std::chrono::milliseconds(16);
 
     while (!g_logicThreadShouldStop.load()) {
-        PROFILE_SCOPE_CAT("Logic Thread Tick", "Logic Thread");
         auto tickStart = std::chrono::steady_clock::now();
 
         if (g_isShuttingDown.load()) {
@@ -633,15 +632,18 @@ static void LogicThreadFunc() {
             continue;
         }
 
-        UpdateCachedScreenMetrics();
-        UpdateCachedViewportMode();
-        UpdateActiveMirrorConfigs();
-        PollObsGraphicsHook();
-        CheckWorldExitReset();
-        CheckWindowsMouseSpeedChange();
-        ProcessPendingModeSwitch();
-        CheckGameStateReset();
-        CheckAutoBorderless();
+        {
+            PROFILE_SCOPE_CAT("Logic Thread Tick", "Logic Thread");
+            UpdateCachedScreenMetrics();
+            UpdateCachedViewportMode();
+            UpdateActiveMirrorConfigs();
+            PollObsGraphicsHook();
+            CheckWorldExitReset();
+            CheckWindowsMouseSpeedChange();
+            ProcessPendingModeSwitch();
+            CheckGameStateReset();
+            CheckAutoBorderless();
+        }
 
         auto tickEnd = std::chrono::steady_clock::now();
         auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(tickEnd - tickStart);

@@ -1,7 +1,6 @@
 #include "input_hook.h"
 
 #include "features/fake_cursor.h"
-#include "features/virtual_camera.h"
 #include "common/mode_dimensions.h"
 #include "gui/gui.h"
 #include "gui/imgui_cache.h"
@@ -63,9 +62,6 @@ extern std::unordered_map<std::string, std::chrono::steady_clock::time_point> g_
 extern std::mutex g_hotkeyTimestampsMutex;
 extern std::unordered_set<DWORD> g_hotkeyMainKeys;
 extern std::mutex g_hotkeyMainKeysMutex;
-extern std::set<std::string> g_triggerOnReleasePending;
-extern std::set<std::string> g_triggerOnReleaseInvalidated;
-extern std::mutex g_triggerOnReleaseMutex;
 
 extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM lParam);
 static size_t s_bestMatchKeyCount = 0;
@@ -79,6 +75,9 @@ static std::atomic<HHOOK> s_lowLevelKeyboardHook{ NULL };
 static std::mutex s_lowLevelKeyboardHookMutex;
 static std::atomic<bool> s_vulkanGuiHotkeyPending{ false };
 static std::atomic<bool> s_vulkanGuiHotkeyMainDown{ false };
+// On Vulkan both the frame poll and the window procedure see a GUI hotkey press. These tell one what the other handled.
+static std::atomic<bool> s_guiHotkeyHandledByWindow{ false };
+static std::atomic<DWORD> s_guiHotkeyPolledTick{ 0 };
 static std::atomic<bool> s_deferredFocusRegainWmSizePending{ false };
 static constexpr UINT_PTR kToolscreenLocalKeyRepeatTimerId = 0x2A51;
 static constexpr UINT_PTR kToolscreenShiftHotkeyPollTimerId = 0x2A52;
@@ -112,6 +111,8 @@ struct LowLevelSuppressedKeyState {
     DWORD rawVk = 0;
     UINT scanCodeWithFlags = 0;
     bool isSystemKey = false;
+    bool outputsModifier = false; // Its rebind presses another modifier in its place.
+    bool countsForHotkeys = true; // KeyRebind::sourceCountsForHotkeys of its rebind.
 };
 
 // Minecraft's Vulkan window path can leave ordinary WM_KEY* messages queued behind
@@ -181,28 +182,43 @@ struct ShiftHotkeyPollState {
 static ShiftHotkeyPollState s_shiftHotkeyPollState;
 struct ActiveHoldHotkeyState {
     std::string hotkeyId;
-    std::vector<DWORD> keys;
-    DWORD mainKey = 0;
-    bool blockKey = false;
+    std::vector<DWORD> keys; // The physical keys that keep the hold active.
 };
 static std::optional<ActiveHoldHotkeyState> s_activeHoldHotkey;
-// How a press-triggered hotkey handled each key-down, so the key-up is not blocked when its key-down reached the game.
-enum class HotkeyKeyDownDisposition : uint8_t { None = 0, Forwarded, Blocked };
-static HotkeyKeyDownDisposition s_hotkeyKeyDownDispositions[256] = {};
+// What the first key-down of each held key or mouse button did. Its auto-repeats and its key-up follow this record, so
+// the game never gets half of a press when modifiers, the game state or the config change in between.
+enum class HotkeyKeyDownDisposition : uint8_t {
+    None = 0,  // No hotkey took it: the rebinds and the game get it as usual.
+    Forwarded, // A hotkey took it and the game got the raw key.
+    Blocked,   // A hotkey or a window overlay took it and the game did not see it.
+};
+static HotkeyKeyDownDisposition s_hotkeyPressDispositions[256];
 
-static void SetHotkeyKeyDownDisposition(DWORD vk, HotkeyKeyDownDisposition disposition) {
-    if (vk < 256) { s_hotkeyKeyDownDispositions[vk] = disposition; }
+static HotkeyKeyDownDisposition GetHotkeyPressDisposition(DWORD vk) {
+    return vk < 256 ? s_hotkeyPressDispositions[vk] : HotkeyKeyDownDisposition::None;
 }
 
-static HotkeyKeyDownDisposition TakeHotkeyKeyDownDisposition(DWORD vk) {
-    if (vk >= 256) { return HotkeyKeyDownDisposition::None; }
-    const HotkeyKeyDownDisposition disposition = s_hotkeyKeyDownDispositions[vk];
-    s_hotkeyKeyDownDispositions[vk] = HotkeyKeyDownDisposition::None;
-    return disposition;
+static void SetHotkeyPressDisposition(DWORD vk, HotkeyKeyDownDisposition disposition) {
+    if (vk < 256) { s_hotkeyPressDispositions[vk] = disposition; }
 }
 
-static void ResetHotkeyKeyDownDispositions() {
-    for (auto& disposition : s_hotkeyKeyDownDispositions) { disposition = HotkeyKeyDownDisposition::None; }
+static void MarkHotkeyPressBlocked(DWORD vk) { SetHotkeyPressDisposition(vk, HotkeyKeyDownDisposition::Blocked); }
+
+// A trigger-on-release key combo whose keys went down. The release decides which hotkey fires, by the game state and the
+// exclusions at that time.
+struct ArmedReleaseHotkey {
+    DWORD vk = 0;
+    size_t hotkeyIndex = 0; // In Config::hotkeys.
+    std::string hotkeyId;
+    bool cancelOnAnyKey = false; // HotkeyConfig::cancelReleaseOnAnyKey
+    bool cancelable = false;
+    bool canceled = false;
+};
+static std::vector<ArmedReleaseHotkey> s_armedReleaseHotkeys;
+
+static void ResetHotkeyPressRecords() {
+    std::fill(std::begin(s_hotkeyPressDispositions), std::end(s_hotkeyPressDispositions), HotkeyKeyDownDisposition::None);
+    s_armedReleaseHotkeys.clear();
 }
 static std::unordered_map<uint64_t, UINT> s_activeSyntheticRebindOutputsBySource;
 static std::unordered_map<UINT, size_t> s_activeSyntheticRebindOutputRefCounts;
@@ -214,12 +230,23 @@ struct HeldRebindOutput {
     bool altContext = false;
     // Non-zero when the rebind output is a mouse button (VK_LBUTTON..VK_XBUTTON2) rather than a key.
     DWORD mouseButtonVk = 0;
+    // Non-zero when the mouse button was queued as an SDL event for this SDL window instead of sent as a message.
+    uint32_t sdlWindowId = 0;
 };
 static std::unordered_map<DWORD, HeldRebindOutput> s_heldShiftRebindOutputs;
 static std::mutex s_heldShiftRebindOutputsMutex;
 
 static std::unordered_map<uint64_t, HeldRebindOutput> s_heldKeyRebindOutputs;
+// The rebind each held source was pressed with. Its repeats and key-up use this one, even if the cursor state picks
+// another rebind (or none) by then. Also guarded by s_heldKeyRebindOutputsMutex.
+struct HeldKeyRebind {
+    KeyRebind rebind;
+    bool outputReleased = false; // ReleaseRebindOutputs ran during the hold.
+};
+static std::unordered_map<uint64_t, HeldKeyRebind> s_heldKeyRebinds;
 static std::mutex s_heldKeyRebindOutputsMutex;
+// Bit per SDL button whose physical press was hidden from the game. SDL reports the release even so.
+static std::atomic<uint32_t> s_hiddenSdlMouseButtons{ 0 };
 
 #ifdef TOOLSCREEN_GUI_INTEGRATION_TESTS
 struct SyntheticRebindKeyEventForTest {
@@ -242,13 +269,19 @@ static bool ReleaseTrackedSyntheticRebindOutputHold(uint64_t sourceId);
 static void ReleaseAllTrackedSyntheticRebindOutputHolds();
 static void TrackHeldShiftRebindOutput(DWORD sourceVk, const HeldRebindOutput& out);
 static void UntrackHeldShiftRebindOutput(DWORD sourceVk);
-static void ReconcileHeldShiftRebindOutputs(HWND hWnd);
+static void ReconcileHeldShiftRebindOutputs(HWND hWnd, DWORD releasedVk);
 static void ReleaseAllHeldShiftRebindOutputs(HWND hWnd);
-static void TrackHeldKeyRebindOutput(uint64_t sourceId, const HeldRebindOutput& out);
+static void TrackHeldKeyRebindOutput(HWND hWnd, uint64_t sourceId, const HeldRebindOutput& out, bool isAutoRepeat);
 static bool ReleaseTrackedHeldKeyRebindOutput(HWND hWnd, uint64_t sourceId, LRESULT& outResult);
 static void ReleaseAllHeldKeyRebindOutputs(HWND hWnd);
+static std::optional<HeldKeyRebind> FindHeldKeyRebind(uint64_t sourceId, bool take);
 static UINT GetScanCodeWithExtendedFlagFromLParam(LPARAM lParam);
 static bool IsNonCharKeyVk(DWORD vk);
+static DWORD GetInputEventTime();
+static WPARAM ApplyGameMouseKeyFlags(UINT uMsg, WPARAM wParam);
+static void HideSdlMousePressFromGame(DWORD buttonVk);
+static bool CanHideRebindSourceMouseButton(const Config& cfg, DWORD buttonVk);
+static void ForgetHiddenSdlMousePresses();
 static bool IsLocalRepeatDebugEnabled();
 static const char* GetLocalRepeatMessageName(UINT uMsg);
 static std::string FormatLocalKeyRepeatStateForDebug(const LocalKeyRepeatState& state);
@@ -271,14 +304,24 @@ static std::shared_ptr<const Config> GetInputConfigSnapshotCachedForThread() {
     return cachedSnapshot;
 }
 
-static bool MatchesConfiguredGameStateCondition(const std::vector<std::string>& configuredStates, const std::string& gameState) {
+static bool MatchesConfiguredGameStateCondition(const HotkeyConditions& conditions, const std::string& gameState) {
+    const std::vector<std::string>& configuredStates = conditions.gameState;
     if (configuredStates.empty()) {
         return true;
     }
 
-    const bool cursorVisible = IsCursorVisible();
+    const bool cursorVisible = IsGameCursorFree();
+    const bool ignoreGameStates = conditions.ignoreStatesWithoutSource && !g_isStateOutputAvailable.load(std::memory_order_acquire);
     for (const std::string& configuredState : configuredStates) {
         if (configuredState == gameState) {
+            return true;
+        }
+        if (configuredState == "generating" && g_isModernLoadingScreen.load(std::memory_order_acquire)) {
+            return true;
+        }
+        // Without a game state source nobody can tell these states apart, so they do not restrict the hotkey (the
+        // Hotkeys tab says so). The cursor states below are read from the system and still apply.
+        if (ignoreGameStates && configuredState != "any,cursor_free" && configuredState != "any,cursor_grabbed") {
             return true;
         }
         if (configuredState == "any,cursor_free" && cursorVisible) {
@@ -578,7 +621,7 @@ static bool IsLowLevelHotkeyKeyDown(DWORD key) {
         }
     }
 
-    return (GetAsyncKeyState(static_cast<int>(key)) & 0x8000) != 0;
+    return (GetLogicalAsyncKeyState(key) & 0x8000) != 0;
 }
 
 static bool DoesLowLevelHotkeyChordMatch(const std::vector<DWORD>& keys, DWORD incomingVk) {
@@ -600,6 +643,30 @@ static bool DoesLowLevelHotkeyChordMatch(const std::vector<DWORD>& keys, DWORD i
         }
     }
     return true;
+}
+
+bool IsLongerHotkeyThanGuiHotkeyHeld(const Config& cfg) {
+    const std::vector<DWORD>& guiKeys = cfg.guiHotkey;
+    if (guiKeys.empty()) return false;
+
+    const auto isHeld = [&](const std::vector<DWORD>& keys) {
+        return keys.size() > guiKeys.size() && keys.back() == guiKeys.back() &&
+               std::all_of(keys.begin(), keys.end() - 1, [](DWORD key) {
+                   return key == 0 || IsLowLevelHotkeyKeyDown(key) || (GetLogicalAsyncKeyState(key) & 0x8000) != 0;
+               });
+    };
+    if (isHeld(cfg.borderlessHotkey) || isHeld(cfg.imageOverlaysHotkey) || isHeld(cfg.windowOverlaysHotkey) ||
+        isHeld(cfg.ninjabrainOverlayHotkey) || isHeld(cfg.keyRebinds.toggleHotkey)) {
+        return true;
+    }
+    for (const auto& hotkey : cfg.hotkeys) {
+        if (isHeld(hotkey.keys)) return true;
+        for (const auto& alt : hotkey.altSecondaryModes) {
+            if (isHeld(alt.keys)) return true;
+        }
+    }
+    return std::any_of(cfg.sensitivityHotkeys.begin(), cfg.sensitivityHotkeys.end(),
+                       [&](const auto& hotkey) { return isHeld(hotkey.keys); });
 }
 
 static DWORD ConsumePendingLowLevelExactModifierKeyup(DWORD trackedVk) {
@@ -781,7 +848,29 @@ class ScopedExactKeyboardMessageState {
     bool owned_ = false;
 };
 
+static void ForgetHeldKeyRebinds() {
+    std::lock_guard<std::mutex> lock(s_heldKeyRebindOutputsMutex);
+    s_heldKeyRebinds.clear();
+}
+
+// The key last pressed for each scan code (plus 0x100 if extended), or 0 if its characters come from elsewhere. WM_CHAR
+// only carries the scan code. Window thread only.
+static std::array<DWORD, 512> s_pressedVkByScanCode{};
+
+static size_t GetScanCodeIndex(LPARAM lParam) { return static_cast<size_t>((lParam >> 16) & 0x1FF); }
+
+static void RecordPressedVkForChars(UINT uMsg, WPARAM wParam, LPARAM lParam) {
+    if (uMsg != WM_KEYDOWN && uMsg != WM_SYSKEYDOWN) return;
+    const DWORD vk = static_cast<DWORD>(wParam);
+    s_pressedVkByScanCode[GetScanCodeIndex(lParam)] = (vk == VK_PROCESSKEY || vk == VK_PACKET) ? 0 : vk;
+}
+
+static DWORD GetPressedVkForChar(LPARAM lParam) {
+    return (lParam & 0x00FF0000) != 0 ? s_pressedVkByScanCode[GetScanCodeIndex(lParam)] : 0;
+}
+
 static void ResetExactKeyboardMessageState() {
+    s_pressedVkByScanCode.fill(0);
     s_exactKeyboardKeysDown.clear();
     s_exactKeyboardMessageStateStack.clear();
     s_unreboundKeyDownVks.clear();
@@ -814,62 +903,33 @@ static bool MatchesRebindSourceKey(DWORD incomingVk, DWORD incomingRawVk, DWORD 
     return MatchesConfiguredInputKeyEvent(incomingVk, incomingRawVk, fromKey);
 }
 
-static bool AreConfiguredKeysCurrentlyDown(const std::vector<DWORD>& keys) {
-    if (keys.empty()) return false;
-
-    for (DWORD key : keys) {
-        if (key == 0 || !IsConfiguredInputKeyDown(key)) {
-            return false;
-        }
-    }
-
-    return true;
-}
-
-static void ActivateHoldHotkeyState(const std::vector<DWORD>& keys, const std::string& hotkeyId, bool blockKey) {
+static void ActivateHoldHotkeyState(const std::vector<DWORD>& keys, const std::string& hotkeyId) {
     if (keys.empty() || hotkeyId.empty()) return;
 
-    s_activeHoldHotkey = ActiveHoldHotkeyState{ hotkeyId, keys, keys.back(), blockKey };
+    s_activeHoldHotkey = ActiveHoldHotkeyState{ hotkeyId, keys };
 }
 
-static bool TryHandleBrokenHoldHotkey(HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM lParam, DWORD vkCode, DWORD rawVkCode,
-                                      DWORD rebindTargetVk, bool isKeyDown, const Config& cfg, bool enableHotkeyDebug,
-                                      InputHandlerResult& outResult) {
-    outResult = { false, 0 };
-
-    if (!s_activeHoldHotkey.has_value()) {
-        return false;
-    }
-
-    const ActiveHoldHotkeyState activeHold = *s_activeHoldHotkey;
-    if (AreConfiguredKeysCurrentlyDown(activeHold.keys)) {
-        return false;
-    }
-
+static void EndHoldHotkey(const Config& cfg, bool enableHotkeyDebug) {
     if (enableHotkeyDebug) {
-        Log("[Hotkey] HOLD RELEASE (state): " + activeHold.hotkeyId + " -> " + cfg.defaultMode);
+        Log("[Hotkey] HOLD RELEASE: " + s_activeHoldHotkey->hotkeyId + " -> " + cfg.defaultMode);
     }
 
     s_activeHoldHotkey.reset();
     if (!cfg.defaultMode.empty()) {
         SwitchToMode(cfg.defaultMode, "hotkey (hold release)");
     }
+}
 
-    const bool releasedByMainKey = !isKeyDown &&
-                                   (MatchesConfiguredInputKeyEvent(vkCode, rawVkCode, activeHold.mainKey) ||
-                                    (rebindTargetVk != 0 &&
-                                     MatchesConfiguredInputKeyEvent(rebindTargetVk, rebindTargetVk, activeHold.mainKey)));
-    if (!releasedByMainKey) {
-        return true;
+// Ends the active hold hotkey once one of its keys is up. releasedVk is the key this event releases, or 0.
+static void ReleaseBrokenHoldHotkey(DWORD releasedVk, const Config& cfg, bool enableHotkeyDebug) {
+    if (!s_activeHoldHotkey.has_value()) return;
+
+    const ActiveHoldHotkeyState activeHold = *s_activeHoldHotkey;
+    if (std::all_of(activeHold.keys.begin(), activeHold.keys.end(), [&](DWORD key) { return IsHotkeyKeyHeld(key, releasedVk); })) {
+        return;
     }
 
-    if (activeHold.blockKey) {
-        outResult = { true, 0 };
-    } else {
-        outResult = { true, CallWindowProc(g_originalWndProc, hWnd, uMsg, wParam, lParam) };
-    }
-
-    return true;
+    EndHoldHotkey(cfg, enableHotkeyDebug);
 }
 
 static bool IsModifierVk(DWORD vk) {
@@ -994,7 +1054,14 @@ static bool IsPhysicalShiftKeyDown(DWORD vk) {
     }
 #endif
 
-    return (GetAsyncKeyState(static_cast<int>(vk)) & 0x8000) != 0 || IsKeyCurrentlyLowLevelSuppressed(vk);
+    return (GetLogicalAsyncKeyState(vk) & 0x8000) != 0 || IsKeyCurrentlyLowLevelSuppressed(vk);
+}
+
+// The key-up of a hold hotkey released in another window never arrives here, and GetKeyState can still report it down.
+static void ReleaseHoldHotkeyLetGoInBackground(const Config& cfg) {
+    if (s_activeHoldHotkey && !std::all_of(s_activeHoldHotkey->keys.begin(), s_activeHoldHotkey->keys.end(), IsPhysicalShiftKeyDown)) {
+        EndHoldHotkey(cfg, cfg.debug.showHotkeyDebug);
+    }
 }
 
 static bool IsAltCurrentlyDown() {
@@ -1187,6 +1254,8 @@ static void QueueDeferredFocusRegainWmSize(HWND hWnd) {
     }
 }
 
+bool IsSdlGameSizingWindow();
+
 static void SyncWindowMetricsFromMessage(HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM lParam) {
     constexpr int kInactiveTransientClientMin = 32;
     constexpr int kFullscreenTolPx = 1;
@@ -1272,7 +1341,9 @@ static void SyncWindowMetricsFromMessage(HWND hWnd, UINT uMsg, WPARAM wParam, LP
                 const int monitorH = haveMonitorRect ? (monitorRect.bottom - monitorRect.top) : 0;
                 const bool previousSizeFilledMonitor = haveMonitorRect && prevW >= (monitorW - kFullscreenTolPx) && prevH >= (monitorH - kFullscreenTolPx);
                 const bool currentSizeIsWindowed = haveMonitorRect && (clientW < (monitorW - kFullscreenTolPx) || clientH < (monitorH - kFullscreenTolPx));
-                if (g_config.restoreWindowedModeOnFullscreenExit && previousSizeFilledMonitor && currentSizeIsWindowed) {
+                // Minecraft 26.x gives the window its previous size and position back by itself.
+                if (g_config.restoreWindowedModeOnFullscreenExit && previousSizeFilledMonitor && currentSizeIsWindowed &&
+                    !IsSdlGameSizingWindow()) {
                     if (CenterWindowedRestoreOnCurrentMonitor(hWnd, "input_hook:fullscreen_exit_restore")) { return; }
                 }
 
@@ -1280,16 +1351,6 @@ static void SyncWindowMetricsFromMessage(HWND hWnd, UINT uMsg, WPARAM wParam, LP
                 if (clientSizeChanged) { ResizePerf::Trigger("resize"); }
                 UpdateCachedWindowMetricsFromSize(clientW, clientH);
             }
-        }
-
-        if (clientSizeChanged) {
-            // Record pending resize for debounced virtual camera update
-            int vcClientW = 0, vcClientH = 0;
-            if (TryGetClientSize(hWnd, vcClientW, vcClientH)) {
-                OnGameWindowResized(static_cast<uint32_t>(vcClientW), static_cast<uint32_t>(vcClientH));
-            }
-        } else {
-            // No-op: resize tracking removed
         }
     }
 
@@ -1341,7 +1402,7 @@ InputHandlerResult HandleWindowValidation(HWND hWnd, UINT uMsg, WPARAM wParam, L
     return { false, 0 };
 }
 
-static UINT GetToolscreenIsInstalledMessageId() {
+UINT GetToolscreenIsInstalledMessageId() {
     static const UINT s_msg = RegisterWindowMessageA("Toolscreen_IsInstalled");
     return s_msg;
 }
@@ -1466,6 +1527,14 @@ static std::string CurrentGameStateForCursor() {
     return GetPublishedGameState();
 }
 
+static bool IsCursorHiddenBySdlGame() {
+    static const auto cursorVisible = [] {
+        const HMODULE sdl = GetModuleHandleW(L"SDL3.dll");
+        return sdl ? reinterpret_cast<bool (*)()>(GetProcAddress(sdl, "SDL_CursorVisible")) : nullptr;
+    }();
+    return cursorVisible && !cursorVisible();
+}
+
 InputHandlerResult HandleSetCursor(HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM lParam, const std::string& gameState) {
     if (uMsg != WM_SETCURSOR) { return { false, 0 }; }
     PROFILE_SCOPE("HandleSetCursor");
@@ -1487,6 +1556,9 @@ InputHandlerResult HandleSetCursor(HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM l
         SetCursor(NULL);
         return { true, true };
     }
+
+    // Minecraft 26.4 hides the cursor in menus after keyboard navigation. SDL keeps it hidden.
+    if (!g_showGui.load() && IsCursorHiddenBySdlGame()) { return { false, 0 }; }
 
     if (isModern) { EnsureSystemCursorVisible(); }
 
@@ -1534,6 +1606,8 @@ InputHandlerResult HandleImGuiInput(HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM 
 
 static InputHandlerResult ApplySettingsGuiToggle(HWND hWnd, bool isEscape) {
     if (isEscape && !g_showGui.load()) { return { false, 0 }; }
+    // The keys pressed for a new hotkey or rebind can contain the GUI hotkey.
+    if (!isEscape && g_showGui.load() && (IsHotkeyBindingActive() || IsRebindCaptureActive())) { return { false, 0 }; }
 
     const auto now = std::chrono::steady_clock::now();
     const int64_t nowMs =
@@ -1564,10 +1638,11 @@ static InputHandlerResult ApplySettingsGuiToggle(HWND hWnd, bool isEscape) {
         CloseSettingsGuiWindow();
     } else if (!isEscape) {
         g_showGui = true;
-        ReleaseActiveLowLevelRebindKeys(hWnd);
+        ReleaseRebindOutputs(hWnd);
         InvalidateImGuiCache();
         const bool wasCursorVisible = IsCursorVisible();
-        g_wasCursorVisible = wasCursorVisible;
+        // Closing the settings confines a grabbed cursor, but not one that a menu of the game hides.
+        g_wasCursorVisible = IsGameCursorFree();
         g_forceVisibleCursorWhileGuiOpen.store(
             false, std::memory_order_release);
         g_guiNeedsRecenter = true;
@@ -1599,12 +1674,22 @@ static InputHandlerResult ApplySettingsGuiToggle(HWND hWnd, bool isEscape) {
 }
 
 void ToggleSettingsGuiFromRenderer(HWND hWnd) {
+    s_guiHotkeyPolledTick.store(GetTickCount(), std::memory_order_release);
     (void)ApplySettingsGuiToggle(hWnd, false);
 }
 
 bool ConsumeVulkanGuiHotkeyPress() {
     return s_vulkanGuiHotkeyPending.exchange(
         false, std::memory_order_acq_rel);
+}
+
+bool ConsumeGuiHotkeyHandledByWindow() { return s_guiHotkeyHandledByWindow.exchange(false, std::memory_order_acq_rel); }
+
+// Whether the renderer's poll already toggled the GUI for a press made at eventTime. Vulkan can deliver it much later.
+static bool ConsumePolledGuiHotkeyPress(DWORD eventTime) {
+    const DWORD polledTick = s_guiHotkeyPolledTick.exchange(0, std::memory_order_acq_rel);
+    constexpr DWORD kMaxDelayMs = 10000;
+    return polledTick != 0 && static_cast<DWORD>(polledTick - eventTime) <= kMaxDelayMs;
 }
 
 InputHandlerResult HandleGuiToggle(HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM lParam) {
@@ -1623,7 +1708,7 @@ InputHandlerResult HandleGuiToggle(HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM l
 
     ScopedExactKeyboardMessageState scopedKeyboardMessageState(uMsg, wParam, lParam);
 
-    const bool isAutoRepeatKeyDown = IsTrackedExactAutoRepeatKeyDown(uMsg, wParam, lParam);
+    if (IsTrackedExactAutoRepeatKeyDown(uMsg, wParam, lParam)) { return { false, 0 }; }
 
     DWORD vkCode = 0;
     bool isEscape = false;
@@ -1656,8 +1741,13 @@ InputHandlerResult HandleGuiToggle(HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM l
     const bool hotkeyMatched = isEscape || CheckHotkeyMatch(g_config.guiHotkey, vkCode, {}, false, s_bestMatchKeyCount);
     if (!hotkeyMatched) { return { false, 0 }; }
 
-    if (!isEscape && ShouldMaskWindowsKeyForHotkey(g_config.guiHotkey, true, isAutoRepeatKeyDown)) {
+    if (!isEscape && ShouldMaskWindowsKeyForHotkey(g_config.guiHotkey, true, false)) {
         (void)SendMenuMaskKeyTap();
+    }
+
+    if (!isEscape && ConsumePolledGuiHotkeyPress(GetInputEventTime())) {
+        MarkHotkeyPressBlocked(vkCode);
+        return { true, 1 };
     }
 
     if (g_showGui.load(std::memory_order_acquire) && !isEscape) {
@@ -1672,7 +1762,22 @@ InputHandlerResult HandleGuiToggle(HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM l
         }
     }
 
-    return ApplySettingsGuiToggle(hWnd, isEscape);
+    const InputHandlerResult result = ApplySettingsGuiToggle(hWnd, isEscape);
+    if (result.consumed) {
+        MarkHotkeyPressBlocked(vkCode);
+        if (!isEscape) {
+            s_vulkanGuiHotkeyPending.store(false, std::memory_order_release);
+            s_guiHotkeyHandledByWindow.store(true, std::memory_order_release);
+        }
+    }
+    return result;
+}
+
+// While the user types into a settings text field, keys are text. F keys type nothing, so they still toggle.
+static bool IsTypingIntoSettings(UINT uMsg, WPARAM wParam) {
+    if (uMsg != WM_KEYDOWN && uMsg != WM_SYSKEYDOWN) return false;
+    if (wParam >= VK_F1 && wParam <= VK_F24) return false;
+    return g_showGui.load(std::memory_order_acquire) && g_imguiWantTextInput.load(std::memory_order_acquire);
 }
 
 InputHandlerResult HandleBorderlessToggle(HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM lParam) {
@@ -1691,7 +1796,7 @@ InputHandlerResult HandleBorderlessToggle(HWND hWnd, UINT uMsg, WPARAM wParam, L
 
     ScopedExactKeyboardMessageState scopedKeyboardMessageState(uMsg, wParam, lParam);
 
-    const bool isAutoRepeatKeyDown = IsTrackedExactAutoRepeatKeyDown(uMsg, wParam, lParam);
+    if (IsTrackedExactAutoRepeatKeyDown(uMsg, wParam, lParam)) { return { false, 0 }; }
 
     if (g_showGui.load(std::memory_order_acquire)) { return { false, 0 }; }
 
@@ -1727,9 +1832,11 @@ InputHandlerResult HandleBorderlessToggle(HWND hWnd, UINT uMsg, WPARAM wParam, L
     if (!MatchesHotkeyMainKeyEvent(g_config.borderlessHotkey, vkCode) ||
         !CheckHotkeyMatch(g_config.borderlessHotkey, vkCode, {}, false, s_bestMatchKeyCount)) { return { false, 0 }; }
 
-    if (ShouldMaskWindowsKeyForHotkey(g_config.borderlessHotkey, true, isAutoRepeatKeyDown)) {
+    if (ShouldMaskWindowsKeyForHotkey(g_config.borderlessHotkey, true, false)) {
         (void)SendMenuMaskKeyTap();
     }
+
+    MarkHotkeyPressBlocked(vkCode);
 
     static std::atomic<int64_t> s_lastToggleMs{ 0 };
     auto now = std::chrono::steady_clock::now();
@@ -1758,11 +1865,11 @@ InputHandlerResult HandleImageOverlaysToggle(HWND hWnd, UINT uMsg, WPARAM wParam
 
     ScopedExactKeyboardMessageState scopedKeyboardMessageState(uMsg, wParam, lParam);
 
-    const bool isAutoRepeatKeyDown = IsTrackedExactAutoRepeatKeyDown(uMsg, wParam, lParam);
+    if (IsTrackedExactAutoRepeatKeyDown(uMsg, wParam, lParam)) { return { false, 0 }; }
 
     if (g_config.imageOverlaysHotkey.empty()) { return { false, 0 }; }
 
-    if (IsHotkeyBindingActive() || IsRebindBindingActive()) { return { false, 0 }; }
+    if (IsHotkeyBindingActive() || IsRebindBindingActive() || IsTypingIntoSettings(uMsg, wParam)) { return { false, 0 }; }
 
     DWORD vkCode = 0;
     switch (uMsg) {
@@ -1792,9 +1899,11 @@ InputHandlerResult HandleImageOverlaysToggle(HWND hWnd, UINT uMsg, WPARAM wParam
     if (!MatchesHotkeyMainKeyEvent(g_config.imageOverlaysHotkey, vkCode) ||
         !CheckHotkeyMatch(g_config.imageOverlaysHotkey, vkCode, {}, false, s_bestMatchKeyCount)) { return { false, 0 }; }
 
-    if (ShouldMaskWindowsKeyForHotkey(g_config.imageOverlaysHotkey, true, isAutoRepeatKeyDown)) {
+    if (ShouldMaskWindowsKeyForHotkey(g_config.imageOverlaysHotkey, true, false)) {
         (void)SendMenuMaskKeyTap();
     }
+
+    MarkHotkeyPressBlocked(vkCode);
 
     static std::atomic<int64_t> s_lastToggleMs{ 0 };
     auto now = std::chrono::steady_clock::now();
@@ -1825,11 +1934,11 @@ InputHandlerResult HandleWindowOverlaysToggle(HWND hWnd, UINT uMsg, WPARAM wPara
 
     ScopedExactKeyboardMessageState scopedKeyboardMessageState(uMsg, wParam, lParam);
 
-    const bool isAutoRepeatKeyDown = IsTrackedExactAutoRepeatKeyDown(uMsg, wParam, lParam);
+    if (IsTrackedExactAutoRepeatKeyDown(uMsg, wParam, lParam)) { return { false, 0 }; }
 
     if (g_config.windowOverlaysHotkey.empty()) { return { false, 0 }; }
 
-    if (IsHotkeyBindingActive() || IsRebindBindingActive()) { return { false, 0 }; }
+    if (IsHotkeyBindingActive() || IsRebindBindingActive() || IsTypingIntoSettings(uMsg, wParam)) { return { false, 0 }; }
 
     DWORD vkCode = 0;
     switch (uMsg) {
@@ -1859,9 +1968,11 @@ InputHandlerResult HandleWindowOverlaysToggle(HWND hWnd, UINT uMsg, WPARAM wPara
     if (!MatchesHotkeyMainKeyEvent(g_config.windowOverlaysHotkey, vkCode) ||
         !CheckHotkeyMatch(g_config.windowOverlaysHotkey, vkCode, {}, false, s_bestMatchKeyCount)) { return { false, 0 }; }
 
-    if (ShouldMaskWindowsKeyForHotkey(g_config.windowOverlaysHotkey, true, isAutoRepeatKeyDown)) {
+    if (ShouldMaskWindowsKeyForHotkey(g_config.windowOverlaysHotkey, true, false)) {
         (void)SendMenuMaskKeyTap();
     }
+
+    MarkHotkeyPressBlocked(vkCode);
 
     static std::atomic<int64_t> s_lastToggleMs{ 0 };
     auto now = std::chrono::steady_clock::now();
@@ -1896,11 +2007,11 @@ InputHandlerResult HandleNinjabrainOverlayToggle(HWND hWnd, UINT uMsg, WPARAM wP
 
     ScopedExactKeyboardMessageState scopedKeyboardMessageState(uMsg, wParam, lParam);
 
-    const bool isAutoRepeatKeyDown = IsTrackedExactAutoRepeatKeyDown(uMsg, wParam, lParam);
+    if (IsTrackedExactAutoRepeatKeyDown(uMsg, wParam, lParam)) { return { false, 0 }; }
 
     if (g_config.ninjabrainOverlayHotkey.empty()) { return { false, 0 }; }
 
-    if (IsHotkeyBindingActive() || IsRebindBindingActive()) { return { false, 0 }; }
+    if (IsHotkeyBindingActive() || IsRebindBindingActive() || IsTypingIntoSettings(uMsg, wParam)) { return { false, 0 }; }
 
     DWORD vkCode = 0;
     switch (uMsg) {
@@ -1930,9 +2041,11 @@ InputHandlerResult HandleNinjabrainOverlayToggle(HWND hWnd, UINT uMsg, WPARAM wP
     if (!MatchesHotkeyMainKeyEvent(g_config.ninjabrainOverlayHotkey, vkCode) ||
         !CheckHotkeyMatch(g_config.ninjabrainOverlayHotkey, vkCode, {}, false, s_bestMatchKeyCount)) { return { false, 0 }; }
 
-    if (ShouldMaskWindowsKeyForHotkey(g_config.ninjabrainOverlayHotkey, true, isAutoRepeatKeyDown)) {
+    if (ShouldMaskWindowsKeyForHotkey(g_config.ninjabrainOverlayHotkey, true, false)) {
         (void)SendMenuMaskKeyTap();
     }
+
+    MarkHotkeyPressBlocked(vkCode);
 
     static std::atomic<int64_t> s_lastToggleMs{ 0 };
     auto now = std::chrono::steady_clock::now();
@@ -1963,11 +2076,11 @@ InputHandlerResult HandleKeyRebindsToggle(HWND hWnd, UINT uMsg, WPARAM wParam, L
 
     ScopedExactKeyboardMessageState scopedKeyboardMessageState(uMsg, wParam, lParam);
 
-    const bool isAutoRepeatKeyDown = IsTrackedExactAutoRepeatKeyDown(uMsg, wParam, lParam);
+    if (IsTrackedExactAutoRepeatKeyDown(uMsg, wParam, lParam)) { return { false, 0 }; }
 
     if (g_config.keyRebinds.toggleHotkey.empty()) { return { false, 0 }; }
 
-    if (IsHotkeyBindingActive() || IsRebindBindingActive()) { return { false, 0 }; }
+    if (IsHotkeyBindingActive() || IsRebindBindingActive() || IsTypingIntoSettings(uMsg, wParam)) { return { false, 0 }; }
 
     DWORD vkCode = 0;
     switch (uMsg) {
@@ -1997,9 +2110,11 @@ InputHandlerResult HandleKeyRebindsToggle(HWND hWnd, UINT uMsg, WPARAM wParam, L
     if (!MatchesHotkeyMainKeyEvent(g_config.keyRebinds.toggleHotkey, vkCode) ||
         !CheckHotkeyMatch(g_config.keyRebinds.toggleHotkey, vkCode, {}, false, s_bestMatchKeyCount)) { return { false, 0 }; }
 
-    if (ShouldMaskWindowsKeyForHotkey(g_config.keyRebinds.toggleHotkey, true, isAutoRepeatKeyDown)) {
+    if (ShouldMaskWindowsKeyForHotkey(g_config.keyRebinds.toggleHotkey, true, false)) {
         (void)SendMenuMaskKeyTap();
     }
+
+    MarkHotkeyPressBlocked(vkCode);
 
     static std::atomic<int64_t> s_lastToggleMs{ 0 };
     auto now = std::chrono::steady_clock::now();
@@ -2010,11 +2125,12 @@ InputHandlerResult HandleKeyRebindsToggle(HWND hWnd, UINT uMsg, WPARAM wParam, L
 
     const bool wasEnabled = g_config.keyRebinds.enabled;
     if (wasEnabled) {
-        ReleaseActiveLowLevelRebindKeys(hWnd);
+        ReleaseRebindOutputs(hWnd);
     }
 
     g_config.keyRebinds.enabled = !wasEnabled;
     g_configIsDirty = true;
+    RequestDeferredConfigSave();
 
     if (!wasEnabled) {
         ReleaseHeldPassthroughRebindSources(hWnd);
@@ -2025,14 +2141,23 @@ InputHandlerResult HandleKeyRebindsToggle(HWND hWnd, UINT uMsg, WPARAM wParam, L
         RebuildHotkeyMainKeys_Internal();
     }
 
-    PublishConfigSnapshot();
+    PublishGuiConfigSnapshot();
 
     (void)hWnd;
     return { true, 1 };
 }
 
+// The release of a key or button pressed before a window overlay took the input. Ends its hold hotkey and its rebind.
+// Returns true if the rebind took the release, so the game must not get it.
+static bool ReleaseInputHeldBeforeOverlayFocus(HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM lParam, DWORD vkCode, uint64_t sourceId) {
+    if (const auto cfg = GetInputConfigSnapshotCachedForThread()) { ReleaseBrokenHoldHotkey(vkCode, *cfg, false); }
+    return FindHeldKeyRebind(sourceId, false) && HandleKeyRebinding(hWnd, uMsg, wParam, lParam).consumed;
+}
+
 InputHandlerResult HandleWindowOverlayKeyboard(HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM lParam) {
-    if (uMsg != WM_KEYDOWN && uMsg != WM_KEYUP && uMsg != WM_SYSKEYDOWN && uMsg != WM_SYSKEYUP) { return { false, 0 }; }
+    const bool isChar = uMsg == WM_CHAR || uMsg == WM_DEADCHAR || uMsg == WM_SYSCHAR || uMsg == WM_SYSDEADCHAR;
+    const bool isKeyUp = uMsg == WM_KEYUP || uMsg == WM_SYSKEYUP;
+    if (uMsg != WM_KEYDOWN && uMsg != WM_SYSKEYDOWN && !isKeyUp && !isChar) { return { false, 0 }; }
     PROFILE_SCOPE("HandleWindowOverlayKeyboard");
 
     if (!g_windowOverlaysVisible.load(std::memory_order_acquire)) { return { false, 0 }; }
@@ -2045,13 +2170,48 @@ InputHandlerResult HandleWindowOverlayKeyboard(HWND hWnd, UINT uMsg, WPARAM wPar
     bool imguiWantsKeyboard = g_showGui.load() && g_imguiWantCaptureKeyboard.load(std::memory_order_acquire);
 
     if (!imguiWantsKeyboard) {
+        // The overlay's own window makes the characters out of the forwarded keys.
+        if (isChar) { return { true, 1 }; }
         if (ForwardKeyboardToWindowOverlay(uMsg, wParam, lParam)) {
             // Also release the key in the game so a key held before the overlay took focus does not stick.
-            if (uMsg == WM_KEYUP || uMsg == WM_SYSKEYUP) { CallWindowProc(g_originalWndProc, hWnd, uMsg, wParam, lParam); }
+            if (isKeyUp) {
+                const DWORD vkCode = ResolveEffectiveKeyboardVkForMessage(uMsg, wParam, lParam);
+                const uint64_t sourceId = BuildSyntheticRebindOutputSourceId(static_cast<DWORD>(wParam), lParam, false);
+                if (!ReleaseInputHeldBeforeOverlayFocus(hWnd, uMsg, wParam, lParam, vkCode, sourceId)) {
+                    CallWindowProc(g_originalWndProc, hWnd, uMsg, wParam, lParam);
+                }
+            }
             return { true, 1 };
         }
     }
     return { false, 0 };
+}
+
+// Mouse buttons whose press was not blocked by the GUI (L, R, M, X1, X2). Only these get their release
+// forwarded to the game while the GUI is open, so clicks made inside the GUI never reach the game unpaired.
+static bool s_mouseButtonDownReachedGame[5] = {};
+
+static int GuiBlockingMouseButtonIndex(UINT uMsg, WPARAM wParam) {
+    switch (uMsg) {
+    case WM_LBUTTONDOWN:
+    case WM_LBUTTONDBLCLK:
+    case WM_LBUTTONUP:
+        return 0;
+    case WM_RBUTTONDOWN:
+    case WM_RBUTTONDBLCLK:
+    case WM_RBUTTONUP:
+        return 1;
+    case WM_MBUTTONDOWN:
+    case WM_MBUTTONDBLCLK:
+    case WM_MBUTTONUP:
+        return 2;
+    case WM_XBUTTONDOWN:
+    case WM_XBUTTONDBLCLK:
+    case WM_XBUTTONUP:
+        return GET_XBUTTON_WPARAM(wParam) == XBUTTON2 ? 4 : 3;
+    default:
+        return -1;
+    }
 }
 
 InputHandlerResult HandleWindowOverlayMouse(HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM lParam) {
@@ -2059,6 +2219,14 @@ InputHandlerResult HandleWindowOverlayMouse(HWND hWnd, UINT uMsg, WPARAM wParam,
     PROFILE_SCOPE("HandleWindowOverlayMouse");
 
     if (!g_windowOverlaysVisible.load(std::memory_order_acquire)) { return { false, 0 }; }
+
+    const int buttonIndex = GuiBlockingMouseButtonIndex(uMsg, wParam);
+    const bool isButtonUp = uMsg == WM_LBUTTONUP || uMsg == WM_RBUTTONUP || uMsg == WM_MBUTTONUP || uMsg == WM_XBUTTONUP;
+    // The settings are drawn over the overlays, so the mouse is theirs there. Releases still go to the focused overlay.
+    if (!isButtonUp && g_showGui.load() && g_imguiWantCaptureMouse.load(std::memory_order_acquire)) {
+        if (buttonIndex >= 0 && IsWindowOverlayFocused()) { UnfocusWindowOverlay(); }
+        return { false, 0 };
+    }
 
     int mouseX, mouseY;
 
@@ -2101,10 +2269,21 @@ InputHandlerResult HandleWindowOverlayMouse(HWND hWnd, UINT uMsg, WPARAM wParam,
             }
         } else {
             ForwardMouseToWindowOverlay(uMsg, mouseX, mouseY, wParam, screenW, screenH);
+            if (isButtonUp) {
+                // A button held since before the overlay took focus must not stay held in the game.
+                const bool downReachedGame = std::exchange(s_mouseButtonDownReachedGame[buttonIndex], false);
+                constexpr DWORD kButtonVks[] = { VK_LBUTTON, VK_RBUTTON, VK_MBUTTON, VK_XBUTTON1, VK_XBUTTON2 };
+                const DWORD vkCode = kButtonVks[buttonIndex];
+                SetHotkeyPressDisposition(vkCode, HotkeyKeyDownDisposition::None);
+                const uint64_t sourceId = BuildSyntheticRebindOutputSourceId(vkCode, 0, true);
+                if (!ReleaseInputHeldBeforeOverlayFocus(hWnd, uMsg, wParam, lParam, vkCode, sourceId) && downReachedGame) {
+                    CallWindowProc(g_originalWndProc, hWnd, uMsg, ApplyGameMouseKeyFlags(uMsg, wParam), lParam);
+                }
+            }
             return { true, 1 };
         }
     } else if ((uMsg == WM_LBUTTONDOWN || uMsg == WM_RBUTTONDOWN || uMsg == WM_MBUTTONDOWN)) {
-        const bool cursorVisible = IsCursorVisible();
+        const bool cursorVisible = IsGameCursorFree();
         if (!(g_showGui.load() || cursorVisible)) {
             return { false, 0 };
         }
@@ -2116,33 +2295,6 @@ InputHandlerResult HandleWindowOverlayMouse(HWND hWnd, UINT uMsg, WPARAM wParam,
         }
     }
     return { false, 0 };
-}
-
-// Mouse buttons whose press was not blocked by the GUI (L, R, M, X1, X2). Only these get their release
-// forwarded to the game while the GUI is open, so clicks made inside the GUI never reach the game unpaired.
-static bool s_mouseButtonDownReachedGame[5] = {};
-
-static int GuiBlockingMouseButtonIndex(UINT uMsg, WPARAM wParam) {
-    switch (uMsg) {
-    case WM_LBUTTONDOWN:
-    case WM_LBUTTONDBLCLK:
-    case WM_LBUTTONUP:
-        return 0;
-    case WM_RBUTTONDOWN:
-    case WM_RBUTTONDBLCLK:
-    case WM_RBUTTONUP:
-        return 1;
-    case WM_MBUTTONDOWN:
-    case WM_MBUTTONDBLCLK:
-    case WM_MBUTTONUP:
-        return 2;
-    case WM_XBUTTONDOWN:
-    case WM_XBUTTONDBLCLK:
-    case WM_XBUTTONUP:
-        return GET_XBUTTON_WPARAM(wParam) == XBUTTON2 ? 4 : 3;
-    default:
-        return -1;
-    }
 }
 
 InputHandlerResult HandleGuiInputBlocking(HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM lParam) {
@@ -2166,6 +2318,7 @@ InputHandlerResult HandleGuiInputBlocking(HWND hWnd, UINT uMsg, WPARAM wParam, L
     case WM_MBUTTONDOWN:
     case WM_MBUTTONDBLCLK:
     case WM_MOUSEWHEEL:
+    case WM_MOUSEHWHEEL:
     case WM_XBUTTONDOWN:
     case WM_XBUTTONDBLCLK:
     case WM_INPUT:
@@ -2183,7 +2336,14 @@ InputHandlerResult HandleGuiInputBlocking(HWND hWnd, UINT uMsg, WPARAM wParam, L
         // A button held before the GUI opened gets its release forwarded (ImGui already queued it) so it does
         // not stay held in the game. Skipping hotkeys and rebinds keeps GUI clicks from firing release hotkeys.
         if (guiOpen && isButtonUp && downReachedGame) {
-            return { true, CallWindowProc(g_originalWndProc, hWnd, uMsg, wParam, lParam) };
+            return { true, CallWindowProc(g_originalWndProc, hWnd, uMsg, ApplyGameMouseKeyFlags(uMsg, wParam), lParam) };
+        }
+        // The game never sees this press, so messages it gets during the hold must not report the button, even once the
+        // settings are closed. SDL3 would take that for a press.
+        if (guiOpen) {
+            constexpr DWORD kButtonVks[] = { VK_LBUTTON, VK_RBUTTON, VK_MBUTTON, VK_XBUTTON1, VK_XBUTTON2 };
+            SetHotkeyPressDisposition(kButtonVks[buttonIndex],
+                                      isButtonUp ? HotkeyKeyDownDisposition::None : HotkeyKeyDownDisposition::Blocked);
         }
     }
 
@@ -2245,7 +2405,8 @@ InputHandlerResult HandleActivate(HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM lP
         ResetLowLevelExactModifierState();
         ResetLocalKeyRepeatState(hWnd);
         ReleaseActiveLowLevelRebindKeys(hWnd);
-        ResetHotkeyKeyDownDispositions();
+        ForgetHiddenSdlMousePresses();
+        ResetHotkeyPressRecords();
 
         if (auto cs = GetConfigSnapshot(); cs && cs->debug.showHotkeyDebug) {
             Log(std::string("[WINDOW] Window became inactive via ") + focusSource + ".");
@@ -2295,6 +2456,7 @@ InputHandlerResult HandleActivate(HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM lP
 }
 
 bool PushSdlGameWindowResize(HWND hwnd, int width, int height, int clientWidth, int clientHeight);
+bool ForgetLastSdlGameWindowResize(HWND hwnd);
 bool GetSdlWindowUnitsPerClientPixel(HWND hwnd, int clientWidth, int clientHeight, float& outX, float& outY);
 
 // Minecraft 26.x runs on SDL3, which ignores WM_SIZE. Translate both
@@ -2302,7 +2464,11 @@ bool GetSdlWindowUnitsPerClientPixel(HWND hwnd, int clientWidth, int clientHeigh
 // resize into SDL window events carrying the mode size. Non-SDL windows are
 // rejected inside PushSdlGameWindowResize.
 static void ForwardWmSizeToSdlWindow(HWND hWnd, WPARAM wParam, LPARAM lParam, const std::string& currentModeId) {
-    if (wParam == SIZE_MINIMIZED || !IsResolutionChangeSupported(g_gameVersion)) { return; }
+    if (!IsResolutionChangeSupported(g_gameVersion)) { return; }
+    if (wParam == SIZE_MINIMIZED) {
+        (void)ForgetLastSdlGameWindowResize(hWnd);
+        return;
+    }
 
     const int msgW = LOWORD(lParam);
     const int msgH = HIWORD(lParam);
@@ -2332,6 +2498,28 @@ static void ForwardWmSizeToSdlWindow(HWND hWnd, WPARAM wParam, LPARAM lParam, co
     if (PushSdlGameWindowResize(hWnd, targetW, targetH, liveClientW, liveClientH)) {
         InvalidateTrackedGameTextureId(false, false);
     }
+}
+
+bool IsConfinedCursorAreaChange(HWND hWnd, UINT uMsg, LPARAM lParam) {
+    // The user can still be dragging the window until WM_EXITSIZEMOVE.
+    static bool s_inSizeMoveLoop = false;
+    switch (uMsg) {
+    case WM_ENTERSIZEMOVE:
+        s_inSizeMoveLoop = true;
+        return false;
+    case WM_EXITSIZEMOVE:
+        s_inSizeMoveLoop = false;
+        break;
+    case WM_WINDOWPOSCHANGED: {
+        const WINDOWPOS* pos = reinterpret_cast<const WINDOWPOS*>(lParam);
+        const bool unchanged = pos && (pos->flags & (SWP_NOSIZE | SWP_NOMOVE | SWP_FRAMECHANGED)) == (SWP_NOSIZE | SWP_NOMOVE);
+        if (!pos || unchanged || s_inSizeMoveLoop) return false;
+        break;
+    }
+    default:
+        return false;
+    }
+    return !IsIconic(hWnd);
 }
 
 InputHandlerResult HandleWmSizeModeDimensions(HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM lParam, const std::string& currentModeId) {
@@ -2457,37 +2645,127 @@ InputHandlerResult HandleHotkeys(HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM lPa
         vkCode = ResolveEffectiveKeyboardVkForMessage(uMsg, wParam, lParam);
     }
 
-    // A fresh press starts unhandled; a matching press-triggered hotkey records its block/forward decision below.
-    if (isKeyDown && !isAutoRepeatKeyDown) { SetHotkeyKeyDownDisposition(vkCode, HotkeyKeyDownDisposition::None); }
+    const bool isFreshKeyDown = isKeyDown && !isAutoRepeatKeyDown;
+    HotkeyKeyDownDisposition press = HotkeyKeyDownDisposition::None;
+    if (!isFreshKeyDown) { press = GetHotkeyPressDisposition(vkCode); }
+    // The release hotkeys this key armed. A fresh press starts without any.
+    std::vector<ArmedReleaseHotkey> armedByPress;
+    // A fresh press starts unhandled; a matching hotkey records its block/forward decision below.
+    if (!isAutoRepeatKeyDown) {
+        SetHotkeyPressDisposition(vkCode, HotkeyKeyDownDisposition::None);
+        for (auto& armed : s_armedReleaseHotkeys) {
+            if (!isKeyDown && armed.vk == vkCode) { armedByPress.push_back(std::move(armed)); }
+        }
+        std::erase_if(s_armedReleaseHotkeys, [&](const ArmedReleaseHotkey& armed) { return armed.vk == vkCode; });
+    }
+
+    const auto routeLikePress = [&]() -> InputHandlerResult {
+        switch (press) {
+        case HotkeyKeyDownDisposition::Blocked:
+            return { true, 0 };
+        case HotkeyKeyDownDisposition::Forwarded:
+            return { true, CallWindowProc(g_originalWndProc, hWnd, uMsg, wParam, lParam) };
+        default:
+            return { false, 0 };
+        }
+    };
+    const auto takePress = [&](bool blockKey) -> InputHandlerResult {
+        press = blockKey ? HotkeyKeyDownDisposition::Blocked : HotkeyKeyDownDisposition::Forwarded;
+        SetHotkeyPressDisposition(vkCode, press);
+        return routeLikePress();
+    };
 
     // Even if resolution-change features are unsupported, we must not short-circuit the input pipeline.
-    if (!IsResolutionChangeSupported(g_gameVersion)) { return { false, 0 }; }
-
-    const bool isHotkeyMainKey = IsToolscreenRoutingKey(rawVkCode) || IsToolscreenRoutingKey(vkCode);
-
-    const bool hasActiveHoldHotkey = s_activeHoldHotkey.has_value();
-
-    if (!isHotkeyMainKey && !hasActiveHoldHotkey) {
-        // This key is not a hotkey main key, but it might invalidate pending trigger-on-release hotkeys
-        if (isKeyDown) {
-            std::lock_guard<std::mutex> lock(g_triggerOnReleaseMutex);
-            // Any key press (that's not a hotkey) invalidates ALL pending trigger-on-release hotkeys
-            for (const auto& pendingHotkeyId : g_triggerOnReleasePending) { g_triggerOnReleaseInvalidated.insert(pendingHotkeyId); }
-        }
-        // Do not return "consumed" here.
-        return { false, 0 };
-    }
+    if (!IsResolutionChangeSupported(g_gameVersion)) { return routeLikePress(); }
 
     // Reuse the immutable snapshot for the lifetime of this config version. An
     // atomic shared_ptr load on every repeat otherwise becomes measurable here.
     auto cfgSnap = GetInputConfigSnapshotCachedForThread();
-    if (!cfgSnap) { return { true, CallWindowProc(g_originalWndProc, hWnd, uMsg, wParam, lParam) }; }
+    if (!cfgSnap) { return routeLikePress(); }
     const Config& cfg = *cfgSnap;
 
+    // Repeat traffic can be tens of events per second. Edge events contain the
+    // useful diagnostic information without turning debug logging into another
+    // input-thread workload.
+    bool s_enableHotkeyDebug = cfg.debug.showHotkeyDebug && !isAutoRepeatKeyDown;
+
+    ReleaseBrokenHoldHotkey(isKeyDown ? 0 : vkCode, cfg, s_enableHotkeyDebug);
+
+    const auto isDebounced = [&](const std::string& hotkeyId, int debounceMs) {
+        const auto now = std::chrono::steady_clock::now();
+        std::lock_guard<std::mutex> tsLock(g_hotkeyTimestampsMutex);
+        auto it = g_hotkeyTimestamps.find(hotkeyId);
+        if (it != g_hotkeyTimestamps.end() &&
+            std::chrono::duration_cast<std::chrono::milliseconds>(now - it->second).count() < debounceMs) {
+            return true;
+        }
+        g_hotkeyTimestamps[hotkeyId] = now;
+        return false;
+    };
+
+    const auto areConditionsMet = [&](size_t hotkeyIdx) {
+        const HotkeyConfig& hotkey = cfg.hotkeys[hotkeyIdx];
+        if (MatchesConfiguredGameStateCondition(hotkey.conditions, gameState)) return true;
+        if (hotkey.allowExitToFullscreenRegardlessOfGameState) {
+            const std::string currentSecMode = GetHotkeySecondaryMode(hotkeyIdx);
+            if (!currentSecMode.empty() && EqualsIgnoreCase(currentModeId, currentSecMode)) {
+                if (s_enableHotkeyDebug) {
+                    Log("[Hotkey] BYPASS: Allowing exit even though game state conditions are not met");
+                }
+                return true;
+            }
+        }
+        if (s_enableHotkeyDebug) { Log("[Hotkey] SKIP: Game state conditions not met"); }
+        return false;
+    };
+
+    const auto triggerAltHotkey = [&](size_t hotkeyIdx, const AltSecondaryMode& alt, const std::string& hotkeyId) {
+        const HotkeyConfig& hotkey = cfg.hotkeys[hotkeyIdx];
+        if (isDebounced(hotkeyId, hotkey.debounce)) {
+            if (s_enableHotkeyDebug) { Log("[Hotkey] Alt hotkey matched but debounced: " + hotkeyId); }
+            return;
+        }
+
+        std::string currentSecMode = GetHotkeySecondaryMode(hotkeyIdx);
+        std::string newSecMode = (currentSecMode == alt.mode) ? hotkey.secondaryMode : alt.mode;
+        SetHotkeySecondaryMode(hotkeyIdx, newSecMode);
+
+        if (s_enableHotkeyDebug) { Log("[Hotkey] ✓✓✓ ALT HOTKEY TRIGGERED: " + hotkeyId + " -> " + newSecMode); }
+
+        if (!newSecMode.empty()) { SwitchToMode(newSecMode, "alt hotkey"); }
+    };
+
+    const auto triggerMainHotkey = [&](size_t hotkeyIdx, const std::string& hotkeyId) {
+        if (isDebounced(hotkeyId, cfg.hotkeys[hotkeyIdx].debounce)) {
+            if (s_enableHotkeyDebug) { Log("[Hotkey] Main hotkey matched but debounced: " + hotkeyId); }
+            return;
+        }
+
+        // Lock-free read of current mode ID from double-buffer
+        std::string current = GetPublishedCurrentModeId();
+        std::string currentSecMode = GetHotkeySecondaryMode(hotkeyIdx);
+        std::string targetMode = EqualsIgnoreCase(current, currentSecMode) ? cfg.defaultMode : currentSecMode;
+
+        if (s_enableHotkeyDebug) {
+            Log("[Hotkey] ✓✓✓ MAIN HOTKEY TRIGGERED: " + hotkeyId + " (current: " + current + " -> target: " + targetMode + ")");
+        }
+
+        if (!targetMode.empty()) { SwitchToMode(targetMode, "main hotkey"); }
+    };
+
+    if (!isKeyDown && armedByPress.empty()) { return routeLikePress(); }
+    if (isAutoRepeatKeyDown) { return routeLikePress(); }
+
+    if (isKeyDown && !IsToolscreenRoutingKey(rawVkCode) && !IsToolscreenRoutingKey(vkCode)) {
+        // Any key press that is not a hotkey cancels the release hotkeys waiting for their release.
+        for (auto& armed : s_armedReleaseHotkeys) { armed.canceled |= armed.cancelable; }
+        // Do not return "consumed" here.
+        return { false, 0 };
+    }
+
     DWORD rebindTargetVk = 0;
-    const bool cursorVisible = (cfg.keyRebinds.enabled && cfg.keyRebinds.resolveRebindTargetsForHotkeys) ? IsCursorVisible() : false;
     if (cfg.keyRebinds.enabled && cfg.keyRebinds.resolveRebindTargetsForHotkeys) {
-        const KeyRebind* matchedRebind = FindPreferredEnabledKeyRebindForInput(cfg, cursorVisible, vkCode, rawVkCode);
+        const KeyRebind* matchedRebind = FindPreferredEnabledKeyRebindForInput(cfg, IsGameCursorFree(), vkCode, rawVkCode);
         if (matchedRebind != nullptr) {
             const bool shiftLayerActive = IsShiftLayerActiveForRebind(*matchedRebind, vkCode, rawVkCode, isKeyDown);
             const DWORD effectiveCustomOutputVk = ResolveEffectiveCustomOutputVk(*matchedRebind, shiftLayerActive);
@@ -2495,38 +2773,129 @@ InputHandlerResult HandleHotkeys(HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM lPa
         }
     }
 
-    // Repeat traffic can be tens of events per second. Edge events contain the
-    // useful diagnostic information without turning debug logging into another
-    // input-thread workload.
-    bool s_enableHotkeyDebug = cfg.debug.showHotkeyDebug && !isAutoRepeatKeyDown;
-
-    InputHandlerResult brokenHoldResult;
-    if (TryHandleBrokenHoldHotkey(hWnd, uMsg, wParam, lParam, vkCode, rawVkCode, rebindTargetVk, isKeyDown, cfg, s_enableHotkeyDebug,
-                                  brokenHoldResult)) {
-        if (brokenHoldResult.consumed) {
-            return brokenHoldResult;
-        }
-        if (!isHotkeyMainKey) {
-            return { false, 0 };
-        }
-    }
-
-    if (!isHotkeyMainKey) {
-        if (isKeyDown) {
-            std::lock_guard<std::mutex> lock(g_triggerOnReleaseMutex);
-            for (const auto& pendingHotkeyId : g_triggerOnReleasePending) { g_triggerOnReleaseInvalidated.insert(pendingHotkeyId); }
-        }
-        return { false, 0 };
-    }
-
     if (s_enableHotkeyDebug) {
-        Log("[Hotkey] Key/button pressed: " + std::to_string(vkCode) + " (raw=" + std::to_string(rawVkCode) + ") in mode: " +
+        Log(std::string("[Hotkey] Key/button ") + (isKeyDown ? "pressed: " : "released: ") + std::to_string(vkCode) + " (raw=" + std::to_string(rawVkCode) + ") in mode: " +
             currentModeId);
-    }
-    if (s_enableHotkeyDebug) {
         Log("[Hotkey] Current game state: " + gameState);
         Log("[Hotkey] Evaluating " + std::to_string(cfg.hotkeys.size()) + " configured hotkeys");
     }
+
+    enum class HotkeyMatch { None, Direct, ViaRebind };
+    const auto matchKeys = [&](const std::vector<DWORD>& keys, const std::vector<DWORD>& exclusions, bool isReleaseHotkey = false,
+                               bool mainKeyOnly = false) {
+        if (MatchesHotkeyMainKeyEvent(keys, vkCode) &&
+            CheckHotkeyMatch(keys, vkCode, exclusions, mainKeyOnly, s_bestMatchKeyCount, rawVkCode, true, isKeyDown, false,
+                             isReleaseHotkey)) {
+            return HotkeyMatch::Direct;
+        }
+        if (rebindTargetVk != 0 && MatchesHotkeyMainKeyEvent(keys, rebindTargetVk) &&
+            CheckHotkeyMatch(keys, rebindTargetVk, exclusions, mainKeyOnly, s_bestMatchKeyCount, 0, false, false, false,
+                             isReleaseHotkey)) {
+            return HotkeyMatch::ViaRebind;
+        }
+        return HotkeyMatch::None;
+    };
+
+    if (!isKeyDown) {
+        if (g_showGui.load(std::memory_order_acquire)) { return routeLikePress(); }
+
+        // The first hotkey in the list that applies now gets the release, even if that is not a release hotkey.
+        const auto takesRelease = [&](size_t hotkeyIdx, const AltSecondaryMode* alt) {
+            const HotkeyConfig& hotkey = cfg.hotkeys[hotkeyIdx];
+            const std::vector<DWORD>& keys = alt ? alt->keys : hotkey.keys;
+            if (hotkey.triggerOnHold) { return matchKeys(keys, {}, false, true) != HotkeyMatch::None; }
+            if (!hotkey.triggerOnRelease) { return matchKeys(keys, hotkey.conditions.exclusions) != HotkeyMatch::None; }
+
+            const std::string hotkeyId = GetKeyComboString(keys);
+            const auto armed = std::find_if(armedByPress.begin(), armedByPress.end(), [&](const ArmedReleaseHotkey& candidate) {
+                return candidate.hotkeyIndex == hotkeyIdx && candidate.hotkeyId == hotkeyId;
+            });
+            // The press already matched the keys, so only the exclusions can still stop it.
+            if (armed == armedByPress.end() || !CheckHotkeyMatch(keys, keys.back(), hotkey.conditions.exclusions, true)) return false;
+
+            if (armed->canceled) {
+                if (s_enableHotkeyDebug) { Log("[Hotkey] Release hotkey canceled (another key was pressed): " + hotkeyId); }
+            } else if (alt) {
+                triggerAltHotkey(hotkeyIdx, *alt, hotkeyId);
+            } else {
+                triggerMainHotkey(hotkeyIdx, hotkeyId);
+            }
+            return true;
+        };
+        for (size_t hotkeyIdx = 0; hotkeyIdx < cfg.hotkeys.size(); ++hotkeyIdx) {
+            const HotkeyConfig& hotkey = cfg.hotkeys[hotkeyIdx];
+            // Releasing a hold ends it in any game state.
+            if (!hotkey.triggerOnHold && !areConditionsMet(hotkeyIdx)) continue;
+            if (std::any_of(hotkey.altSecondaryModes.begin(), hotkey.altSecondaryModes.end(),
+                            [&](const AltSecondaryMode& alt) { return takesRelease(hotkeyIdx, &alt); }) ||
+                takesRelease(hotkeyIdx, nullptr)) {
+                break;
+            }
+        }
+        return routeLikePress();
+    }
+
+    // Arm every release hotkey whose keys are down now, whatever the game state is: it may be another one on release.
+    for (size_t hotkeyIdx = 0; hotkeyIdx < cfg.hotkeys.size(); ++hotkeyIdx) {
+        const HotkeyConfig& hotkey = cfg.hotkeys[hotkeyIdx];
+        if (!hotkey.triggerOnRelease || hotkey.triggerOnHold) continue;
+        const auto arm = [&](const std::vector<DWORD>& keys) {
+            if (matchKeys(keys, {}, true) == HotkeyMatch::None) return;
+            armedByPress.push_back({ vkCode, hotkeyIdx, GetKeyComboString(keys), hotkey.cancelReleaseOnAnyKey,
+                                     hotkey.cancelReleaseOnAnyKey });
+        };
+        for (const auto& alt : hotkey.altSecondaryModes) { arm(alt.keys); }
+        arm(hotkey.keys);
+    }
+    // Records the armed hotkeys and cancels earlier ones. takenReleaseId is the release hotkey that takes this press, if any.
+    const auto finishArming = [&](const std::string& takenReleaseId) {
+        for (auto& armed : s_armedReleaseHotkeys) {
+            if (takenReleaseId.empty() ? armed.cancelOnAnyKey : (armed.cancelable && armed.hotkeyId != takenReleaseId)) {
+                armed.canceled = true;
+            }
+        }
+        for (auto& armed : armedByPress) {
+            armed.cancelable |= armed.hotkeyId == takenReleaseId;
+            s_armedReleaseHotkeys.push_back(std::move(armed));
+        }
+        armedByPress.clear();
+    };
+
+    // Runs a matched hotkey for this press. alt is null for the hotkey's own keys.
+    const auto handleMatchedHotkey = [&](size_t hotkeyIdx, const AltSecondaryMode* alt, HotkeyMatch match) -> InputHandlerResult {
+        const HotkeyConfig& hotkey = cfg.hotkeys[hotkeyIdx];
+        const std::vector<DWORD>& keys = alt ? alt->keys : hotkey.keys;
+        const bool blockKey = hotkey.blockKeyFromGame || match == HotkeyMatch::ViaRebind;
+        const std::string hotkeyId = GetKeyComboString(keys);
+        finishArming(hotkey.triggerOnRelease && !hotkey.triggerOnHold ? hotkeyId : std::string());
+
+        if (ShouldMaskWindowsKeyForHotkey(keys, true, false)) { (void)SendMenuMaskKeyTap(); }
+
+        if (hotkey.triggerOnHold) {
+            const std::string targetMode = alt ? alt->mode : GetHotkeySecondaryMode(hotkeyIdx);
+            // A shared hotkey can target a mode this profile lacks. Holding it would do nothing, but its release would end the
+            // current mode.
+            if (!isDebounced(hotkeyId, hotkey.debounce) && GetModeFromSnapshot(cfg, targetMode)) {
+                // The rebind's target is never physically down, so watch the key the player holds instead.
+                std::vector<DWORD> heldKeys = keys;
+                if (match == HotkeyMatch::ViaRebind) { heldKeys.back() = vkCode; }
+                ActivateHoldHotkeyState(heldKeys, hotkeyId);
+                if (s_enableHotkeyDebug) { Log("[Hotkey] HOLD DOWN: " + hotkeyId + " -> " + targetMode); }
+                SwitchToMode(targetMode, "hotkey (hold)");
+            }
+        } else if (hotkey.triggerOnRelease) {
+            if (s_enableHotkeyDebug) { Log("[Hotkey] Trigger-on-release hotkey pressed, added to pending: " + hotkeyId); }
+        } else if (alt) {
+            triggerAltHotkey(hotkeyIdx, *alt, hotkeyId);
+        } else {
+            triggerMainHotkey(hotkeyIdx, hotkeyId);
+        }
+        if (blockKey && IsMouseButtonVk(vkCode) &&
+            (match == HotkeyMatch::Direct ? hotkey.blockGrabbedMouseButton : CanHideRebindSourceMouseButton(cfg, vkCode))) {
+            HideSdlMousePressFromGame(vkCode);
+        }
+        return takePress(blockKey);
+    };
 
     for (size_t hotkeyIdx = 0; hotkeyIdx < cfg.hotkeys.size(); ++hotkeyIdx) {
         const auto& hotkey = cfg.hotkeys[hotkeyIdx];
@@ -2550,285 +2919,19 @@ InputHandlerResult HandleHotkeys(HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM lPa
                 ")");
         }
 
-        bool conditionsMet = MatchesConfiguredGameStateCondition(hotkey.conditions.gameState, gameState);
+        if (!areConditionsMet(hotkeyIdx)) continue;
 
-        std::string currentSecMode;
-        bool wouldExitToFullscreen = false;
-        if (hotkey.allowExitToFullscreenRegardlessOfGameState) {
-            currentSecMode = GetHotkeySecondaryMode(hotkeyIdx);
-            wouldExitToFullscreen = !currentSecMode.empty() && EqualsIgnoreCase(currentModeId, currentSecMode);
-        }
-
-        if (!conditionsMet) {
-            bool allowBypass = (hotkey.allowExitToFullscreenRegardlessOfGameState && wouldExitToFullscreen) ||
-                               (hotkey.triggerOnHold && !isKeyDown); // Hold release must always revert
-            if (!allowBypass) {
-                if (s_enableHotkeyDebug) { Log("[Hotkey] SKIP: Game state conditions not met"); }
-                continue;
-            }
-            if (s_enableHotkeyDebug) {
-                Log("[Hotkey] BYPASS: Allowing exit even though game state conditions are not met");
-            }
-        }
-
-        // Hold-mode helper: activate target mode on press, revert to default on release
-        auto handleHoldMode = [&](const std::vector<DWORD>& holdKeys, const std::string& targetMode, const std::string& hotkeyId,
-                                  bool blockKey) -> InputHandlerResult {
-            if (isKeyDown) {
-                if (isAutoRepeatKeyDown) {
-                    if (s_enableHotkeyDebug) { Log("[Hotkey] HOLD DOWN repeat ignored: " + hotkeyId); }
-                    if (blockKey) return { true, 0 };
-                    return { true, CallWindowProc(g_originalWndProc, hWnd, uMsg, wParam, lParam) };
-                }
-
-                auto now = std::chrono::steady_clock::now();
-                bool debounced = false;
-                {
-                    std::lock_guard<std::mutex> tsLock(g_hotkeyTimestampsMutex);
-                    auto it = g_hotkeyTimestamps.find(hotkeyId);
-                    if (it != g_hotkeyTimestamps.end() &&
-                        std::chrono::duration_cast<std::chrono::milliseconds>(now - it->second).count() < hotkey.debounce) {
-                        debounced = true;
-                    } else {
-                        g_hotkeyTimestamps[hotkeyId] = now;
-                    }
-                }
-                if (!debounced && !targetMode.empty()) {
-                    ActivateHoldHotkeyState(holdKeys, hotkeyId, blockKey);
-                    if (s_enableHotkeyDebug) { Log("[Hotkey] HOLD DOWN: " + hotkeyId + " -> " + targetMode); }
-                    SwitchToMode(targetMode, "hotkey (hold)");
-                }
-            } else {
-                if (s_activeHoldHotkey.has_value() && s_activeHoldHotkey->hotkeyId == hotkeyId) {
-                    s_activeHoldHotkey.reset();
-                }
-                if (s_enableHotkeyDebug) { Log("[Hotkey] HOLD RELEASE: " + hotkeyId + " -> " + cfg.defaultMode); }
-                SwitchToMode(cfg.defaultMode, "hotkey (hold release)");
-            }
-            if (blockKey) return { true, 0 };
-            return { true, CallWindowProc(g_originalWndProc, hWnd, uMsg, wParam, lParam) };
-        };
-
+        const bool isReleaseHotkey = hotkey.triggerOnRelease && !hotkey.triggerOnHold;
         for (const auto& alt : hotkey.altSecondaryModes) {
-            if (!eventCouldMatch(alt.keys)) continue;
-            bool skipLiveKeyStateChecks = hotkey.triggerOnRelease || (hotkey.triggerOnHold && !isKeyDown);
-            bool skipExclusionChecks = hotkey.triggerOnHold && !isKeyDown;
-            bool matched = MatchesHotkeyMainKeyEvent(alt.keys, vkCode) &&
-                           CheckHotkeyMatch(alt.keys, vkCode, hotkey.conditions.exclusions, skipLiveKeyStateChecks,
-                                            s_bestMatchKeyCount, rawVkCode, true, isKeyDown, skipExclusionChecks);
-            bool matchedViaRebind = !matched && rebindTargetVk &&
-                                    MatchesHotkeyMainKeyEvent(alt.keys, rebindTargetVk) &&
-                                    CheckHotkeyMatch(alt.keys, rebindTargetVk, hotkey.conditions.exclusions, skipLiveKeyStateChecks,
-                                                     s_bestMatchKeyCount, 0, false, false, skipExclusionChecks);
-            if (matched || matchedViaRebind) {
-                bool blockKey = hotkey.blockKeyFromGame || matchedViaRebind;
-                std::string hotkeyId = GetKeyComboString(alt.keys);
-
-                if (ShouldMaskWindowsKeyForHotkey(alt.keys, isKeyDown, isAutoRepeatKeyDown)) {
-                    (void)SendMenuMaskKeyTap();
-                }
-
-                if (hotkey.triggerOnHold) { return handleHoldMode(alt.keys, alt.mode, hotkeyId, blockKey); }
-
-                if (!hotkey.triggerOnRelease) {
-                    if (isKeyDown) {
-                        if (!isAutoRepeatKeyDown) {
-                            SetHotkeyKeyDownDisposition(vkCode, blockKey ? HotkeyKeyDownDisposition::Blocked
-                                                                         : HotkeyKeyDownDisposition::Forwarded);
-                        }
-                    } else {
-                        // Pass the key-up on when its key-down was not blocked, so the game does not see the key stuck.
-                        const HotkeyKeyDownDisposition downDisposition = TakeHotkeyKeyDownDisposition(vkCode);
-                        if (blockKey && !matchedViaRebind && downDisposition != HotkeyKeyDownDisposition::Blocked) {
-                            if (downDisposition == HotkeyKeyDownDisposition::Forwarded) {
-                                return { true, CallWindowProc(g_originalWndProc, hWnd, uMsg, wParam, lParam) };
-                            }
-                            return { false, 0 };
-                        }
-                    }
-                }
-
-                // Handle trigger-on-release invalidation tracking
-                if (hotkey.triggerOnRelease) {
-                    if (isKeyDown) {
-                        std::lock_guard<std::mutex> lock(g_triggerOnReleaseMutex);
-                        for (const auto& pendingHotkeyId : g_triggerOnReleasePending) {
-                            if (pendingHotkeyId != hotkeyId) { g_triggerOnReleaseInvalidated.insert(pendingHotkeyId); }
-                        }
-                        g_triggerOnReleasePending.insert(hotkeyId);
-                        if (s_enableHotkeyDebug) { Log("[Hotkey] Alt trigger-on-release hotkey pressed, added to pending: " + hotkeyId); }
-                        if (blockKey) return { true, 0 };
-                        return { true, CallWindowProc(g_originalWndProc, hWnd, uMsg, wParam, lParam) };
-                    } else {
-                        // Key released - check if invalidated
-                        bool wasInvalidated = false;
-                        {
-                            std::lock_guard<std::mutex> lock(g_triggerOnReleaseMutex);
-                            wasInvalidated = g_triggerOnReleaseInvalidated.count(hotkeyId) > 0;
-                            g_triggerOnReleasePending.erase(hotkeyId);
-                            g_triggerOnReleaseInvalidated.erase(hotkeyId);
-                        }
-
-                        if (wasInvalidated) {
-                            if (s_enableHotkeyDebug) { Log("[Hotkey] Alt trigger-on-release hotkey invalidated: " + hotkeyId); }
-                            if (blockKey) return { true, 0 };
-                            return { true, CallWindowProc(g_originalWndProc, hWnd, uMsg, wParam, lParam) };
-                        }
-                    }
-                }
-
-                // Check if this hotkey should trigger based on triggerOnRelease setting
-                // When triggerOnRelease is true, only fire on key UP; when false (default), only fire on key DOWN
-                if (hotkey.triggerOnRelease != isKeyDown) {
-                    auto now = std::chrono::steady_clock::now();
-                    bool debounced = false;
-                    {
-                        std::lock_guard<std::mutex> tsLock(g_hotkeyTimestampsMutex);
-                        auto it = g_hotkeyTimestamps.find(hotkeyId);
-                        if (it != g_hotkeyTimestamps.end() &&
-                            std::chrono::duration_cast<std::chrono::milliseconds>(now - it->second).count() < hotkey.debounce) {
-                            debounced = true;
-                        } else {
-                            g_hotkeyTimestamps[hotkeyId] = now;
-                        }
-                    }
-                    if (debounced) {
-                        if (s_enableHotkeyDebug) { Log("[Hotkey] Alt hotkey matched but debounced: " + hotkeyId); }
-                        if (blockKey) return { true, 0 };
-                        return { true, CallWindowProc(g_originalWndProc, hWnd, uMsg, wParam, lParam) };
-                    }
-
-                    std::string currentSecMode = GetHotkeySecondaryMode(hotkeyIdx);
-                    std::string newSecMode = (currentSecMode == alt.mode) ? hotkey.secondaryMode : alt.mode;
-                    SetHotkeySecondaryMode(hotkeyIdx, newSecMode);
-
-                    if (s_enableHotkeyDebug) { Log("[Hotkey] ✓✓✓ ALT HOTKEY TRIGGERED: " + hotkeyId + " -> " + newSecMode); }
-
-                    if (!newSecMode.empty()) { SwitchToMode(newSecMode, "alt hotkey"); }
-                }
-                if (blockKey) return { true, 0 };
-                return { true, CallWindowProc(g_originalWndProc, hWnd, uMsg, wParam, lParam) };
-            }
+            const HotkeyMatch match = matchKeys(alt.keys, hotkey.conditions.exclusions, isReleaseHotkey);
+            if (match != HotkeyMatch::None) { return handleMatchedHotkey(hotkeyIdx, &alt, match); }
         }
 
-        {
-            bool skipLiveKeyStateChecks = hotkey.triggerOnRelease || (hotkey.triggerOnHold && !isKeyDown);
-            bool skipExclusionChecks = hotkey.triggerOnHold && !isKeyDown;
-            bool matched = MatchesHotkeyMainKeyEvent(hotkey.keys, vkCode) &&
-                           CheckHotkeyMatch(hotkey.keys, vkCode, hotkey.conditions.exclusions, skipLiveKeyStateChecks,
-                                            s_bestMatchKeyCount, rawVkCode, true, isKeyDown, skipExclusionChecks);
-            bool matchedViaRebind = !matched && rebindTargetVk &&
-                                    MatchesHotkeyMainKeyEvent(hotkey.keys, rebindTargetVk) &&
-                                    CheckHotkeyMatch(hotkey.keys, rebindTargetVk, hotkey.conditions.exclusions, skipLiveKeyStateChecks,
-                                                     s_bestMatchKeyCount, 0, false, false, skipExclusionChecks);
-            if (matched || matchedViaRebind) {
-                bool blockKey = hotkey.blockKeyFromGame || matchedViaRebind;
-                std::string hotkeyId = GetKeyComboString(hotkey.keys);
-
-                if (ShouldMaskWindowsKeyForHotkey(hotkey.keys, isKeyDown, isAutoRepeatKeyDown)) {
-                    (void)SendMenuMaskKeyTap();
-                }
-
-                if (hotkey.triggerOnHold) {
-                    if (currentSecMode.empty()) { currentSecMode = GetHotkeySecondaryMode(hotkeyIdx); }
-                    return handleHoldMode(hotkey.keys, currentSecMode, hotkeyId, blockKey);
-                }
-
-                if (!hotkey.triggerOnRelease) {
-                    if (isKeyDown) {
-                        if (!isAutoRepeatKeyDown) {
-                            SetHotkeyKeyDownDisposition(vkCode, blockKey ? HotkeyKeyDownDisposition::Blocked
-                                                                         : HotkeyKeyDownDisposition::Forwarded);
-                        }
-                    } else {
-                        // Pass the key-up on when its key-down was not blocked, so the game does not see the key stuck.
-                        const HotkeyKeyDownDisposition downDisposition = TakeHotkeyKeyDownDisposition(vkCode);
-                        if (blockKey && !matchedViaRebind && downDisposition != HotkeyKeyDownDisposition::Blocked) {
-                            if (downDisposition == HotkeyKeyDownDisposition::Forwarded) {
-                                return { true, CallWindowProc(g_originalWndProc, hWnd, uMsg, wParam, lParam) };
-                            }
-                            return { false, 0 };
-                        }
-                    }
-                }
-
-                if (hotkey.triggerOnRelease) {
-                    if (isKeyDown) {
-                        std::lock_guard<std::mutex> lock(g_triggerOnReleaseMutex);
-                        // Invalidate all other pending trigger-on-release hotkeys
-                        for (const auto& pendingHotkeyId : g_triggerOnReleasePending) {
-                            if (pendingHotkeyId != hotkeyId) { g_triggerOnReleaseInvalidated.insert(pendingHotkeyId); }
-                        }
-                        g_triggerOnReleasePending.insert(hotkeyId);
-                        if (s_enableHotkeyDebug) { Log("[Hotkey] Trigger-on-release hotkey pressed, added to pending: " + hotkeyId); }
-                        if (blockKey) return { true, 0 };
-                        return { true, CallWindowProc(g_originalWndProc, hWnd, uMsg, wParam, lParam) };
-                    } else {
-                        // Key released - check if invalidated
-                        bool wasInvalidated = false;
-                        {
-                            std::lock_guard<std::mutex> lock(g_triggerOnReleaseMutex);
-                            wasInvalidated = g_triggerOnReleaseInvalidated.count(hotkeyId) > 0;
-                            g_triggerOnReleasePending.erase(hotkeyId);
-                            g_triggerOnReleaseInvalidated.erase(hotkeyId);
-                        }
-
-                        if (wasInvalidated) {
-                            if (s_enableHotkeyDebug) {
-                                Log("[Hotkey] Trigger-on-release hotkey invalidated (another key was pressed): " + hotkeyId);
-                            }
-                            if (blockKey) return { true, 0 };
-                            return { true, CallWindowProc(g_originalWndProc, hWnd, uMsg, wParam, lParam) };
-                        }
-                    }
-                }
-
-                // Check if this hotkey should trigger based on triggerOnRelease setting
-                // When triggerOnRelease is true, only fire on key UP; when false (default), only fire on key DOWN
-                if (hotkey.triggerOnRelease != isKeyDown) {
-                    auto now = std::chrono::steady_clock::now();
-                    bool debounced = false;
-                    {
-                        std::lock_guard<std::mutex> tsLock(g_hotkeyTimestampsMutex);
-                        auto it = g_hotkeyTimestamps.find(hotkeyId);
-                        if (it != g_hotkeyTimestamps.end() &&
-                            std::chrono::duration_cast<std::chrono::milliseconds>(now - it->second).count() < hotkey.debounce) {
-                            debounced = true;
-                        } else {
-                            g_hotkeyTimestamps[hotkeyId] = now;
-                        }
-                    }
-                    if (debounced) {
-                        if (s_enableHotkeyDebug) { Log("[Hotkey] Main hotkey matched but debounced: " + hotkeyId); }
-                        if (blockKey) return { true, 0 };
-                        return { true, CallWindowProc(g_originalWndProc, hWnd, uMsg, wParam, lParam) };
-                    }
-
-                    // Lock-free read of current mode ID from double-buffer
-                    std::string current = GetPublishedCurrentModeId();
-                    std::string targetMode;
-
-                    if (currentSecMode.empty()) {
-                        currentSecMode = GetHotkeySecondaryMode(hotkeyIdx);
-                    }
-
-                    if (EqualsIgnoreCase(current, currentSecMode)) {
-                        targetMode = cfg.defaultMode;
-                    } else {
-                        targetMode = currentSecMode;
-                    }
-
-                    if (s_enableHotkeyDebug) {
-                        Log("[Hotkey] ✓✓✓ MAIN HOTKEY TRIGGERED: " + hotkeyId + " (current: " + current + " -> target: " + targetMode + ")");
-                    }
-
-                    if (!targetMode.empty()) { SwitchToMode(targetMode, "main hotkey"); }
-                }
-                if (blockKey) return { true, 0 };
-                return { true, CallWindowProc(g_originalWndProc, hWnd, uMsg, wParam, lParam) };
-            }
-        }
+        const HotkeyMatch match = matchKeys(hotkey.keys, hotkey.conditions.exclusions, isReleaseHotkey);
+        if (match != HotkeyMatch::None) { return handleMatchedHotkey(hotkeyIdx, nullptr, match); }
     }
+
+    finishArming({});
 
     for (size_t sensIdx = 0; sensIdx < cfg.sensitivityHotkeys.size(); ++sensIdx) {
         const auto& sensHotkey = cfg.sensitivityHotkeys[sensIdx];
@@ -2841,102 +2944,54 @@ InputHandlerResult HandleHotkeys(HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM lPa
                 " -> sens=" + std::to_string(sensHotkey.sensitivity));
         }
 
-        bool conditionsMet = MatchesConfiguredGameStateCondition(sensHotkey.conditions.gameState, gameState);
+        bool conditionsMet = MatchesConfiguredGameStateCondition(sensHotkey.conditions, gameState);
         if (!conditionsMet) {
             if (s_enableHotkeyDebug) { Log("[Hotkey] SKIP sensitivity: Game state conditions not met"); }
             continue;
         }
 
-        // Sensitivity hotkeys only trigger on key down (no triggerOnRelease support)
-        if (!isKeyDown) { continue; }
+        const HotkeyMatch match = matchKeys(sensHotkey.keys, sensHotkey.conditions.exclusions);
+        if (match == HotkeyMatch::None) continue;
+
+        const bool blockKey = match == HotkeyMatch::ViaRebind;
+        std::string hotkeyId = "sens_" + GetKeyComboString(sensHotkey.keys);
+
+        if (ShouldMaskWindowsKeyForHotkey(sensHotkey.keys, true, false)) { (void)SendMenuMaskKeyTap(); }
+
+        if (isDebounced(hotkeyId, sensHotkey.debounce)) {
+            if (s_enableHotkeyDebug) { Log("[Hotkey] Sensitivity hotkey matched but debounced: " + hotkeyId); }
+            return takePress(blockKey);
+        }
 
         {
-            bool matched = MatchesHotkeyMainKeyEvent(sensHotkey.keys, vkCode) &&
-                           CheckHotkeyMatch(sensHotkey.keys, vkCode, sensHotkey.conditions.exclusions, false, s_bestMatchKeyCount);
-            bool matchedViaRebind = !matched && rebindTargetVk && MatchesHotkeyMainKeyEvent(sensHotkey.keys, rebindTargetVk) &&
-                                    CheckHotkeyMatch(sensHotkey.keys, rebindTargetVk, sensHotkey.conditions.exclusions, false,
-                                                     s_bestMatchKeyCount);
-            if (matched || matchedViaRebind) {
-                bool blockKey = matchedViaRebind;
-                std::string hotkeyId = "sens_" + GetKeyComboString(sensHotkey.keys);
+            extern TempSensitivityOverride g_tempSensitivityOverride;
+            extern std::mutex g_tempSensitivityMutex;
+            std::lock_guard<std::mutex> lock(g_tempSensitivityMutex);
 
-                if (ShouldMaskWindowsKeyForHotkey(sensHotkey.keys, isKeyDown, isAutoRepeatKeyDown)) {
-                    (void)SendMenuMaskKeyTap();
+            if (sensHotkey.toggle && g_tempSensitivityOverride.active &&
+                g_tempSensitivityOverride.activeSensHotkeyIndex == static_cast<int>(sensIdx)) {
+                g_tempSensitivityOverride.active = false;
+                g_tempSensitivityOverride.sensitivityX = 1.0f;
+                g_tempSensitivityOverride.sensitivityY = 1.0f;
+                g_tempSensitivityOverride.exactX = true;
+                g_tempSensitivityOverride.exactY = true;
+                g_tempSensitivityOverride.activeSensHotkeyIndex = -1;
+
+                if (s_enableHotkeyDebug) { Log("[Hotkey] ✓✓✓ SENSITIVITY HOTKEY TOGGLED OFF: " + hotkeyId); }
+            } else {
+                g_tempSensitivityOverride.active = true;
+                g_tempSensitivityOverride.sensitivityX = sensHotkey.separateXY ? sensHotkey.sensitivityX : sensHotkey.sensitivity;
+                g_tempSensitivityOverride.sensitivityY = sensHotkey.separateXY ? sensHotkey.sensitivityY : sensHotkey.sensitivity;
+                g_tempSensitivityOverride.exactX = sensHotkey.separateXY ? sensHotkey.sensitivityXExact : sensHotkey.sensitivityExact;
+                g_tempSensitivityOverride.exactY = sensHotkey.separateXY ? sensHotkey.sensitivityYExact : sensHotkey.sensitivityExact;
+                g_tempSensitivityOverride.activeSensHotkeyIndex = sensHotkey.toggle ? static_cast<int>(sensIdx) : -1;
+
+                if (s_enableHotkeyDebug) {
+                    Log("[Hotkey] ✓✓✓ SENSITIVITY HOTKEY TRIGGERED: " + hotkeyId + " -> sens=" + std::to_string(sensHotkey.sensitivity));
                 }
-
-                auto now = std::chrono::steady_clock::now();
-                bool debounced = false;
-                {
-                    std::lock_guard<std::mutex> tsLock(g_hotkeyTimestampsMutex);
-                    auto it = g_hotkeyTimestamps.find(hotkeyId);
-                    if (it != g_hotkeyTimestamps.end() &&
-                        std::chrono::duration_cast<std::chrono::milliseconds>(now - it->second).count() < sensHotkey.debounce) {
-                        debounced = true;
-                    } else {
-                        g_hotkeyTimestamps[hotkeyId] = now;
-                    }
-                }
-                if (debounced) {
-                    if (s_enableHotkeyDebug) { Log("[Hotkey] Sensitivity hotkey matched but debounced: " + hotkeyId); }
-                    if (blockKey) return { true, 0 };
-                    return { true, CallWindowProc(g_originalWndProc, hWnd, uMsg, wParam, lParam) };
-                }
-
-                if (sensHotkey.toggle) {
-                    extern TempSensitivityOverride g_tempSensitivityOverride;
-                    extern std::mutex g_tempSensitivityMutex;
-                    std::lock_guard<std::mutex> lock(g_tempSensitivityMutex);
-
-                    if (g_tempSensitivityOverride.active && g_tempSensitivityOverride.activeSensHotkeyIndex == static_cast<int>(sensIdx)) {
-                        g_tempSensitivityOverride.active = false;
-                        g_tempSensitivityOverride.sensitivityX = 1.0f;
-                        g_tempSensitivityOverride.sensitivityY = 1.0f;
-                        g_tempSensitivityOverride.activeSensHotkeyIndex = -1;
-
-                        if (s_enableHotkeyDebug) { Log("[Hotkey] ✓✓✓ SENSITIVITY HOTKEY TOGGLED OFF: " + hotkeyId); }
-
-                        if (blockKey) return { true, 0 };
-                        return { true, CallWindowProc(g_originalWndProc, hWnd, uMsg, wParam, lParam) };
-                    }
-
-                    g_tempSensitivityOverride.active = true;
-                    if (sensHotkey.separateXY) {
-                        g_tempSensitivityOverride.sensitivityX = sensHotkey.sensitivityX;
-                        g_tempSensitivityOverride.sensitivityY = sensHotkey.sensitivityY;
-                    } else {
-                        g_tempSensitivityOverride.sensitivityX = sensHotkey.sensitivity;
-                        g_tempSensitivityOverride.sensitivityY = sensHotkey.sensitivity;
-                    }
-                    g_tempSensitivityOverride.activeSensHotkeyIndex = static_cast<int>(sensIdx);
-
-                    if (s_enableHotkeyDebug) {
-                        Log("[Hotkey] ✓✓✓ SENSITIVITY HOTKEY TOGGLED ON: " + hotkeyId + " -> sens=" + std::to_string(sensHotkey.sensitivity));
-                    }
-                } else {
-                    {
-                        extern TempSensitivityOverride g_tempSensitivityOverride;
-                        extern std::mutex g_tempSensitivityMutex;
-                        std::lock_guard<std::mutex> lock(g_tempSensitivityMutex);
-                        g_tempSensitivityOverride.active = true;
-                        if (sensHotkey.separateXY) {
-                            g_tempSensitivityOverride.sensitivityX = sensHotkey.sensitivityX;
-                            g_tempSensitivityOverride.sensitivityY = sensHotkey.sensitivityY;
-                        } else {
-                            g_tempSensitivityOverride.sensitivityX = sensHotkey.sensitivity;
-                            g_tempSensitivityOverride.sensitivityY = sensHotkey.sensitivity;
-                        }
-                        g_tempSensitivityOverride.activeSensHotkeyIndex = -1;
-                    }
-
-                    if (s_enableHotkeyDebug) {
-                        Log("[Hotkey] ✓✓✓ SENSITIVITY HOTKEY TRIGGERED: " + hotkeyId + " -> sens=" + std::to_string(sensHotkey.sensitivity));
-                    }
-                }
-
-                if (blockKey) return { true, 0 };
-                return { true, CallWindowProc(g_originalWndProc, hWnd, uMsg, wParam, lParam) };
             }
         }
+        return takePress(blockKey);
     }
 
     return { false, 0 };
@@ -3045,6 +3100,70 @@ bool TryGetSdlTranslatedMousePoint(float& x, float& y) {
     return true;
 }
 
+ScopedSdlGameMousePoint::ScopedSdlGameMousePoint(float x, float y)
+    : m_previousActive(t_sdlTranslatedMousePoint.active), m_previousX(t_sdlTranslatedMousePoint.x), m_previousY(t_sdlTranslatedMousePoint.y) {
+    t_sdlTranslatedMousePoint = { true, x, y };
+}
+
+ScopedSdlGameMousePoint::~ScopedSdlGameMousePoint() { t_sdlTranslatedMousePoint = { m_previousActive, m_previousX, m_previousY }; }
+
+// Maps a point of the real client area to the game's client space. mouseX and mouseY are kept inside the part of the window
+// that shows the game.
+static bool MapWindowClientPointToGame(HWND hWnd, int& mouseX, int& mouseY, int& newX, int& newY, int& clientW, int& clientH) {
+    ModeViewportInfo geo;
+    if (!ResolveMouseTranslationViewport(hWnd, geo, clientW, clientH)) { return false; }
+
+    const int viewportLeft = geo.stretchX;
+    const int viewportTop = geo.stretchY;
+    const int viewportRight = geo.stretchX + geo.stretchWidth;
+    const int viewportBottom = geo.stretchY + geo.stretchHeight;
+
+    const int visibleLeft = (std::max)(0, viewportLeft);
+    const int visibleTop = (std::max)(0, viewportTop);
+    const int visibleRight = (std::min)(clientW, viewportRight);
+    const int visibleBottom = (std::min)(clientH, viewportBottom);
+
+    const int visibleW = visibleRight - visibleLeft;
+    const int visibleH = visibleBottom - visibleTop;
+    if (visibleW <= 0 || visibleH <= 0) { return false; }
+
+    if (mouseX < visibleLeft) mouseX = visibleLeft;
+    if (mouseX >= visibleRight) mouseX = visibleRight - 1;
+    if (mouseY < visibleTop) mouseY = visibleTop;
+    if (mouseY >= visibleBottom) mouseY = visibleBottom - 1;
+
+    const float scaleX = static_cast<float>(geo.width) / static_cast<float>(geo.stretchWidth);
+    const float scaleY = static_cast<float>(geo.height) / static_cast<float>(geo.stretchHeight);
+
+    const float srcOffsetX = static_cast<float>(visibleLeft - viewportLeft) * scaleX;
+    const float srcOffsetY = static_cast<float>(visibleTop - viewportTop) * scaleY;
+
+    const float localVisibleX = static_cast<float>(mouseX - visibleLeft);
+    const float localVisibleY = static_cast<float>(mouseY - visibleTop);
+
+    newX = static_cast<int>(srcOffsetX + localVisibleX * scaleX);
+    newY = static_cast<int>(srcOffsetY + localVisibleY * scaleY);
+
+    if (newX < 0) newX = 0;
+    if (newY < 0) newY = 0;
+    if (newX >= geo.width) newX = geo.width - 1;
+    if (newY >= geo.height) newY = geo.height - 1;
+    return true;
+}
+
+bool MapWindowClientPointToGameClient(HWND hWnd, int& x, int& y) {
+    int gameX = 0;
+    int gameY = 0;
+    int clientW = 0;
+    int clientH = 0;
+    RECT client{};
+    if (!GetClientRect(hWnd, &client) || x < 0 || y < 0 || x >= client.right || y >= client.bottom) { return false; }
+    if (!MapWindowClientPointToGame(hWnd, x, y, gameX, gameY, clientW, clientH)) { return false; }
+    x = gameX;
+    y = gameY;
+    return true;
+}
+
 InputHandlerResult HandleMouseCoordinateTranslationPhase(HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM& lParam) {
     // Only translate messages whose lParam is already in CLIENT coordinates.
     // Wheel messages use SCREEN coordinates and must not be transformed here.
@@ -3067,55 +3186,19 @@ InputHandlerResult HandleMouseCoordinateTranslationPhase(HWND hWnd, UINT uMsg, W
         return { false, 0 };
     }
 
-    if (!IsCursorVisible() && !g_showGui.load(std::memory_order_acquire)) {
+    if (!IsGameCursorFree() && !g_showGui.load(std::memory_order_acquire)) {
         return { false, 0 };
     }
 
     PROFILE_SCOPE("HandleMouseCoordinateTranslation");
 
-    ModeViewportInfo geo;
-    int clientW = 0;
-    int clientH = 0;
-    if (!ResolveMouseTranslationViewport(hWnd, geo, clientW, clientH)) { return { false, 0 }; }
-
-    const int viewportLeft = geo.stretchX;
-    const int viewportTop = geo.stretchY;
-    const int viewportRight = geo.stretchX + geo.stretchWidth;
-    const int viewportBottom = geo.stretchY + geo.stretchHeight;
-
-    const int visibleLeft = (std::max)(0, viewportLeft);
-    const int visibleTop = (std::max)(0, viewportTop);
-    const int visibleRight = (std::min)(clientW, viewportRight);
-    const int visibleBottom = (std::min)(clientH, viewportBottom);
-
-    const int visibleW = visibleRight - visibleLeft;
-    const int visibleH = visibleBottom - visibleTop;
-    if (visibleW <= 0 || visibleH <= 0) { return { false, 0 }; }
-
     int mouseX = GET_X_LPARAM(lParam);
     int mouseY = GET_Y_LPARAM(lParam);
-
-    if (mouseX < visibleLeft) mouseX = visibleLeft;
-    if (mouseX >= visibleRight) mouseX = visibleRight - 1;
-    if (mouseY < visibleTop) mouseY = visibleTop;
-    if (mouseY >= visibleBottom) mouseY = visibleBottom - 1;
-
-    const float scaleX = static_cast<float>(geo.width) / static_cast<float>(geo.stretchWidth);
-    const float scaleY = static_cast<float>(geo.height) / static_cast<float>(geo.stretchHeight);
-
-    const float srcOffsetX = static_cast<float>(visibleLeft - viewportLeft) * scaleX;
-    const float srcOffsetY = static_cast<float>(visibleTop - viewportTop) * scaleY;
-
-    const float localVisibleX = static_cast<float>(mouseX - visibleLeft);
-    const float localVisibleY = static_cast<float>(mouseY - visibleTop);
-
-    int newX = static_cast<int>(srcOffsetX + localVisibleX * scaleX);
-    int newY = static_cast<int>(srcOffsetY + localVisibleY * scaleY);
-
-    if (newX < 0) newX = 0;
-    if (newY < 0) newY = 0;
-    if (newX >= geo.width) newX = geo.width - 1;
-    if (newY >= geo.height) newY = geo.height - 1;
+    int newX = 0;
+    int newY = 0;
+    int clientW = 0;
+    int clientH = 0;
+    if (!MapWindowClientPointToGame(hWnd, mouseX, mouseY, newX, newY, clientW, clientH)) { return { false, 0 }; }
 
     float sdlUnitsX = 0.0f;
     float sdlUnitsY = 0.0f;
@@ -3133,6 +3216,10 @@ InputHandlerResult HandleMouseCoordinateTranslationPhase(HWND hWnd, UINT uMsg, W
 }
 
 static UINT GetScanCodeWithExtendedFlag(DWORD vkCode) {
+    // MapVirtualKey gives Pause's E1 1D sequence, which reads as Right Ctrl here. Key messages carry 0x45 for Pause
+    // and the extended 0x45 for Num Lock.
+    if (vkCode == VK_PAUSE) { return 0x45; }
+
     auto isExtendedVk = [](DWORD vk) {
         switch (vk) {
         case VK_LEFT:
@@ -3731,10 +3818,6 @@ static UINT ResolveOutputScanCode(DWORD outputVk, UINT configuredScanCodeWithFla
     return configuredScanCodeWithFlags;
 }
 
-static bool IsMouseButtonVk(DWORD vk) {
-    return vk == VK_LBUTTON || vk == VK_RBUTTON || vk == VK_MBUTTON || vk == VK_XBUTTON1 || vk == VK_XBUTTON2;
-}
-
 static bool IsMouseWheelPseudoVk(DWORD vk) {
     return vk == VK_TOOLSCREEN_SCROLL_UP || vk == VK_TOOLSCREEN_SCROLL_DOWN;
 }
@@ -4135,6 +4218,24 @@ bool IsKeyCurrentlyLowLevelSuppressed(DWORD vk) {
     return s_lowLevelSuppressedKeys.find(vk) != s_lowLevelSuppressedKeys.end();
 }
 
+static void MarkHiddenKeyOutputsModifier(DWORD vk) {
+    std::lock_guard<std::mutex> lock(s_lowLevelSuppressedKeysMutex);
+    const auto it = s_lowLevelSuppressedKeys.find(vk);
+    if (it != s_lowLevelSuppressedKeys.end()) { it->second.outputsModifier = true; }
+}
+
+static bool IsHiddenKeyIgnoredByHotkeys(DWORD vk) {
+    std::lock_guard<std::mutex> lock(s_lowLevelSuppressedKeysMutex);
+    const auto it = s_lowLevelSuppressedKeys.find(vk);
+    return it != s_lowLevelSuppressedKeys.end() && !it->second.countsForHotkeys;
+}
+
+static bool DoesHiddenKeyOutputModifier(DWORD vk) {
+    std::lock_guard<std::mutex> lock(s_lowLevelSuppressedKeysMutex);
+    const auto it = s_lowLevelSuppressedKeys.find(vk);
+    return it != s_lowLevelSuppressedKeys.end() && it->second.outputsModifier;
+}
+
 static bool IsCapsLockSuppressionEnabled() {
     if (g_isShuttingDown.load(std::memory_order_acquire)) return false;
     if (!DoesSubclassedWindowOwnForegroundInput()) return false;
@@ -4152,7 +4253,29 @@ static bool IsCapsLockSuppressionEnabled() {
     return cachedValue.load(std::memory_order_relaxed);
 }
 
-static bool ShouldDeepSuppressLowLevelModifierKey(DWORD rawVk) {
+// The enabled rebind that replaces a modifier key, so that Windows must not see it, or null.
+static const KeyRebind* FindRebindHidingModifierKey(const Config& cfg, DWORD rawVk) {
+    if (!cfg.keyRebinds.enabled || !IsDeepSuppressionEligibleSourceVk(rawVk)) return nullptr;
+
+    const KeyRebind* matchedRebind = FindPreferredEnabledKeyRebind(
+        cfg.keyRebinds.rebinds,
+        IsGameCursorFree(),
+        [&](const KeyRebind& rebind) {
+            if (!IsDeepSuppressionEligibleSourceVk(rebind.fromKey)) return false;
+            if (!MatchesRebindSourceKey(rawVk, rawVk, rebind.fromKey)) return false;
+            if ((cfg.keyRebinds.allowSystemAltTab || cfg.keyRebinds.allowSystemAltF4) && IsAltVk(rawVk) && IsAltVk(rebind.fromKey)) {
+                return false;
+            }
+            return true;
+        });
+    if (matchedRebind == nullptr) return nullptr;
+
+    const DWORD triggerVk = NormalizeModifierVkFromConfig(matchedRebind->toKey,
+                                                          (matchedRebind->useCustomOutput ? matchedRebind->customOutputScanCode : 0));
+    return ShouldDeepSuppressModifierForRebind(*matchedRebind, rawVk, rawVk, true, false, triggerVk) ? matchedRebind : nullptr;
+}
+
+static bool ShouldDeepSuppressLowLevelModifierKey(DWORD rawVk, bool& outCountsForHotkeys) {
     if (!IsDeepSuppressionEligibleSourceVk(rawVk)) return false;
     if (g_isShuttingDown.load(std::memory_order_acquire)) return false;
     if (!DoesSubclassedWindowOwnForegroundInput()) return false;
@@ -4160,29 +4283,10 @@ static bool ShouldDeepSuppressLowLevelModifierKey(DWORD rawVk) {
     if (IsHotkeyBindingActive() || IsRebindBindingActive()) return false;
 
     const auto cfg = GetConfigSnapshot();
-    if (!cfg || !cfg->keyRebinds.enabled) return false;
-
-    const bool cursorVisible = IsCursorVisible();
-    const KeyRebind* matchedRebind = FindPreferredEnabledKeyRebind(
-        cfg->keyRebinds.rebinds,
-        cursorVisible,
-        [&](const KeyRebind& rebind) {
-            if (!IsDeepSuppressionEligibleSourceVk(rebind.fromKey)) return false;
-            if (!MatchesRebindSourceKey(rawVk, rawVk, rebind.fromKey)) return false;
-            if ((cfg->keyRebinds.allowSystemAltTab || cfg->keyRebinds.allowSystemAltF4) && IsAltVk(rawVk) && IsAltVk(rebind.fromKey)) {
-                return false;
-            }
-            return true;
-        });
-    if (matchedRebind != nullptr) {
-        const DWORD triggerVk = NormalizeModifierVkFromConfig(matchedRebind->toKey,
-                                                              (matchedRebind->useCustomOutput ? matchedRebind->customOutputScanCode : 0));
-        if (ShouldDeepSuppressModifierForRebind(*matchedRebind, rawVk, rawVk, true, false, triggerVk)) {
-            return true;
-        }
-    }
-
-    return false;
+    const KeyRebind* rebind = cfg ? FindRebindHidingModifierKey(*cfg, rawVk) : nullptr;
+    if (!rebind) return false;
+    outCountsForHotkeys = rebind->sourceCountsForHotkeys;
+    return true;
 }
 
 static bool PostSuppressedLowLevelKeyMessage(HWND hWnd, const LowLevelSuppressedKeyState& state, bool isKeyDown, bool previousKeyState) {
@@ -4280,6 +4384,9 @@ static void QueueVulkanFastPathKeyCopy(HWND hWnd, const KBDLLHOOKSTRUCT& info, W
         std::lock_guard<std::mutex> lock(s_vulkanFastPathKeysMutex);
         if (!isKeyDown) s_vulkanFastPathDownKeys.erase(rawVk);
         if (ShouldBypassVulkanFastPathForSystemShortcut(info)) return;
+        // SDL and GLFW release Shift again after each message pump unless GetKeyState already reports it down, which
+        // only the native message changes. An early copy could therefore cancel its own press.
+        if (IsShiftVk(rawVk)) return;
 
         VulkanFastPathKeyEvent event{};
         event.rawVk = rawVk;
@@ -4301,6 +4408,61 @@ static void ResetVulkanFastPathKeyTracking() {
 }
 
 static bool s_dispatchingVulkanFastPathKeyCopy = false;
+static DWORD s_dispatchingVulkanFastPathKeyTime = 0;
+
+static DWORD GetInputEventTime() {
+    return s_dispatchingVulkanFastPathKeyCopy ? s_dispatchingVulkanFastPathKeyTime : static_cast<DWORD>(GetMessageTime());
+}
+
+bool IsKeyDownForVulkanFastPathCopy(DWORD key) {
+    if (!s_dispatchingVulkanFastPathKeyCopy) return false;
+    if (key == VK_CONTROL) return IsKeyDownForVulkanFastPathCopy(VK_LCONTROL) || IsKeyDownForVulkanFastPathCopy(VK_RCONTROL);
+    if (key == VK_SHIFT) return IsKeyDownForVulkanFastPathCopy(VK_LSHIFT) || IsKeyDownForVulkanFastPathCopy(VK_RSHIFT);
+    if (key == VK_MENU) return IsKeyDownForVulkanFastPathCopy(VK_LMENU) || IsKeyDownForVulkanFastPathCopy(VK_RMENU);
+    return s_exactKeyboardKeysDown.contains(key);
+}
+
+bool IsHotkeyKeyHeld(DWORD key, DWORD releasedVk) {
+    if (key == VK_CONTROL) return IsHotkeyKeyHeld(VK_LCONTROL, releasedVk) || IsHotkeyKeyHeld(VK_RCONTROL, releasedVk);
+    if (key == VK_SHIFT) return IsHotkeyKeyHeld(VK_LSHIFT, releasedVk) || IsHotkeyKeyHeld(VK_RSHIFT, releasedVk);
+    if (key == VK_MENU) return IsHotkeyKeyHeld(VK_LMENU, releasedVk) || IsHotkeyKeyHeld(VK_RMENU, releasedVk);
+    if (key == 0 || key == releasedVk) return false;
+
+    if (IsConfiguredInputKeyDown(key)) return true;
+    // The modifier it outputs counts instead. Counting both would make one key two modifiers.
+    if (DoesHiddenKeyOutputModifier(key)) return false;
+    if (IsKeyCurrentlyLowLevelSuppressed(key)) return true;
+    // An early Vulkan copy can run before GetKeyState learns about the keys pressed just before it.
+    return s_dispatchingVulkanFastPathKeyCopy && (s_exactKeyboardKeysDown.contains(key) || IsLowLevelHotkeyKeyDown(key));
+}
+
+bool IsHotkeyPrefixKeyHeld(DWORD key, bool isReleaseHotkey) {
+    if (key == VK_CONTROL) return IsHotkeyPrefixKeyHeld(VK_LCONTROL, isReleaseHotkey) || IsHotkeyPrefixKeyHeld(VK_RCONTROL, isReleaseHotkey);
+    if (key == VK_SHIFT) return IsHotkeyPrefixKeyHeld(VK_LSHIFT, isReleaseHotkey) || IsHotkeyPrefixKeyHeld(VK_RSHIFT, isReleaseHotkey);
+    if (key == VK_MENU) return IsHotkeyPrefixKeyHeld(VK_LMENU, isReleaseHotkey) || IsHotkeyPrefixKeyHeld(VK_RMENU, isReleaseHotkey);
+    // Older versions could not see such a key, except that release hotkeys worked with it.
+    if (IsHiddenKeyIgnoredByHotkeys(key)) return isReleaseHotkey || IsConfiguredInputKeyDown(key);
+    return IsHotkeyKeyHeld(key);
+}
+
+// Event times of the Left Ctrl presses Windows generates for AltGr. Written by the hook thread; the window thread
+// matches them against the message time, which the hook and the window message share.
+static std::deque<DWORD> s_altGrControlPressTimes;
+static std::mutex s_altGrControlPressTimesMutex;
+
+static void NoteAltGrControlPress(DWORD time) {
+    std::lock_guard<std::mutex> lock(s_altGrControlPressTimesMutex);
+    if (s_altGrControlPressTimes.size() >= 16) { s_altGrControlPressTimes.pop_front(); }
+    s_altGrControlPressTimes.push_back(time);
+}
+
+static bool ConsumeAltGrControlPress(DWORD time) {
+    std::lock_guard<std::mutex> lock(s_altGrControlPressTimesMutex);
+    const auto it = std::find(s_altGrControlPressTimes.begin(), s_altGrControlPressTimes.end(), time);
+    if (it == s_altGrControlPressTimes.end()) return false;
+    s_altGrControlPressTimes.erase(it);
+    return true;
+}
 
 // Runs on the window thread for WM_TOOLSCREEN_VULKAN_FAST_PATH_KEY. Posted messages are retrieved ahead of queued input,
 // so the copy reaches the hotkey pipeline (and the game) before the delayed native WM_KEY* message. Each posted message
@@ -4320,6 +4482,7 @@ static void DispatchQueuedVulkanFastPathKeyCopy(HWND hWnd) {
     const LPARAM msgLParam =
         BuildKeyboardMessageLParam(event.scanCodeWithFlags, event.isKeyDown, event.isSystemKey, 1, event.wasDown, !event.isKeyDown);
     s_dispatchingVulkanFastPathKeyCopy = true;
+    s_dispatchingVulkanFastPathKeyTime = event.time;
     (void)SubclassedWndProc(hWnd, msg, static_cast<WPARAM>(event.rawVk), msgLParam);
     s_dispatchingVulkanFastPathKeyCopy = false;
 }
@@ -4412,7 +4575,7 @@ static LRESULT CALLBACK LowLevelKeyboardProc(int code, WPARAM wParam, LPARAM lPa
                 const bool wasAlreadyDown = s_vulkanGuiHotkeyMainDown.exchange(
                     true, std::memory_order_acq_rel);
                 const bool matched = !wasAlreadyDown &&
-                    DoesLowLevelHotkeyChordMatch(cfg->guiHotkey, rawVk);
+                    DoesLowLevelHotkeyChordMatch(cfg->guiHotkey, rawVk) && !IsLongerHotkeyThanGuiHotkeyHeld(*cfg);
                 if (matched) {
                     s_vulkanGuiHotkeyPending.store(
                         true, std::memory_order_release);
@@ -4432,6 +4595,13 @@ static LRESULT CALLBACK LowLevelKeyboardProc(int code, WPARAM wParam, LPARAM lPa
         if (useVulkanFastPath) QueueVulkanFastPathKeyCopy(targetHwnd, *info, wParam, isKeyDown);
         return CallNextHookEx(s_lowLevelKeyboardHook, code, wParam, lParam);
     };
+
+    // AltGr arrives as Right Alt plus this Left Ctrl, which nobody pressed. Windows needs both to type the character.
+    constexpr DWORD kAltGrControlScanCode = 0x21D;
+    if (rawVk == VK_LCONTROL && info->scanCode == kAltGrControlScanCode) {
+        if (isKeyDown) { NoteAltGrControlPress(info->time); }
+        return passThrough();
+    }
 
     LowLevelSuppressedKeyState existingState{};
     bool hasExistingState = false;
@@ -4457,11 +4627,11 @@ static LRESULT CALLBACK LowLevelKeyboardProc(int code, WPARAM wParam, LPARAM lPa
     }
 
     const bool suppressCapsLock = (rawVk == VK_CAPITAL) && IsCapsLockSuppressionEnabled();
-    if (!suppressCapsLock && !ShouldDeepSuppressLowLevelModifierKey(rawVk)) {
+    LowLevelSuppressedKeyState newState{};
+    if (!suppressCapsLock && !ShouldDeepSuppressLowLevelModifierKey(rawVk, newState.countsForHotkeys)) {
         return passThrough();
     }
 
-    LowLevelSuppressedKeyState newState{};
     newState.rawVk = rawVk;
     newState.scanCodeWithFlags = BuildScanCodeWithFlagsFromLowLevelEvent(*info);
     newState.isSystemKey = (rawVk == VK_MENU || rawVk == VK_LMENU || rawVk == VK_RMENU);
@@ -4888,11 +5058,25 @@ static void ReleaseSuppressedLowLevelRebindKeys(HWND hWnd) {
 void ReleaseHeldPassthroughRebindSources(HWND hWnd) {
     std::vector<LowLevelSuppressedKeyState> toRelease;
     {
+        // A source held since before the rebinds went off: its repeats may have pressed the raw key in the game.
+        std::lock_guard<std::mutex> lock(s_heldKeyRebindOutputsMutex);
+        for (const auto& [sourceId, held] : s_heldKeyRebinds) {
+            const DWORD sourceVk = static_cast<DWORD>(sourceId);
+            const bool isMouseButton = sourceId != sourceVk;
+            if (held.outputReleased && !isMouseButton) { toRelease.push_back({ sourceVk, GetScanCodeWithExtendedFlag(sourceVk) }); }
+        }
+    }
+    {
         std::lock_guard<std::mutex> lock(s_passthroughHeldWhileDisabledMutex);
-        if (s_passthroughHeldWhileDisabled.empty()) { return; }
+        // Only the keys a rebind now takes over. The game keeps getting the others, so they stay held.
         for (const auto& [vk, state] : s_passthroughHeldWhileDisabled) {
-            (void)vk;
-            toRelease.push_back(state);
+            const auto matches = [&, heldVk = vk](const KeyRebind& rebind) {
+                return MatchesRebindSourceKey(heldVk, state.rawVk, rebind.fromKey);
+            };
+            if (FindPreferredEnabledKeyRebind(g_config.keyRebinds.rebinds, false, matches) ||
+                FindPreferredEnabledKeyRebind(g_config.keyRebinds.rebinds, true, matches)) {
+                toRelease.push_back(state);
+            }
         }
         s_passthroughHeldWhileDisabled.clear();
     }
@@ -4905,14 +5089,24 @@ void ReleaseHeldPassthroughRebindSources(HWND hWnd) {
     }
 }
 
-void ReleaseActiveLowLevelRebindKeys(HWND hWnd) {
+void ReleaseRebindOutputs(HWND hWnd) {
     s_systemAltTabPassthroughActive = false;
-
-    ReleaseSuppressedLowLevelRebindKeys(hWnd);
 
     ReleaseAllTrackedSyntheticRebindOutputHolds();
     ReleaseAllHeldShiftRebindOutputs(hWnd);
     ReleaseAllHeldKeyRebindOutputs(hWnd);
+
+    std::lock_guard<std::mutex> lock(s_heldKeyRebindOutputsMutex);
+    for (auto& [sourceId, held] : s_heldKeyRebinds) {
+        (void)sourceId;
+        held.outputReleased = true;
+    }
+}
+
+void ReleaseActiveLowLevelRebindKeys(HWND hWnd) {
+    ReleaseSuppressedLowLevelRebindKeys(hWnd);
+    ReleaseRebindOutputs(hWnd);
+    ForgetHeldKeyRebinds();
 
     {
         std::lock_guard<std::mutex> lock(s_passthroughHeldWhileDisabledMutex);
@@ -4963,7 +5157,10 @@ size_t GetActiveSyntheticRebindOutputCountForTest() {
     return s_activeSyntheticRebindOutputsBySource.size();
 }
 
-void ResetExactKeyboardMessageStateForTest() { ResetExactKeyboardMessageState(); }
+void ResetExactKeyboardMessageStateForTest() {
+    ResetExactKeyboardMessageState();
+    ForgetHeldKeyRebinds();
+}
 
 size_t GetUnreboundKeyDownCountForTest() { return s_unreboundKeyDownVks.size(); }
 
@@ -4985,9 +5182,13 @@ void ResetHotkeyRuntimeStateForTest() {
     s_bestMatchKeyCount = 0;
     s_bestMatchKeyCountByMainVk.clear();
     s_activeHoldHotkey.reset();
-    ResetHotkeyKeyDownDispositions();
+    ResetHotkeyPressRecords();
     s_shiftHotkeyPollState = {};
 }
+
+void SetDispatchingVulkanFastPathKeyCopyForTest(bool dispatching) { s_dispatchingVulkanFastPathKeyCopy = dispatching; }
+
+void NoteAltGrControlPressForTest(DWORD time) { NoteAltGrControlPress(time); }
 
 void ClearLowLevelSuppressedKeysForTest() {
     std::lock_guard<std::mutex> lock(s_lowLevelSuppressedKeysMutex);
@@ -5026,6 +5227,7 @@ void QueueSuppressedLowLevelKeyForTest(DWORD vk, UINT scanCodeWithFlags, bool is
     state.rawVk = vk;
     state.scanCodeWithFlags = scanCodeWithFlags;
     state.isSystemKey = isSystemKey;
+    if (const KeyRebind* rebind = FindRebindHidingModifierKey(g_config, vk)) { state.countsForHotkeys = rebind->sourceCountsForHotkeys; }
 
     std::lock_guard<std::mutex> lock(s_lowLevelSuppressedKeysMutex);
     s_lowLevelSuppressedKeys[vk] = state;
@@ -5050,6 +5252,305 @@ bool ShouldDeepSuppressRebindForTest(DWORD fromKey, DWORD toKey) {
     return ShouldDeepSuppressModifierForRebind(rebind, fromKey, fromKey, true, false, triggerVk);
 }
 #endif
+
+static SdlMouseApi s_sdlMouseApi;
+// Set while this thread queues a rebind's own mouse output, which must not be mistaken for the physical button.
+static thread_local bool t_pushingSdlMouseOutput = false;
+
+// The SDL3 window that has the keyboard focus and is in relative mouse mode, or 0 (always 0 on GLFW and LWJGL 2).
+static uint32_t GetRelativeMouseSdlWindowId() {
+    if (!s_sdlMouseApi.pushEvent) {
+        const HMODULE sdl = GetModuleHandleW(L"SDL3.dll");
+        if (!sdl) return 0;
+        SdlMouseApi api;
+        const auto resolve = [&](auto& function, const char* name) {
+            function = reinterpret_cast<std::remove_reference_t<decltype(function)>>(GetProcAddress(sdl, name));
+        };
+        resolve(api.getKeyboardFocus, "SDL_GetKeyboardFocus");
+        resolve(api.getWindowId, "SDL_GetWindowID");
+        resolve(api.getWindowRelativeMouseMode, "SDL_GetWindowRelativeMouseMode");
+        resolve(api.pushEvent, "SDL_PushEvent");
+        resolve(api.getMouseState, "SDL_GetMouseState");
+        resolve(api.filterEvents, "SDL_FilterEvents");
+        if (!api.getKeyboardFocus || !api.getWindowId || !api.getWindowRelativeMouseMode || !api.pushEvent || !api.getMouseState) return 0;
+        s_sdlMouseApi = api;
+    }
+
+    void* window = s_sdlMouseApi.getKeyboardFocus();
+    if (!window || !s_sdlMouseApi.getWindowRelativeMouseMode(window)) return 0;
+    return s_sdlMouseApi.getWindowId(window);
+}
+
+static constexpr uint32_t kSdlEventMouseButtonDown = 0x401;
+static constexpr uint32_t kSdlEventMouseButtonUp = 0x402;
+static constexpr uint32_t kSdlEventMouseWheel = 0x403;
+
+// Layouts of SDL3's SDL_MouseButtonEvent and SDL_MouseWheelEvent inside the 128-byte SDL_Event union.
+struct SdlMouseButtonEvent {
+    uint32_t type;
+    uint32_t reserved;
+    uint64_t timestamp;
+    uint32_t windowID;
+    uint32_t which;
+    uint8_t button;
+    bool down;
+    uint8_t clicks;
+    uint8_t padding;
+    float x;
+    float y;
+};
+struct SdlMouseWheelEvent {
+    uint32_t type;
+    uint32_t reserved;
+    uint64_t timestamp;
+    uint32_t windowID;
+    uint32_t which;
+    float x;
+    float y;
+    uint32_t direction;
+    float mouseX;
+    float mouseY;
+    int32_t integerX;
+    int32_t integerY;
+};
+union SdlMouseEvent {
+    SdlMouseButtonEvent button;
+    SdlMouseWheelEvent wheel;
+    uint8_t padding[128];
+};
+static_assert(offsetof(SdlMouseButtonEvent, x) == 28 && offsetof(SdlMouseWheelEvent, y) == 28 && sizeof(SdlMouseEvent) == 128,
+              "SDL mouse event layout");
+
+static constexpr DWORD kSdlMouseButtonVks[] = { 0, VK_LBUTTON, VK_MBUTTON, VK_RBUTTON, VK_XBUTTON1, VK_XBUTTON2 };
+// In SdlMouseButtonEvent::padding, which SDL does not use: marks a rebind's output in the event queue.
+static constexpr uint8_t kSdlRebindOutputMark = 0xA7;
+
+static void PushSdlMouseEvent(SdlMouseEvent& event) {
+    t_pushingSdlMouseOutput = true;
+    (void)s_sdlMouseApi.pushEvent(&event);
+    t_pushingSdlMouseOutput = false;
+}
+
+static void PushSdlMouseButton(uint32_t windowId, DWORD buttonVk, bool down) {
+    const auto button = std::find(std::begin(kSdlMouseButtonVks), std::end(kSdlMouseButtonVks), buttonVk);
+    if (button == std::end(kSdlMouseButtonVks)) return;
+
+    SdlMouseEvent event{};
+    event.button.type = down ? kSdlEventMouseButtonDown : kSdlEventMouseButtonUp;
+    event.button.windowID = windowId;
+    event.button.button = static_cast<uint8_t>(button - std::begin(kSdlMouseButtonVks));
+    event.button.down = down;
+    event.button.clicks = 1;
+    event.button.padding = kSdlRebindOutputMark;
+    (void)s_sdlMouseApi.getMouseState(&event.button.x, &event.button.y);
+    PushSdlMouseEvent(event);
+}
+
+static void PushSdlMouseWheel(uint32_t windowId, int wheelDelta) {
+    SdlMouseEvent event{};
+    event.wheel.type = kSdlEventMouseWheel;
+    event.wheel.windowID = windowId;
+    event.wheel.y = static_cast<float>(wheelDelta) / WHEEL_DELTA;
+    event.wheel.integerY = wheelDelta / WHEEL_DELTA;
+    (void)s_sdlMouseApi.getMouseState(&event.wheel.mouseX, &event.wheel.mouseY);
+    PushSdlMouseEvent(event);
+}
+
+static bool DoesRebindReplaceSdlMouseSource(DWORD sourceVk) {
+    if (!g_nativeCursorGrabbed.load(std::memory_order_acquire)) return false;
+
+    const auto cfg = GetConfigSnapshot();
+    if (!cfg || !cfg->keyRebinds.enabled) return false;
+    // A hotkey on this button can take the press instead of the rebind and leave the raw button to the game. Only the
+    // window thread can tell; it removes the press from the queue if the rebind takes it.
+    const auto isMainKey = [&](const std::vector<DWORD>& keys) { return !keys.empty() && keys.back() == sourceVk; };
+    for (const auto& hotkey : cfg->hotkeys) {
+        if (isMainKey(hotkey.keys)) return false;
+        for (const auto& alt : hotkey.altSecondaryModes) {
+            if (isMainKey(alt.keys)) return false;
+        }
+    }
+    for (const auto& hotkey : cfg->sensitivityHotkeys) {
+        if (isMainKey(hotkey.keys)) return false;
+    }
+    return FindPreferredEnabledKeyRebind(cfg->keyRebinds.rebinds, false,
+                                         [&](const KeyRebind& rebind) { return rebind.fromKey == sourceVk; }) != nullptr;
+}
+
+// The last press of an SDL button that ran through the event filter.
+struct SdlMousePress {
+    uint64_t timestamp = 0; // SDL's own. The queued event keeps it.
+    DWORD tick = 0;
+    bool seen = false;
+    bool hidden = false;
+};
+static SdlMousePress s_lastSdlMousePresses[std::size(kSdlMouseButtonVks)];
+// The message time of a press the window procedure took before SDL queued it.
+static std::optional<DWORD> s_hideLateSdlMousePresses[std::size(kSdlMouseButtonVks)];
+static std::mutex s_sdlMousePressMutex;
+
+// SDL's raw input thread and the window procedure get the same press at about the same time.
+static bool IsSameMousePressTime(DWORD sdlTick, DWORD messageTime) {
+    constexpr int kMaxDifferenceMs = 50;
+    return std::abs(static_cast<int>(sdlTick - messageTime)) <= kMaxDifferenceMs;
+}
+
+static void ForgetHiddenSdlMousePresses() {
+    std::lock_guard<std::mutex> lock(s_sdlMousePressMutex);
+    s_hiddenSdlMouseButtons.store(0);
+    for (auto& messageTime : s_hideLateSdlMousePresses) { messageTime.reset(); }
+}
+
+struct SdlMousePressRemoval {
+    uint8_t button = 0;
+    uint64_t timestamp = 0;
+    bool removedPress = false;
+    bool removedRelease = false;
+};
+
+static bool KeepSdlEventDuringPressRemoval(void* userdata, void* sdlEvent) {
+    auto& removal = *static_cast<SdlMousePressRemoval*>(userdata);
+    const auto& event = static_cast<const SdlMouseEvent*>(sdlEvent)->button;
+    const bool isPress = event.type == kSdlEventMouseButtonDown;
+    if ((!isPress && event.type != kSdlEventMouseButtonUp) || event.button != removal.button || event.padding == kSdlRebindOutputMark) {
+        return true;
+    }
+    bool& removed = isPress ? removal.removedPress : removal.removedRelease;
+    if (removed || (isPress ? event.timestamp != removal.timestamp : !removal.removedPress)) return true;
+    removed = true;
+    return false;
+}
+
+// Called for a mouse press the window procedure keeps from the game. In relative mouse mode the press also went to SDL's
+// queue, which the game reads after the window messages. Takes it out again, together with its release. If the game
+// already has the press, it gets the release too.
+static void HideSdlMousePressFromGame(DWORD buttonVk) {
+    if (GetRelativeMouseSdlWindowId() == 0 || !s_sdlMouseApi.filterEvents) return;
+    const auto found = std::find(std::begin(kSdlMouseButtonVks), std::end(kSdlMouseButtonVks), buttonVk);
+    if (found == std::end(kSdlMouseButtonVks)) return;
+    const size_t button = static_cast<size_t>(found - std::begin(kSdlMouseButtonVks));
+    const DWORD messageTime = GetInputEventTime();
+
+    std::lock_guard<std::mutex> lock(s_sdlMousePressMutex);
+    SdlMousePress& press = s_lastSdlMousePresses[button];
+    if (!press.seen || !IsSameMousePressTime(press.tick, messageTime)) {
+        s_hideLateSdlMousePresses[button] = messageTime;
+        return;
+    }
+    press.seen = false; // each press has one message
+    if (press.hidden) return;
+
+    SdlMousePressRemoval removal;
+    removal.button = static_cast<uint8_t>(button);
+    removal.timestamp = press.timestamp;
+    s_sdlMouseApi.filterEvents(&KeepSdlEventDuringPressRemoval, &removal);
+    if (removal.removedPress && !removal.removedRelease) { s_hiddenSdlMouseButtons.fetch_or(1u << button); }
+}
+
+// False if the button is also a hotkey's main key and that hotkey, as older versions did, leaves the button to the game.
+static bool CanHideRebindSourceMouseButton(const Config& cfg, DWORD buttonVk) {
+    const auto isMainKey = [&](const std::vector<DWORD>& keys) { return !keys.empty() && keys.back() == buttonVk; };
+    return std::none_of(cfg.hotkeys.begin(), cfg.hotkeys.end(),
+                        [&](const HotkeyConfig& hotkey) {
+                            return !hotkey.blockGrabbedMouseButton &&
+                                   (isMainKey(hotkey.keys) ||
+                                    std::any_of(hotkey.altSecondaryModes.begin(), hotkey.altSecondaryModes.end(),
+                                                [&](const AltSecondaryMode& alt) { return isMainKey(alt.keys); }));
+                        }) &&
+           std::none_of(cfg.sensitivityHotkeys.begin(), cfg.sensitivityHotkeys.end(),
+                        [&](const SensitivityHotkeyConfig& hotkey) { return isMainKey(hotkey.keys); });
+}
+
+// Runs on SDL's raw input thread, and on the window thread for events SDL queues from window messages.
+bool ShouldHideSdlMouseEventFromGame(const void* sdlEvent) {
+    if (!sdlEvent || t_pushingSdlMouseOutput) return false;
+
+    const auto& event = *static_cast<const SdlMouseEvent*>(sdlEvent);
+    if (event.button.type == kSdlEventMouseWheel && event.wheel.y != 0.0f) {
+        return DoesRebindReplaceSdlMouseSource(event.wheel.y > 0.0f ? VK_TOOLSCREEN_SCROLL_UP : VK_TOOLSCREEN_SCROLL_DOWN);
+    }
+    if (event.button.type != kSdlEventMouseButtonDown && event.button.type != kSdlEventMouseButtonUp) return false;
+    if (event.button.button == 0 || event.button.button >= std::size(kSdlMouseButtonVks)) return false;
+
+    // A release follows its press, whatever the config and the cursor do in between. The game would take the release of
+    // a press it never saw for the release of the same button held by another rebind.
+    const uint32_t buttonBit = 1u << event.button.button;
+    std::lock_guard<std::mutex> lock(s_sdlMousePressMutex);
+    if (event.button.type == kSdlEventMouseButtonUp) return (s_hiddenSdlMouseButtons.fetch_and(~buttonBit) & buttonBit) != 0;
+
+    const DWORD tick = GetTickCount();
+    const std::optional<DWORD> lateMessageTime = std::exchange(s_hideLateSdlMousePresses[event.button.button], std::nullopt);
+    const bool hide = DoesRebindReplaceSdlMouseSource(kSdlMouseButtonVks[event.button.button]) ||
+                      (lateMessageTime && IsSameMousePressTime(tick, *lateMessageTime));
+    s_lastSdlMousePresses[event.button.button] = { event.button.timestamp, tick, true, hide };
+    if (hide) {
+        s_hiddenSdlMouseButtons.fetch_or(buttonBit);
+    } else {
+        s_hiddenSdlMouseButtons.fetch_and(~buttonBit);
+    }
+    return hide;
+}
+
+#ifdef TOOLSCREEN_GUI_INTEGRATION_TESTS
+void SetSdlMouseApiForTest(const SdlMouseApi& api) { s_sdlMouseApi = api; }
+#endif
+
+// The MK_* button flags the game should see. SDL3 takes the state of every mouse button from the flags of each button
+// message, so buttons held by a rebind must stay set and physical buttons the game must not see must stay clear.
+// ownButtonVk is the button the message itself presses or releases (0 for none); its flag is already right.
+static WORD ResolveGameMouseKeyFlags(WORD flags, DWORD ownButtonVk) {
+    static constexpr struct {
+        DWORD vk;
+        WORD flag;
+    } kButtons[] = { { VK_LBUTTON, MK_LBUTTON },
+                     { VK_RBUTTON, MK_RBUTTON },
+                     { VK_MBUTTON, MK_MBUTTON },
+                     { VK_XBUTTON1, MK_XBUTTON1 },
+                     { VK_XBUTTON2, MK_XBUTTON2 } };
+
+    std::lock_guard<std::mutex> lock(s_heldKeyRebindOutputsMutex);
+    for (const auto& button : kButtons) {
+        if (button.vk == ownButtonVk || (flags & button.flag) == 0) continue;
+        if (s_heldKeyRebinds.contains(BuildSyntheticRebindOutputSourceId(button.vk, 0, true)) ||
+            s_hotkeyPressDispositions[button.vk] == HotkeyKeyDownDisposition::Blocked) {
+            flags &= ~button.flag;
+        }
+    }
+    for (const auto& [sourceId, out] : s_heldKeyRebindOutputs) {
+        (void)sourceId;
+        // SDL never recorded a queued press, so a flag for it would press the button a second time.
+        if (out.mouseButtonVk == 0 || out.mouseButtonVk == ownButtonVk || out.sdlWindowId != 0) continue;
+        for (const auto& button : kButtons) {
+            if (button.vk == out.mouseButtonVk) { flags |= button.flag; }
+        }
+    }
+    return flags;
+}
+
+static WPARAM ApplyGameMouseKeyFlags(UINT uMsg, WPARAM wParam) {
+    DWORD ownButtonVk = 0;
+    switch (uMsg) {
+    case WM_LBUTTONDOWN:
+    case WM_LBUTTONUP:
+        ownButtonVk = VK_LBUTTON;
+        break;
+    case WM_RBUTTONDOWN:
+    case WM_RBUTTONUP:
+        ownButtonVk = VK_RBUTTON;
+        break;
+    case WM_MBUTTONDOWN:
+    case WM_MBUTTONUP:
+        ownButtonVk = VK_MBUTTON;
+        break;
+    case WM_XBUTTONDOWN:
+    case WM_XBUTTONUP:
+        ownButtonVk = GET_XBUTTON_WPARAM(wParam) == XBUTTON1 ? VK_XBUTTON1 : VK_XBUTTON2;
+        break;
+    default:
+        return wParam;
+    }
+    return MAKEWPARAM(ResolveGameMouseKeyFlags(LOWORD(wParam), ownButtonVk), HIWORD(wParam));
+}
 
 InputHandlerResult HandleInjectedMenuMaskKey(HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM lParam) {
     switch (uMsg) {
@@ -5114,6 +5615,8 @@ static InputHandlerResult ExecuteMatchedKeyRebind(HWND hWnd, UINT uMsg, WPARAM w
     UINT outputScanCode = GetScanCodeWithExtendedFlag(triggerVK);
     if (rebind.useCustomOutput && rebind.customOutputScanCode != 0) {
         outputScanCode = ResolveOutputScanCode(triggerVK, rebind.customOutputScanCode);
+    } else if (rebind.legacyPauseScanCode && triggerVK == VK_PAUSE) {
+        outputScanCode = MapVirtualKey(VK_PAUSE, MAPVK_VK_TO_VSC_EX); // E1 1D, which the game reads as Right Ctrl.
     }
     const bool outputScanIsModifier = IsModifierScanCode(outputScanCode);
 
@@ -5133,7 +5636,7 @@ static InputHandlerResult ExecuteMatchedKeyRebind(HWND hWnd, UINT uMsg, WPARAM w
         setBtn(VK_MBUTTON, MK_MBUTTON, buttonVk == VK_MBUTTON);
         setBtn(VK_XBUTTON1, MK_XBUTTON1, buttonVk == VK_XBUTTON1);
         setBtn(VK_XBUTTON2, MK_XBUTTON2, buttonVk == VK_XBUTTON2);
-        return mk;
+        return ResolveGameMouseKeyFlags(mk, buttonVk);
     };
 
     auto resolveMouseButtonLParam = [&]() -> LPARAM {
@@ -5195,14 +5698,25 @@ static InputHandlerResult ExecuteMatchedKeyRebind(HWND hWnd, UINT uMsg, WPARAM w
     if (IsMouseLikeVk(triggerVK)) {
         LRESULT mouseResult = 0;
         const bool fromKeyIsNonCharMouse = fromKeyIsNonChar;
+        const uint32_t sdlWindowId = GetRelativeMouseSdlWindowId();
 
-        if (IsMouseWheelPseudoVk(triggerVK)) {
+        // Letting the key go is not another notch.
+        if (IsMouseWheelPseudoVk(triggerVK) && !isKeyDown && !rebind.scrollsAgainOnRelease) { return { true, 0 }; }
+
+        if (IsMouseWheelPseudoVk(triggerVK) && sdlWindowId != 0) {
+            PushSdlMouseWheel(sdlWindowId, GetMouseWheelDeltaForPseudoVk(triggerVK));
+        } else if (IsMouseWheelPseudoVk(triggerVK)) {
             const WORD mkState = buildMouseKeyState(0, false);
             const WPARAM newWParam = MAKEWPARAM(mkState, static_cast<WORD>(GetMouseWheelDeltaForPseudoVk(triggerVK)));
             mouseResult = CallWindowProc(g_originalWndProc, hWnd, WM_MOUSEWHEEL, newWParam, resolveMouseWheelLParam());
         } else {
             const LPARAM mouseLParam = resolveMouseButtonLParam();
             auto dispatchMouseButton = [&](bool buttonDown) {
+                if (sdlWindowId != 0) {
+                    PushSdlMouseButton(sdlWindowId, triggerVK, buttonDown);
+                    return;
+                }
+
                 UINT newMsg = 0;
                 WORD mkState = buildMouseKeyState(triggerVK, buttonDown);
                 WPARAM newWParam = mkState;
@@ -5235,9 +5749,11 @@ static InputHandlerResult ExecuteMatchedKeyRebind(HWND hWnd, UINT uMsg, WPARAM w
                 if (isKeyDown && !isAutoRepeatKeyDown) {
                     HeldRebindOutput held;
                     held.mouseButtonVk = triggerVK;
-                    TrackHeldKeyRebindOutput(BuildSyntheticRebindOutputSourceId(rawVkCode, lParam, isMouseButton), held);
+                    held.sdlWindowId = sdlWindowId;
+                    TrackHeldKeyRebindOutput(hWnd, BuildSyntheticRebindOutputSourceId(rawVkCode, lParam, isMouseButton), held, false);
                 }
-                dispatchMouseButton(isKeyDown);
+                // Mouse buttons do not auto-repeat, and GLFW reports every button-down message as a new click.
+                if (!isAutoRepeatKeyDown) { dispatchMouseButton(isKeyDown); }
             }
         }
 
@@ -5275,6 +5791,7 @@ static InputHandlerResult ExecuteMatchedKeyRebind(HWND hWnd, UINT uMsg, WPARAM w
             (void)SendSyntheticRebindOutput(outputScanCode, false);
         } else {
             if (isKeyDown) {
+                if (!isMouseButton) { MarkHiddenKeyOutputsModifier(static_cast<DWORD>(syntheticOutputSourceId)); }
                 TrackSyntheticRebindOutputHold(syntheticOutputSourceId, outputScanCode);
             } else if (!ReleaseTrackedSyntheticRebindOutputHold(syntheticOutputSourceId)) {
                 (void)SendSyntheticRebindOutput(outputScanCode, false);
@@ -5319,16 +5836,15 @@ static InputHandlerResult ExecuteMatchedKeyRebind(HWND hWnd, UINT uMsg, WPARAM w
     const DWORD shiftSourceVk = isMouseButton ? 0 : NormalizeModifierVkFromKeyMessage(rawVkCode, lParam);
     if (shiftSourceVk == VK_LSHIFT || shiftSourceVk == VK_RSHIFT) {
         if (isKeyDown) {
-            if (!isAutoRepeatKeyDown) {
-                TrackHeldShiftRebindOutput(shiftSourceVk, { msgVk, outputScanCode, outputHasAltContext });
-            }
+            TrackHeldShiftRebindOutput(shiftSourceVk, { msgVk, outputScanCode, outputHasAltContext });
         } else {
             UntrackHeldShiftRebindOutput(shiftSourceVk);
         }
     } else {
-        if (isKeyDown && !isAutoRepeatKeyDown) {
+        // The game takes a repeat of a key it does not consider down as a press, so repeats are tracked as well.
+        if (isKeyDown) {
             const uint64_t heldKeySourceId = BuildSyntheticRebindOutputSourceId(rawVkCode, lParam, isMouseButton);
-            TrackHeldKeyRebindOutput(heldKeySourceId, { msgVk, outputScanCode, outputHasAltContext });
+            TrackHeldKeyRebindOutput(hWnd, heldKeySourceId, { msgVk, outputScanCode, outputHasAltContext }, isAutoRepeatKeyDown);
         }
     }
 
@@ -5353,7 +5869,14 @@ static void UntrackHeldShiftRebindOutput(DWORD sourceVk) {
 
 // Sends the button-up for a held mouse-button rebind output, with the current modifier and button state and the
 // cursor's client position, as the rebind's own release would.
-static LRESULT InjectHeldMouseRebindOutputUp(HWND hWnd, DWORD buttonVk) {
+static LRESULT InjectHeldMouseRebindOutputUp(HWND hWnd, const HeldRebindOutput& out) {
+    const DWORD buttonVk = out.mouseButtonVk;
+    const uint32_t sdlWindowId = out.sdlWindowId != 0 ? out.sdlWindowId : GetRelativeMouseSdlWindowId();
+    if (sdlWindowId != 0) {
+        PushSdlMouseButton(sdlWindowId, buttonVk, false);
+        return 0;
+    }
+
     WORD mk = 0;
     if ((GetKeyState(VK_CONTROL) & 0x8000) != 0) mk |= MK_CONTROL;
     if ((GetKeyState(VK_SHIFT) & 0x8000) != 0) mk |= MK_SHIFT;
@@ -5365,6 +5888,7 @@ static LRESULT InjectHeldMouseRebindOutputUp(HWND hWnd, DWORD buttonVk) {
     addButton(VK_MBUTTON, MK_MBUTTON);
     addButton(VK_XBUTTON1, MK_XBUTTON1);
     addButton(VK_XBUTTON2, MK_XBUTTON2);
+    mk = ResolveGameMouseKeyFlags(mk, buttonVk);
 
     UINT msg = 0;
     WPARAM wParam = mk;
@@ -5391,15 +5915,22 @@ static LRESULT InjectHeldMouseRebindOutputUp(HWND hWnd, DWORD buttonVk) {
 }
 
 static LRESULT InjectHeldShiftRebindOutputKeyUp(HWND hWnd, const HeldRebindOutput& out) {
-    if (out.mouseButtonVk != 0) return InjectHeldMouseRebindOutputUp(hWnd, out.mouseButtonVk);
+    if (out.mouseButtonVk != 0) return InjectHeldMouseRebindOutputUp(hWnd, out);
     const UINT keyUpMsg = out.altContext ? WM_SYSKEYUP : WM_KEYUP;
     const LPARAM lp = BuildKeyboardMessageLParam(out.outputScanCode, false, out.altContext, 1, true, true);
     return CallWindowProc(g_originalWndProc, hWnd, keyUpMsg, out.msgVk, lp);
 }
 
-static void ReconcileHeldShiftRebindOutputs(HWND hWnd) {
-    if (!IsPhysicalShiftKeyDown(VK_LSHIFT)) { (void)ReleaseTrackedSyntheticRebindOutputHold(VK_LSHIFT); }
-    if (!IsPhysicalShiftKeyDown(VK_RSHIFT)) { (void)ReleaseTrackedSyntheticRebindOutputHold(VK_RSHIFT); }
+static bool IsHeldShiftRebindOutputTracked(DWORD sourceVk) {
+    std::lock_guard<std::mutex> lock(s_heldShiftRebindOutputsMutex);
+    return s_heldShiftRebindOutputs.contains(sourceVk);
+}
+
+// releasedVk is the key the current event releases, or 0. HandleKeyRebinding releases its own output.
+static void ReconcileHeldShiftRebindOutputs(HWND hWnd, DWORD releasedVk) {
+    for (const DWORD shiftVk : { VK_LSHIFT, VK_RSHIFT }) {
+        if (shiftVk != releasedVk && !IsPhysicalShiftKeyDown(shiftVk)) { (void)ReleaseTrackedSyntheticRebindOutputHold(shiftVk); }
+    }
 
     std::vector<HeldRebindOutput> toRelease;
     {
@@ -5432,10 +5963,32 @@ static void ReleaseAllHeldShiftRebindOutputs(HWND hWnd) {
     }
 }
 
-static void TrackHeldKeyRebindOutput(uint64_t sourceId, const HeldRebindOutput& out) {
+static void TrackHeldKeyRebindOutput(HWND hWnd, uint64_t sourceId, const HeldRebindOutput& out, bool isAutoRepeat) {
     if (sourceId == 0 || (out.outputScanCode == 0 && out.mouseButtonVk == 0)) { return; }
+    std::optional<HeldRebindOutput> replaced;
+    {
+        std::lock_guard<std::mutex> lock(s_heldKeyRebindOutputsMutex);
+        const auto [it, inserted] = s_heldKeyRebindOutputs.try_emplace(sourceId, out);
+        if (!inserted) {
+            if (isAutoRepeat && (it->second.msgVk != out.msgVk || it->second.outputScanCode != out.outputScanCode ||
+                                 it->second.mouseButtonVk != out.mouseButtonVk)) {
+                replaced = it->second;
+            }
+            it->second = out;
+        }
+    }
+    // A shift layer can change the output while the source stays held; the old output would never be released.
+    if (replaced) { InjectHeldShiftRebindOutputKeyUp(hWnd, *replaced); }
+}
+
+// A source's key-up takes its rebind out of the record; a repeat only looks it up.
+static std::optional<HeldKeyRebind> FindHeldKeyRebind(uint64_t sourceId, bool take) {
     std::lock_guard<std::mutex> lock(s_heldKeyRebindOutputsMutex);
-    s_heldKeyRebindOutputs[sourceId] = out;
+    const auto it = s_heldKeyRebinds.find(sourceId);
+    if (it == s_heldKeyRebinds.end()) { return std::nullopt; }
+    std::optional<HeldKeyRebind> held = it->second;
+    if (take) { s_heldKeyRebinds.erase(it); }
+    return held;
 }
 
 static bool ReleaseTrackedHeldKeyRebindOutput(HWND hWnd, uint64_t sourceId, LRESULT& outResult) {
@@ -5555,8 +6108,11 @@ InputHandlerResult HandleKeyRebinding(HWND hWnd, UINT uMsg, WPARAM wParam, LPARA
     }
 
     const uint64_t syntheticOutputSourceId = BuildSyntheticRebindOutputSourceId(rawVkCode, lParam, isMouseButton);
+    const bool isAutoRepeatKeyDown = !isMouseButton && isKeyDown && IsTrackedExactAutoRepeatKeyDown(uMsg, wParam, lParam);
+    std::optional<HeldKeyRebind> heldRebind = FindHeldKeyRebind(syntheticOutputSourceId, !isAutoRepeatKeyDown);
+    if (isKeyDown && !isAutoRepeatKeyDown) { heldRebind.reset(); }
     if (!isMouseButton && (rawVkCode == VK_SHIFT || rawVkCode == VK_LSHIFT || rawVkCode == VK_RSHIFT)) {
-        ReconcileHeldShiftRebindOutputs(hWnd);
+        ReconcileHeldShiftRebindOutputs(hWnd, isKeyDown ? 0 : static_cast<DWORD>(syntheticOutputSourceId));
     }
     if (!isKeyDown && ReleaseTrackedSyntheticRebindOutputHold(syntheticOutputSourceId)) {
         return { true, 0 };
@@ -5575,8 +6131,6 @@ InputHandlerResult HandleKeyRebinding(HWND hWnd, UINT uMsg, WPARAM wParam, LPARA
 
     if (isMouseButton && g_showGui.load(std::memory_order_acquire)) { return { false, 0 }; }
 
-    const bool isAutoRepeatKeyDown = !isMouseButton && isKeyDown && IsTrackedExactAutoRepeatKeyDown(uMsg, wParam, lParam);
-
     // Use config snapshot for thread-safe access to key rebinds
     auto rebindCfg = GetInputConfigSnapshotCachedForThread();
     const bool rebindsEnabled = rebindCfg && rebindCfg->keyRebinds.enabled;
@@ -5592,7 +6146,11 @@ InputHandlerResult HandleKeyRebinding(HWND hWnd, UINT uMsg, WPARAM wParam, LPARA
         }
         return { false, 0 };
     }
-    const bool cursorVisible = IsCursorVisible();
+    // The output is already up and the game never saw this press. A second release could end another key's hold.
+    if (!isKeyDown && heldRebind && heldRebind->outputReleased && !IsHeldShiftRebindOutputTracked(passthroughVk)) {
+        return { true, 0 };
+    }
+    const bool cursorVisible = IsGameCursorFree();
 
     const bool allowSystemAltTab = !isMouseButton && rebindCfg->keyRebinds.allowSystemAltTab;
     const bool currentIsAlt = !isMouseButton && (IsAltVk(vkCode) || IsAltVk(rawVkCode));
@@ -5609,17 +6167,28 @@ InputHandlerResult HandleKeyRebinding(HWND hWnd, UINT uMsg, WPARAM wParam, LPARA
         return { false, 0 };
     }
 
+    if (isAutoRepeatKeyDown && s_unreboundKeyDownVks.contains(passthroughVk)) { return { false, 0 }; }
+
     const DWORD matchVk = isMouseButton ? vkCode : NormalizeModifierVkFromKeyMessage(rawVkCode, lParam);
-    const KeyRebind* matchedRebind = FindPreferredEnabledKeyRebindForInput(*rebindCfg, cursorVisible, matchVk, rawVkCode);
+    const KeyRebind* matchedRebind =
+        heldRebind ? &heldRebind->rebind : FindPreferredEnabledKeyRebindForInput(*rebindCfg, cursorVisible, matchVk, rawVkCode);
+    const bool sourceStaysDown = isKeyDown && !IsMouseWheelPseudoVk(rawVkCode);
     if (matchedRebind != nullptr) {
         if (isKeyDown && !isAutoRepeatKeyDown) {
             s_unreboundKeyDownVks.erase(passthroughVk);
+        }
+        if (sourceStaysDown && !heldRebind) {
+            std::lock_guard<std::mutex> lock(s_heldKeyRebindOutputsMutex);
+            s_heldKeyRebinds[syntheticOutputSourceId] = { *matchedRebind };
+        }
+        if (isMouseButton && sourceStaysDown && CanHideRebindSourceMouseButton(*rebindCfg, rawVkCode)) {
+            HideSdlMousePressFromGame(rawVkCode);
         }
         return ExecuteMatchedKeyRebind(hWnd, uMsg, wParam, lParam, rawVkCode, vkCode, isMouseButton, isKeyDown,
                                        isAutoRepeatKeyDown, *matchedRebind);
     }
 
-    if (isKeyDown && !isAutoRepeatKeyDown && !isMouseButton) {
+    if (sourceStaysDown && !isAutoRepeatKeyDown) {
         s_unreboundKeyDownVks.insert(passthroughVk);
     }
 
@@ -5660,11 +6229,13 @@ InputHandlerResult HandleCustomCharNoRebind(HWND hWnd, UINT uMsg, WPARAM wParam,
     return { true, DefWindowProc(hWnd, forwardedMsg, wParam, lParam) };
 }
 
-static const KeyRebind* FindPreferredEnabledKeyRebindForChar(const Config& cfg, bool cursorVisible, WCHAR inputChar) {
+static const KeyRebind* FindPreferredEnabledKeyRebindForChar(const Config& cfg, bool cursorVisible, WCHAR inputChar,
+                                                             DWORD sourceVk) {
     struct CachedLookup {
         uint64_t configVersion = ~uint64_t{ 0 };
         HKL keyboardLayout = nullptr;
         WCHAR inputChar = 0;
+        DWORD sourceVk = 0;
         bool cursorVisible = false;
         bool valid = false;
         size_t matchedIndex = static_cast<size_t>(-1);
@@ -5674,7 +6245,7 @@ static const KeyRebind* FindPreferredEnabledKeyRebindForChar(const Config& cfg, 
     const uint64_t version = g_configSnapshotVersion.load(std::memory_order_acquire);
     const HKL keyboardLayout = GetKeyboardLayout(0);
     if (cache.valid && cache.configVersion == version && cache.keyboardLayout == keyboardLayout &&
-        cache.inputChar == inputChar && cache.cursorVisible == cursorVisible) {
+        cache.inputChar == inputChar && cache.sourceVk == sourceVk && cache.cursorVisible == cursorVisible) {
         return cache.matchedIndex < cfg.keyRebinds.rebinds.size()
                    ? &cfg.keyRebinds.rebinds[cache.matchedIndex]
                    : nullptr;
@@ -5683,8 +6254,10 @@ static const KeyRebind* FindPreferredEnabledKeyRebindForChar(const Config& cfg, 
     const KeyRebind* match = FindPreferredEnabledKeyRebind(
         cfg.keyRebinds.rebinds,
         cursorVisible,
-        [inputChar](const KeyRebind& rebind) {
+        [inputChar, sourceVk](const KeyRebind& rebind) {
             if (rebind.fromKey == 0 || (rebind.toKey == 0 && !IsConsumeOnlyKeyRebind(rebind))) return false;
+            // Another key can type the same character, such as 1 on the numpad.
+            if (sourceVk != 0 && !MatchesRebindSourceKey(sourceVk, sourceVk, rebind.fromKey)) return false;
 
             WCHAR fromUnshifted = 0;
             WCHAR fromShifted = 0;
@@ -5697,6 +6270,7 @@ static const KeyRebind* FindPreferredEnabledKeyRebindForChar(const Config& cfg, 
     cache.configVersion = version;
     cache.keyboardLayout = keyboardLayout;
     cache.inputChar = inputChar;
+    cache.sourceVk = sourceVk;
     cache.cursorVisible = cursorVisible;
     cache.valid = true;
     cache.matchedIndex = match ? static_cast<size_t>(match - cfg.keyRebinds.rebinds.data()) : static_cast<size_t>(-1);
@@ -5711,10 +6285,11 @@ InputHandlerResult HandleCharRebinding(HWND hWnd, UINT uMsg, WPARAM wParam, LPAR
     if (!charRebindCfg || !charRebindCfg->keyRebinds.enabled) { return { false, 0 }; }
     const bool logHotkeyDebug = charRebindCfg->debug.showHotkeyDebug &&
                                 (lParam & (static_cast<LPARAM>(1) << 30)) == 0;
-    const bool cursorVisible = IsCursorVisible();
+    const bool cursorVisible = IsGameCursorFree();
 
     WCHAR inputChar = static_cast<WCHAR>(wParam);
-    const KeyRebind* matchedRebind = FindPreferredEnabledKeyRebindForChar(*charRebindCfg, cursorVisible, inputChar);
+    const KeyRebind* matchedRebind =
+        FindPreferredEnabledKeyRebindForChar(*charRebindCfg, cursorVisible, inputChar, GetPressedVkForChar(lParam));
     if (matchedRebind != nullptr) {
         const KeyRebind& rebind = *matchedRebind;
         if (IsConsumeOnlyKeyRebind(rebind)) {
@@ -5930,6 +6505,19 @@ static bool ConfigUsesExactShiftHotkeys(const Config& cfg) {
     return false;
 }
 
+// The key or mouse button a message presses (or repeats), else 0.
+static DWORD ResolveInputDownVk(UINT uMsg, WPARAM wParam, LPARAM lParam) {
+    switch (uMsg) {
+    case WM_KEYDOWN:
+    case WM_SYSKEYDOWN: return ResolveEffectiveKeyboardVkForMessage(uMsg, wParam, lParam);
+    case WM_LBUTTONDOWN: return VK_LBUTTON;
+    case WM_RBUTTONDOWN: return VK_RBUTTON;
+    case WM_MBUTTONDOWN: return VK_MBUTTON;
+    case WM_XBUTTONDOWN: return GET_XBUTTON_WPARAM(wParam) == XBUTTON1 ? VK_XBUTTON1 : VK_XBUTTON2;
+    default: return 0;
+    }
+}
+
 static void ResetShiftHotkeyPollingState(HWND hWnd) {
     const HWND targetHwnd = hWnd ? hWnd : g_subclassedHwnd.load(std::memory_order_acquire);
     if (s_shiftHotkeyPollState.timerArmed && targetHwnd && IsWindow(targetHwnd)) {
@@ -6119,6 +6707,7 @@ LRESULT CALLBACK SubclassedWndProc(HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM l
         DispatchQueuedVulkanFastPathKeyCopy(hWnd);
         return 0;
     }
+    if (!isLocalRepeatTagged) { RecordPressedVkForChars(uMsg, wParam, lParam); }
     if (!isLocalRepeatTagged && ConsumeNativeVulkanFastPathDuplicate(uMsg, wParam, lParam)) {
         return 0;
     }
@@ -6177,6 +6766,9 @@ LRESULT CALLBACK SubclassedWndProc(HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM l
         RegisterBindingInputEvent(uMsg, wParam, lParam);
     }
 
+    // Before the sync below, which can return early after it centres the window.
+    if (IsConfinedCursorAreaChange(hWnd, uMsg, lParam)) { (void)ApplyConfineCursorToGameWindow(); }
+
     // Keep all window metrics/cache updates in one place to avoid split-brain resize state.
     SyncWindowMetricsFromMessage(hWnd, uMsg, wParam, lParam);
 
@@ -6191,7 +6783,20 @@ LRESULT CALLBACK SubclassedWndProc(HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM l
 
     if (uMsg == WM_TOOLSCREEN_APPLY_FOCUS_REGAIN_SIZE) {
         s_deferredFocusRegainWmSizePending.store(false, std::memory_order_relaxed);
+        if (const auto cfg = GetConfigSnapshot()) { ReleaseHoldHotkeyLetGoInBackground(*cfg); }
         ResendCurrentModeWmSize(hWnd, "input_hook:focus_regain_deferred");
+        return 0;
+    }
+
+    // Minecraft 26.x goes back to the window's own size on a display change, without a resize. This runs once SDL has
+    // queued that event, so the mode size sent here follows it.
+    if (uMsg == WM_DISPLAYCHANGE) { (void)PostMessage(hWnd, WM_TOOLSCREEN_SDL_DISPLAY_CHANGED, 0, 0); }
+    if (uMsg == WM_TOOLSCREEN_SDL_DISPLAY_CHANGED) {
+        int clientW = 0;
+        int clientH = 0;
+        if (ForgetLastSdlGameWindowResize(hWnd) && !IsIconic(hWnd) && TryGetClientSize(hWnd, clientW, clientH)) {
+            ForwardWmSizeToSdlWindow(hWnd, SIZE_RESTORED, MAKELPARAM(clientW, clientH), GetPublishedCurrentModeId());
+        }
         return 0;
     }
 
@@ -6202,6 +6807,22 @@ LRESULT CALLBACK SubclassedWndProc(HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM l
 
     result = HandleInjectedMenuMaskKey(hWnd, uMsg, wParam, lParam);
     if (result.consumed) return result.result;
+
+    if (const DWORD downVk = ResolveInputDownVk(uMsg, wParam, lParam); downVk != 0) {
+        if (IsTrackedExactAutoRepeatKeyDown(uMsg, wParam, lParam)) {
+            if (GetHotkeyPressDisposition(downVk) == HotkeyKeyDownDisposition::Blocked) return 0;
+        } else {
+            SetHotkeyPressDisposition(downVk, HotkeyKeyDownDisposition::None);
+            // The settings can take the release of a rebound mouse button, which leaves its record behind.
+            if (IsMouseButtonVk(downVk)) { (void)FindHeldKeyRebind(BuildSyntheticRebindOutputSourceId(downVk, 0, true), true); }
+            if (downVk == VK_LCONTROL && ConsumeAltGrControlPress(GetInputEventTime()) && !g_showGui.load(std::memory_order_acquire) &&
+                !IsWindowOverlayFocused()) {
+                // Nobody pressed this Ctrl, so it is no hotkey or rebind source. Its repeats and key-up follow it.
+                s_unreboundKeyDownVks.insert(VK_LCONTROL);
+                return CallWindowProc(g_originalWndProc, hWnd, uMsg, wParam, lParam);
+            }
+        }
+    }
 
     switch (uMsg) {
     case WM_KEYDOWN:
@@ -6264,7 +6885,11 @@ LRESULT CALLBACK SubclassedWndProc(HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM l
     if (result.consumed) return result.result;
 
     result = HandleWindowOverlayMouse(hWnd, uMsg, wParam, lParam);
-    if (result.consumed) return result.result;
+    if (result.consumed) {
+        // The game did not see this press, so messages it gets during the hold must not report the button.
+        if (const DWORD downVk = ResolveInputDownVk(uMsg, wParam, lParam); downVk != 0) { MarkHotkeyPressBlocked(downVk); }
+        return result.result;
+    }
 
     result = HandleGuiInputBlocking(hWnd, uMsg, wParam, lParam);
     if (result.consumed) return result.result;
@@ -6278,6 +6903,8 @@ LRESULT CALLBACK SubclassedWndProc(HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM l
         result = HandleWmSizeModeDimensions(hWnd, uMsg, wParam, lParam, currentModeId);
         if (result.consumed) return result.result;
     }
+
+    wParam = ApplyGameMouseKeyFlags(uMsg, wParam);
 
     switch (uMsg) {
     case WM_KEYDOWN:

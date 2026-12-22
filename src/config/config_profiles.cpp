@@ -649,6 +649,15 @@ static void ApplyProfileSwitchRuntimeConfig(const Config& previousConfig) {
 
     ApplyKeyRepeatSettings();
 
+    if (previousConfig.keyRebinds.enabled != g_config.keyRebinds.enabled) {
+        const HWND hwnd = g_minecraftHwnd.load(std::memory_order_relaxed);
+        if (g_config.keyRebinds.enabled) {
+            ReleaseHeldPassthroughRebindSources(hwnd);
+        } else {
+            ReleaseRebindOutputs(hwnd);
+        }
+    }
+
     if (g_config.confineCursor) {
         ApplyConfineCursorToGameWindow();
     } else {

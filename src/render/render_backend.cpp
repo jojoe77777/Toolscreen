@@ -22,6 +22,12 @@ bool TryLatchRenderBackend(RenderBackend backend) {
     return expected == backend;
 }
 
+#ifdef TOOLSCREEN_GUI_INTEGRATION_TESTS
+void SetRenderBackendForTests(RenderBackend backend) {
+    g_renderBackend.store(backend, std::memory_order_release);
+}
+#endif
+
 bool IsRenderBackendReady() {
     switch (GetRenderBackend()) {
     case RenderBackend::OpenGL:

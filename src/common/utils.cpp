@@ -1911,6 +1911,12 @@ bool IsCursorVisible() {
     return cur != NULL && cur != g_specialCursorHandle.load();
 }
 
+bool IsGameCursorFree() {
+    if (IsCursorVisible()) { return true; }
+    // SDL3 only: other versions hide the cursor when they grab it and at no other time.
+    return g_lastSdlCursorWindow.load(std::memory_order_acquire) != nullptr && !g_nativeCursorGrabbed.load(std::memory_order_acquire);
+}
+
 bool IsHardcodedMode(const std::string& id) {
     return EqualsIgnoreCase(id, "Fullscreen") || EqualsIgnoreCase(id, "EyeZoom") || EqualsIgnoreCase(id, "Preemptive") ||
            EqualsIgnoreCase(id, "Thin") || EqualsIgnoreCase(id, "Wide");
@@ -2811,8 +2817,8 @@ bool IsConfiguredInputKeyDown(DWORD key) {
     auto isKeyboardKeyDown = [](int vk) {
         return (GetKeyState(vk) & 0x8000) != 0;
     };
-    auto isMouseKeyDown = [](int vk) {
-        return (GetAsyncKeyState(vk) & 0x8000) != 0;
+    auto isMouseKeyDown = [](DWORD vk) {
+        return (GetLogicalAsyncKeyState(vk) & 0x8000) != 0;
     };
 
     switch (key) {
@@ -2839,14 +2845,15 @@ bool IsConfiguredInputKeyDown(DWORD key) {
     case VK_MBUTTON:
     case VK_XBUTTON1:
     case VK_XBUTTON2:
-        return isMouseKeyDown(static_cast<int>(key));
+        return isMouseKeyDown(key);
     default:
         return isKeyboardKeyDown(static_cast<int>(key));
     }
 }
 
 bool CheckHotkeyMatch(const std::vector<DWORD>& keys, WPARAM wParam, const std::vector<DWORD>& exclusionKeys, bool skipLiveKeyStateChecks,
-                      size_t minKeyCount, WPARAM rawWParam, bool hasIncomingKeyState, bool incomingIsKeyDown, bool skipExclusionChecks) {
+                      size_t minKeyCount, WPARAM rawWParam, bool hasIncomingKeyState, bool incomingIsKeyDown, bool skipExclusionChecks,
+                      bool isReleaseHotkey) {
     PROFILE_SCOPE_CAT("Hotkey Match Check", "Game Logic");
     if (keys.empty()) return false;
     if (keys.size() < minKeyCount) return false;
@@ -2953,6 +2960,7 @@ bool CheckHotkeyMatch(const std::vector<DWORD>& keys, WPARAM wParam, const std::
             } else {
                 excludedPressed = IsConfiguredInputKeyDown(excluded_key) || IsKeyCurrentlyLowLevelSuppressed(excluded_key);
             }
+            excludedPressed = excludedPressed || IsKeyDownForVulkanFastPathCopy(excluded_key);
 
             if (excludedPressed) {
                 if (g_config.debug.showHotkeyDebug) { Log("[Hotkey] FAIL: Exclusion key " + std::to_string(excluded_key) + " is pressed"); }
@@ -3071,39 +3079,39 @@ bool CheckHotkeyMatch(const std::vector<DWORD>& keys, WPARAM wParam, const std::
                 " RAlt=" + std::to_string(ralt_down));
         }
 
-        if (requires_lctrl && !lctrl_down) {
+        if (requires_lctrl && !IsHotkeyPrefixKeyHeld(VK_LCONTROL, isReleaseHotkey)) {
             if (s_enableHotkeyDebug) Log("[Hotkey] FAIL: Left Ctrl required but not pressed");
             return false;
         }
-        if (requires_rctrl && !rctrl_down) {
+        if (requires_rctrl && !IsHotkeyPrefixKeyHeld(VK_RCONTROL, isReleaseHotkey)) {
             if (s_enableHotkeyDebug) Log("[Hotkey] FAIL: Right Ctrl required but not pressed");
             return false;
         }
-        if (requires_ctrl && !ctrl_down_now) {
+        if (requires_ctrl && !IsHotkeyPrefixKeyHeld(VK_CONTROL, isReleaseHotkey)) {
             if (s_enableHotkeyDebug) Log("[Hotkey] FAIL: Ctrl required but not pressed");
             return false;
         }
-        if (requires_lshift && !lshift_down) {
+        if (requires_lshift && !IsHotkeyPrefixKeyHeld(VK_LSHIFT, isReleaseHotkey)) {
             if (s_enableHotkeyDebug) Log("[Hotkey] FAIL: Left Shift required but not pressed");
             return false;
         }
-        if (requires_rshift && !rshift_down) {
+        if (requires_rshift && !IsHotkeyPrefixKeyHeld(VK_RSHIFT, isReleaseHotkey)) {
             if (s_enableHotkeyDebug) Log("[Hotkey] FAIL: Right Shift required but not pressed");
             return false;
         }
-        if (requires_shift && !shift_down_now) {
+        if (requires_shift && !IsHotkeyPrefixKeyHeld(VK_SHIFT, isReleaseHotkey)) {
             if (s_enableHotkeyDebug) Log("[Hotkey] FAIL: Shift required but not pressed");
             return false;
         }
-        if (requires_lalt && !lalt_down) {
+        if (requires_lalt && !IsHotkeyPrefixKeyHeld(VK_LMENU, isReleaseHotkey)) {
             if (s_enableHotkeyDebug) Log("[Hotkey] FAIL: Left Alt required but not pressed");
             return false;
         }
-        if (requires_ralt && !ralt_down) {
+        if (requires_ralt && !IsHotkeyPrefixKeyHeld(VK_RMENU, isReleaseHotkey)) {
             if (s_enableHotkeyDebug) Log("[Hotkey] FAIL: Right Alt required but not pressed");
             return false;
         }
-        if (requires_alt && !alt_down_now) {
+        if (requires_alt && !IsHotkeyPrefixKeyHeld(VK_MENU, isReleaseHotkey)) {
             if (s_enableHotkeyDebug) Log("[Hotkey] FAIL: Alt required but not pressed");
             return false;
         }
@@ -3113,7 +3121,7 @@ bool CheckHotkeyMatch(const std::vector<DWORD>& keys, WPARAM wParam, const std::
             if (isModifierKey(requiredKey)) continue;
             if (requiredKey == 0) continue;
 
-            if (!IsConfiguredInputKeyDown(requiredKey)) {
+            if (!IsHotkeyPrefixKeyHeld(requiredKey, isReleaseHotkey)) {
                 if (s_enableHotkeyDebug) {
                     Log("[Hotkey] FAIL: Required key " + std::to_string(requiredKey) + " is not pressed");
                 }

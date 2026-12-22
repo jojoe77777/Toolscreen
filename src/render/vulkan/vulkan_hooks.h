@@ -116,7 +116,9 @@ struct QueueMetadata {
 };
 
 struct TrackingSnapshot {
+    // The newest instance that still exists.
     VkInstance instance = VK_NULL_HANDLE;
+    std::vector<VkInstance> instances;
     std::unordered_map<VkDevice, DeviceDispatch> devices;
     // Dispatch immediately below the Toolscreen redirect layer. Minecraft's
     // calls use devices; Toolscreen-owned renderer work uses nativeDevices so
@@ -132,6 +134,12 @@ struct TrackingSnapshot {
     std::unordered_map<VkCommandBuffer, uint32_t> commandBufferFamilies;
 };
 
+void AddInstance(TrackingSnapshot& snapshot, VkInstance instance);
+void RemoveInstance(TrackingSnapshot& snapshot, VkInstance instance);
+
+// Holds the ID of the process that turned on the Vulkan layer. Programs it starts inherit the variable.
+inline constexpr wchar_t kLayerHostPidVariable[] = L"TOOLSCREEN_LAYER_HOST_PID";
+
 std::shared_ptr<const TrackingSnapshot> GetSnapshot();
 bool InstallIfAvailable();
 bool EnableProcessLocalObsRedirectLayer(HMODULE toolscreenModule);
@@ -142,5 +150,8 @@ void Shutdown();
 // Used by ImGui's Vulkan backend. It deliberately returns the real functions,
 // not Toolscreen wrappers, so Toolscreen's own resource work cannot recurse.
 PFN_vkVoidFunction LoadRealFunction(const char* name, void* userData);
+// For functions of device extensions: null when the device does not have the extension. LoadRealFunction would return a
+// loader function that crashes when called.
+PFN_vkVoidFunction LoadDeviceExtensionFunction(const char* name, VkDevice device);
 
 } // namespace VulkanHooks

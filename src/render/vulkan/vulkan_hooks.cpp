@@ -9,9 +9,14 @@
 #include "version.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cstring>
 #include <mutex>
 #include <string_view>
+
+std::chrono::duration<double, std::milli> LimitFrameRate(int targetFPS);
+extern std::atomic<double> g_lastFrameTimeMs;
+extern std::atomic<double> g_originalFrameTimeMs;
 
 namespace {
 
@@ -22,6 +27,8 @@ std::mutex g_trackingWriteMutex;
 std::atomic<bool> g_installed{ false };
 std::atomic<bool> g_loggedFirstBlit{ false };
 std::atomic<bool> g_loggedFinalBlitDecision{ false };
+// Time Toolscreen spent in the current frame, for the performance overlay
+std::atomic<double> g_frameOverheadMs{ 0.0 };
 
 std::atomic<PFN_vkGetInstanceProcAddr> g_realGetInstanceProcAddr{ nullptr };
 std::atomic<PFN_vkGetDeviceProcAddr> g_realGetDeviceProcAddr{ nullptr };
@@ -268,7 +275,7 @@ VKAPI_ATTR VkResult VKAPI_CALL hkCreateInstance(const VkInstanceCreateInfo* info
     if (!createInstance) { return VK_ERROR_INITIALIZATION_FAILED; }
     VkResult result = createInstance(info, allocator, instance);
     if (result == VK_SUCCESS && instance && *instance) {
-        UpdateSnapshot([&](TrackingSnapshot& s) { s.instance = *instance; });
+        UpdateSnapshot([&](TrackingSnapshot& s) { AddInstance(s, *instance); });
         if (gipa) {
             g_realCreateDevice.store(reinterpret_cast<PFN_vkCreateDevice>(gipa(*instance, "vkCreateDevice")), std::memory_order_release);
             g_realDestroyInstance.store(reinterpret_cast<PFN_vkDestroyInstance>(gipa(*instance, "vkDestroyInstance")), std::memory_order_release);
@@ -281,9 +288,7 @@ VKAPI_ATTR VkResult VKAPI_CALL hkCreateInstance(const VkInstanceCreateInfo* info
 
 VKAPI_ATTR void VKAPI_CALL hkDestroyInstance(VkInstance instance, const VkAllocationCallbacks* allocator) {
     if (const auto destroyInstance = g_realDestroyInstance.load(std::memory_order_acquire)) destroyInstance(instance, allocator);
-    UpdateSnapshot([&](TrackingSnapshot& s) {
-        if (s.instance == instance) s.instance = VK_NULL_HANDLE;
-    });
+    UpdateSnapshot([&](TrackingSnapshot& s) { RemoveInstance(s, instance); });
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL hkCreateDevice(VkPhysicalDevice physicalDevice, const VkDeviceCreateInfo* info,
@@ -733,19 +738,31 @@ VKAPI_ATTR VkResult VKAPI_CALL hkQueuePresentKHR(VkQueue queue, const VkPresentI
     // injected, the stored dispatch function remains its vkQueuePresentKHR
     // wrapper, so this observes the exact swapchain/image handoff without
     // bypassing OBS or altering its synchronization chain.
+    bool presentsGameWindow = false;
     std::vector<VkImage> presentImages;
     if (presentInfo && presentInfo->pSwapchains && presentInfo->pImageIndices) {
         presentImages.resize(presentInfo->swapchainCount, VK_NULL_HANDLE);
         for (uint32_t i = 0; i < presentInfo->swapchainCount; ++i) {
             const auto swapchainIt = snapshot->swapchains.find(presentInfo->pSwapchains[i]);
             const uint32_t imageIndex = presentInfo->pImageIndices[i];
+            presentsGameWindow = presentsGameWindow || (swapchainIt != snapshot->swapchains.end() &&
+                                                        swapchainIt->second.hwnd == g_minecraftHwnd.load(std::memory_order_acquire));
             if (swapchainIt != snapshot->swapchains.end() && imageIndex < swapchainIt->second.images.size()) {
                 presentImages[i] = swapchainIt->second.images[imageIndex];
             }
         }
     }
+    const auto overheadStart = std::chrono::steady_clock::now();
     VulkanRenderer::OnQueuePresent(queueIt->second.device, queue, presentInfo, presentImages);
-    return d->queuePresentKHR(queue, presentInfo);
+    g_frameOverheadMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - overheadStart).count();
+    if (!presentsGameWindow) return d->queuePresentKHR(queue, presentInfo);
+
+    g_lastFrameTimeMs = g_frameOverheadMs.exchange(0.0);
+    if (const auto config = GetConfigSnapshot(); config && config->fpsLimitOnVulkan) LimitFrameRate(config->fpsLimit);
+    const auto presentStart = std::chrono::steady_clock::now();
+    const VkResult result = d->queuePresentKHR(queue, presentInfo);
+    g_originalFrameTimeMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - presentStart).count();
+    return result;
 }
 
 VKAPI_ATTR void VKAPI_CALL hkCmdBlitImage(VkCommandBuffer commandBuffer, VkImage source, VkImageLayout sourceLayout,
@@ -839,8 +856,10 @@ VKAPI_ATTR void VKAPI_CALL hkCmdBlitImage(VkCommandBuffer commandBuffer, VkImage
     context.sourceMetadata = srcIt == snapshot->images.end() ? nullptr : &srcIt->second;
     context.destinationMetadata = &dstIt->second;
     context.swapchain = swapIt == snapshot->swapchains.end() ? nullptr : &swapIt->second;
-    if (!VulkanRenderer::RecordAfterFinalBlit(
-            context, nativeDispatch->cmdBlitImage)) {
+    const auto overheadStart = std::chrono::steady_clock::now();
+    const bool recorded = VulkanRenderer::RecordAfterFinalBlit(context, nativeDispatch->cmdBlitImage);
+    g_frameOverheadMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - overheadStart).count();
+    if (!recorded) {
         dispatch->cmdBlitImage(commandBuffer, source, sourceLayout, destination, destinationLayout, regionCount, regions, filter);
     }
 }
@@ -865,6 +884,16 @@ DEFINE_SYNC_CREATE(semaphore, Semaphore, createSemaphore)
 } // namespace
 
 namespace VulkanHooks {
+
+void AddInstance(TrackingSnapshot& snapshot, VkInstance instance) {
+    snapshot.instances.push_back(instance);
+    snapshot.instance = instance;
+}
+
+void RemoveInstance(TrackingSnapshot& snapshot, VkInstance instance) {
+    std::erase(snapshot.instances, instance);
+    snapshot.instance = snapshot.instances.empty() ? VK_NULL_HANDLE : snapshot.instances.back();
+}
 
 std::shared_ptr<const TrackingSnapshot> GetSnapshot() {
     return g_snapshot.load(std::memory_order_acquire);
@@ -1001,6 +1030,7 @@ bool EnableProcessLocalObsRedirectLayer(HMODULE toolscreenModule) {
     const bool pathSet =
         appendEnvironmentValue(L"VK_LAYER_PATH", directory, L';') &&
         appendEnvironmentValue(L"VK_ADD_LAYER_PATH", directory, L';');
+    SetEnvironmentVariableW(kLayerHostPidVariable, std::to_wstring(GetCurrentProcessId()).c_str());
     const bool layerSet = SetEnvironmentVariableW(
         L"VK_INSTANCE_LAYERS", orderedLayers.c_str()) != FALSE;
     if (!pathSet || !layerSet) {
@@ -1058,6 +1088,12 @@ FARPROC InterceptLoaderGetProcAddress(HMODULE module, LPCSTR name, FARPROC realF
         Log("[VULKAN] LWJGL requested vkGetInstanceProcAddr; proc-address interception is active.");
     }
     return reinterpret_cast<FARPROC>(Substitute(name, real));
+}
+
+PFN_vkVoidFunction LoadDeviceExtensionFunction(const char* name, VkDevice device) {
+    const auto snapshot = g_snapshot.load(std::memory_order_acquire);
+    const DeviceDispatch* d = FindNativeDevice(snapshot, device);
+    return d && d->getDeviceProcAddr ? d->getDeviceProcAddr(device, name) : nullptr;
 }
 
 PFN_vkVoidFunction LoadRealFunction(const char* name, void* userData) {

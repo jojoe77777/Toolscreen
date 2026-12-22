@@ -12,6 +12,7 @@ ImGuiKey ImGui_ImplWin32_KeyEventToImGuiKey(WPARAM wParam, LPARAM lParam);
 std::atomic<bool> g_imguiWantCaptureMouse{ false };
 std::atomic<bool> g_imguiWantCaptureKeyboard{ false };
 std::atomic<bool> g_imguiAnyItemActive{ false };
+std::atomic<bool> g_imguiWantTextInput{ false };
 
 namespace {
 
@@ -75,6 +76,7 @@ static constexpr uint32_t kQueueSize = 2048; // Must be power-of-two? (not requi
 static std::array<Event, kQueueSize> s_queue;
 static std::atomic<uint32_t> s_write{ 0 };
 static std::atomic<uint32_t> s_read{ 0 };
+static std::atomic<bool> s_resetRequested{ false };
 
 // Mouse capture bookkeeping on producer thread.
 static int s_mouseButtonsDownMask = 0;
@@ -102,6 +104,13 @@ static bool TryPop(Event& out) {
     uint32_t next = (r + 1) % kQueueSize;
     s_read.store(next, std::memory_order_release);
     return true;
+}
+
+static void ClearPublishedCaptureState() {
+    g_imguiWantCaptureMouse.store(false, std::memory_order_release);
+    g_imguiWantCaptureKeyboard.store(false, std::memory_order_release);
+    g_imguiAnyItemActive.store(false, std::memory_order_release);
+    g_imguiWantTextInput.store(false, std::memory_order_release);
 }
 
 static inline int MouseButtonFromMsg(UINT msg, WPARAM wParam) {
@@ -286,6 +295,11 @@ void ImGuiInputQueue_Clear() {
     s_read.store(w, std::memory_order_release);
 }
 
+void ImGuiInputQueue_RequestReset() {
+    s_resetRequested.store(true, std::memory_order_release);
+    ClearPublishedCaptureState();
+}
+
 void ImGuiInputQueue_ResetMouseCapture(HWND hWnd) {
     s_mouseButtonsDownMask = 0;
     if (hWnd && ::GetCapture() == hWnd) {
@@ -300,6 +314,11 @@ void ImGuiInputQueue_DrainToImGui() {
     }
 
     ImGuiIO& io = ImGui::GetIO();
+    if (s_resetRequested.exchange(false, std::memory_order_acq_rel)) {
+        io.ClearEventsQueue();
+        io.ClearInputKeys();
+        io.ClearInputMouse();
+    }
 
     Event e;
     while (TryPop(e)) {
@@ -335,9 +354,7 @@ void ImGuiInputQueue_DrainToImGui() {
 
 void ImGuiInputQueue_PublishCaptureState() {
     if (!ImGui::GetCurrentContext()) {
-        g_imguiWantCaptureMouse.store(false, std::memory_order_release);
-        g_imguiWantCaptureKeyboard.store(false, std::memory_order_release);
-        g_imguiAnyItemActive.store(false, std::memory_order_release);
+        ClearPublishedCaptureState();
         return;
     }
 
@@ -345,6 +362,7 @@ void ImGuiInputQueue_PublishCaptureState() {
     g_imguiWantCaptureMouse.store(io.WantCaptureMouse, std::memory_order_release);
     g_imguiWantCaptureKeyboard.store(io.WantCaptureKeyboard, std::memory_order_release);
     g_imguiAnyItemActive.store(ImGui::IsAnyItemActive(), std::memory_order_release);
+    g_imguiWantTextInput.store(io.WantTextInput, std::memory_order_release);
 }
 
 

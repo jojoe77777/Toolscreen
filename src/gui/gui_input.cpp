@@ -7,6 +7,7 @@
 
 #include <ShlObj.h>
 #include <Shlwapi.h>
+#include <array>
 #include <chrono>
 #include <commdlg.h>
 #include <filesystem>
@@ -20,6 +21,8 @@ static std::atomic<uint64_t> g_bindingInputEventSequence{ 0 };
 static std::atomic<DWORD> g_bindingInputEventVk{ 0 };
 static std::atomic<LPARAM> g_bindingInputEventLParam{ 0 };
 static std::atomic<bool> g_bindingInputEventIsMouse{ false };
+static std::mutex g_recentBindingInputEventsMutex;
+static std::array<BindingInputEvent, 32> g_recentBindingInputEvents; // The event with sequence n is at n % size.
 
 static constexpr ULONG_PTR kToolscreenInjectedExtraInfo = (ULONG_PTR)0x5453434E;
 static constexpr ULONG_PTR kToolscreenMenuMaskExtraInfo = (ULONG_PTR)0x54534D4B;
@@ -47,7 +50,8 @@ static void SendMenuMaskKeyTap() {
 
 static std::mutex g_imagePickerMutex;
 static std::map<std::string, ImagePickerResult> g_imagePickerResults;
-static std::map<std::string, std::future<ImagePickerResult>> g_imagePickerFutures;
+// Never destroyed: with a file dialog open, that would wait for a thread that no longer exists when the process exits.
+static auto& g_imagePickerFutures = *new std::map<std::string, std::future<ImagePickerResult>>;
 static std::map<std::string, std::string> g_imageErrorMessages;
 static std::map<std::string, std::chrono::steady_clock::time_point> g_imageErrorTimes;
 
@@ -62,6 +66,8 @@ static std::atomic<uint64_t> s_lastRebindBindingMarkMs{ 0 };
 static std::atomic<uint64_t> s_lastMirrorColorPickerPopupMarkMs{ 0 };
 static std::atomic<bool> s_hotkeyBindingUiActive{ false };
 static std::atomic<bool> s_rebindBindingUiActive{ false };
+static std::atomic<bool> s_rebindCaptureActive{ false };
+static std::atomic<uint64_t> s_lastRebindCaptureMarkMs{ 0 };
 
 static inline uint64_t NowMs_TickCount64() { return static_cast<uint64_t>(::GetTickCount64()); }
 
@@ -87,11 +93,13 @@ void RegisterBindingInputEvent(UINT uMsg, WPARAM wParam, LPARAM lParam) {
         UINT scanCodeWithFlags = static_cast<UINT>((keyLParam >> 16) & 0xFF);
         if ((keyLParam & (1LL << 24)) != 0) { scanCodeWithFlags |= 0xE000; }
 
-        UINT mappedVk = 0;
-        if ((scanCodeWithFlags & 0xFF) != 0) { mappedVk = MapVirtualKey(scanCodeWithFlags, MAPVK_VSC_TO_VK_EX); }
-
+        // Hotkeys and rebinds compare against the message VK. The scan code cannot tell a numpad digit from
+        // End or Insert, so use it only for a key an IME has claimed, and to split left/right modifiers below.
         DWORD resolvedVk = static_cast<DWORD>(keyWParam);
-        if (mappedVk != 0) { resolvedVk = static_cast<DWORD>(mappedVk); }
+        if (resolvedVk == VK_PROCESSKEY && (scanCodeWithFlags & 0xFF) != 0) {
+            const UINT mappedVk = MapVirtualKey(scanCodeWithFlags, MAPVK_VSC_TO_VK_EX);
+            if (mappedVk != 0) { resolvedVk = static_cast<DWORD>(mappedVk); }
+        }
 
         const bool isExtended = (keyLParam & (1LL << 24)) != 0;
         const UINT scanOnly = static_cast<UINT>((keyLParam >> 16) & 0xFF);
@@ -181,6 +189,9 @@ void RegisterBindingInputEvent(UINT uMsg, WPARAM wParam, LPARAM lParam) {
         return;
     }
 
+    std::lock_guard<std::mutex> lock(g_recentBindingInputEventsMutex);
+    const uint64_t sequence = g_bindingInputEventSequence.load(std::memory_order_relaxed) + 1;
+    g_recentBindingInputEvents[sequence % g_recentBindingInputEvents.size()] = { vk, lParam, isMouseButton };
     g_bindingInputEventVk.store(vk, std::memory_order_relaxed);
     g_bindingInputEventLParam.store(lParam, std::memory_order_relaxed);
     g_bindingInputEventIsMouse.store(isMouseButton, std::memory_order_relaxed);
@@ -200,15 +211,29 @@ bool ConsumeBindingInputEventSince(uint64_t& lastSeenSequence, DWORD& outVk, LPA
     return outVk != 0;
 }
 
+std::vector<BindingInputEvent> TakeBindingInputEventsSince(uint64_t& lastSeenSequence) {
+    std::lock_guard<std::mutex> lock(g_recentBindingInputEventsMutex);
+    const uint64_t latest = g_bindingInputEventSequence.load(std::memory_order_acquire);
+    const uint64_t count = (std::min<uint64_t>)(latest - lastSeenSequence, g_recentBindingInputEvents.size());
+
+    std::vector<BindingInputEvent> events;
+    for (uint64_t sequence = latest - count + 1; sequence <= latest; ++sequence) {
+        events.push_back(g_recentBindingInputEvents[sequence % g_recentBindingInputEvents.size()]);
+    }
+    lastSeenSequence = latest;
+    return events;
+}
+
 static std::wstring GetImagePickerInitialDirectory(const std::wstring& fallbackInitialDir) {
+    std::error_code existsError;
     PWSTR downloadsPath = nullptr;
     if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_Downloads, KF_FLAG_DEFAULT, NULL, &downloadsPath)) && downloadsPath != nullptr) {
         std::wstring downloads(downloadsPath);
         CoTaskMemFree(downloadsPath);
-        if (!downloads.empty() && std::filesystem::exists(downloads)) { return downloads; }
+        if (!downloads.empty() && std::filesystem::exists(downloads, existsError)) { return downloads; }
     }
 
-    if (!fallbackInitialDir.empty() && std::filesystem::exists(fallbackInitialDir)) { return fallbackInitialDir; }
+    if (!fallbackInitialDir.empty() && std::filesystem::exists(fallbackInitialDir, existsError)) { return fallbackInitialDir; }
 
     return L"";
 }
@@ -224,7 +249,8 @@ std::string ValidateImageFile(const std::string& path, const std::wstring& tools
         final_path = image_wpath;
     }
 
-    if (!std::filesystem::exists(final_path)) { return "File does not exist"; }
+    std::error_code existsError;
+    if (!std::filesystem::exists(final_path, existsError)) { return "File does not exist"; }
 
     std::string path_utf8 = WideToUtf8(final_path);
 
@@ -264,12 +290,12 @@ ImagePickerResult OpenImagePickerAndValidate(HWND ownerHwnd, const std::wstring&
     }
 
     OPENFILENAMEW ofn;
-    WCHAR szFile[MAX_PATH] = { 0 };
+    std::vector<wchar_t> fileBuffer(32768, L'\0');
     ZeroMemory(&ofn, sizeof(ofn));
     ofn.lStructSize = sizeof(ofn);
     ofn.hwndOwner = safeOwner;
-    ofn.lpstrFile = szFile;
-    ofn.nMaxFile = sizeof(szFile) / sizeof(WCHAR);
+    ofn.lpstrFile = fileBuffer.data();
+    ofn.nMaxFile = static_cast<DWORD>(fileBuffer.size());
     ofn.lpstrFilter =
         L"Visual Media Files (*.png;*.jpg;*.jpeg;*.bmp;*.gif;*.mpg;*.mpeg)\0*.png;*.jpg;*.jpeg;*.bmp;*.gif;*.mpg;*.mpeg\0Image Files (*.png;*.jpg;*.jpeg;*.bmp;*.gif)\0*.png;*.jpg;*.jpeg;*.bmp;*.gif\0Video Files (*.mpg;*.mpeg)\0*.mpg;*.mpeg\0All Files (*.*)\0*.*\0";
     ofn.nFilterIndex = 1;
@@ -292,6 +318,11 @@ ImagePickerResult OpenImagePickerAndValidate(HWND ownerHwnd, const std::wstring&
         }
     } else {
         result.success = false;
+        // 0 means the user cancelled.
+        if (const DWORD dialogError = CommDlgExtendedError(); dialogError != 0) {
+            result.error = "Could not open the file dialog (error " + std::to_string(dialogError) + ")";
+            Log("ERROR: " + result.error);
+        }
     }
 
     result.completed = true;
@@ -410,6 +441,21 @@ void RawInputSensitivityNote() {
     ImGui::TextDisabled(trc("label.note_raw_input"));
 }
 
+#ifdef TOOLSCREEN_GUI_INTEGRATION_TESTS
+void RecordGuiTestInteractionRect(const std::string& id, const ImVec2& min, const ImVec2& max);
+#endif
+
+bool MouseSensitivitySlider(const char* label, float& value, bool& exact, const char* format) {
+    const bool changed = ImGui::SliderFloatDoubleClickInput(label, &value, 0.001f, 10.0f, format, ImGuiSliderFlags_AlwaysClamp);
+#ifdef TOOLSCREEN_GUI_INTEGRATION_TESTS
+    RecordGuiTestInteractionRect(std::string("mouse_sensitivity") + label, ImGui::GetItemRectMin(), ImGui::GetItemRectMax());
+#endif
+    if (!changed) return false;
+    exact = true;
+    g_configIsDirty = true;
+    return true;
+}
+
 bool IsHotkeyBindingActive() {
     if (g_showGui.load(std::memory_order_acquire) && s_hotkeyBindingUiActive.load(std::memory_order_acquire)) { return true; }
     const uint64_t last = s_lastHotkeyBindingMarkMs.load(std::memory_order_acquire);
@@ -424,6 +470,13 @@ bool IsRebindBindingActive() {
     return (NowMs_TickCount64() - last) <= kBindingActiveGraceMs;
 }
 
+bool IsRebindCaptureActive() {
+    if (g_showGui.load(std::memory_order_acquire) && s_rebindCaptureActive.load(std::memory_order_acquire)) { return true; }
+    const uint64_t last = s_lastRebindCaptureMarkMs.load(std::memory_order_acquire);
+    if (last == 0) return false;
+    return (NowMs_TickCount64() - last) <= kBindingActiveGraceMs;
+}
+
 bool IsMirrorColorPickerPopupActive() {
     const uint64_t last = s_lastMirrorColorPickerPopupMarkMs.load(std::memory_order_acquire);
     if (!g_showGui.load(std::memory_order_acquire) || last == 0) return false;
@@ -433,11 +486,18 @@ bool IsMirrorColorPickerPopupActive() {
 void ResetTransientBindingUiState() {
     s_hotkeyBindingUiActive.store(false, std::memory_order_release);
     s_rebindBindingUiActive.store(false, std::memory_order_release);
+    s_rebindCaptureActive.store(false, std::memory_order_release);
 }
 
 void MarkRebindBindingActive() {
     s_rebindBindingUiActive.store(true, std::memory_order_release);
     s_lastRebindBindingMarkMs.store(NowMs_TickCount64(), std::memory_order_release);
+}
+
+void MarkRebindCaptureActive() {
+    MarkRebindBindingActive();
+    s_rebindCaptureActive.store(true, std::memory_order_release);
+    s_lastRebindCaptureMarkMs.store(NowMs_TickCount64(), std::memory_order_release);
 }
 
 void MarkMirrorColorPickerPopupActive() {
