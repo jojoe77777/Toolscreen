@@ -244,7 +244,6 @@ void RunModeMirrorRenderScreenAnchorSizeMatrixTest(TestRunMode runMode = TestRun
         g_config.modes = { mode };
         g_configLoaded.store(true, std::memory_order_release);
 
-        InitializeMirrorRenderTestResources();
         auto assertScenario = [&](const SimulatedOverlayGeometry& geometry, const SurfaceSize& surface) {
             std::vector<MirrorConfig> activeMirrors;
             std::vector<ImageConfig> unusedImages;
@@ -265,6 +264,8 @@ void RunModeMirrorRenderScreenAnchorSizeMatrixTest(TestRunMode runMode = TestRun
 
         if (scenario.expectVisibleRender) {
             DummyWindow scenarioWindow(scenario.geometry.fullW, scenario.geometry.fullH, false);
+            // The window has its own OpenGL context, so the render resources must be created in it.
+            InitializeMirrorRenderTestResources();
             const SurfaceSize surface = GetWindowClientSize(scenarioWindow.hwnd());
             SimulatedOverlayGeometry geometry = scenario.geometry;
             geometry.fullW = surface.width;
@@ -279,7 +280,10 @@ void RunModeMirrorRenderScreenAnchorSizeMatrixTest(TestRunMode runMode = TestRun
                                                sourceTexture.id(), [&](const SurfaceSize& renderSurface) {
                 assertScenario(geometry, renderSurface);
             });
+            CleanupGPUResources();
+            CleanupShaders();
         } else {
+            InitializeMirrorRenderTestResources();
             ScopedTexture2D sourceTexture((std::max)(1, scenario.geometry.fullW), (std::max)(1, scenario.geometry.fullH),
                                           MakeSolidRgbaPixels((std::max)(1, scenario.geometry.fullW),
                                                               (std::max)(1, scenario.geometry.fullH), 0, 255, 0));
@@ -366,7 +370,6 @@ void RunModeMirrorRenderViewportAnchorSizeMatrixTest(TestRunMode runMode = TestR
         g_config.modes = { mode };
         g_configLoaded.store(true, std::memory_order_release);
 
-        InitializeMirrorRenderTestResources();
         auto assertScenario = [&](const SimulatedOverlayGeometry& geometry, const SurfaceSize& surface) {
             std::vector<MirrorConfig> activeMirrors;
             std::vector<ImageConfig> unusedImages;
@@ -387,6 +390,8 @@ void RunModeMirrorRenderViewportAnchorSizeMatrixTest(TestRunMode runMode = TestR
 
         if (scenario.expectVisibleRender) {
             DummyWindow scenarioWindow(scenario.geometry.fullW, scenario.geometry.fullH, false);
+            // The window has its own OpenGL context, so the render resources must be created in it.
+            InitializeMirrorRenderTestResources();
             const SurfaceSize surface = GetWindowClientSize(scenarioWindow.hwnd());
             SimulatedOverlayGeometry geometry = scenario.geometry;
             geometry.fullW = surface.width;
@@ -399,7 +404,10 @@ void RunModeMirrorRenderViewportAnchorSizeMatrixTest(TestRunMode runMode = TestR
                                                sourceTexture.id(), [&](const SurfaceSize& renderSurface) {
                 assertScenario(geometry, renderSurface);
             });
+            CleanupGPUResources();
+            CleanupShaders();
         } else {
+            InitializeMirrorRenderTestResources();
             ScopedTexture2D sourceTexture((std::max)(1, scenario.geometry.fullW), (std::max)(1, scenario.geometry.fullH),
                                           MakeSolidRgbaPixels((std::max)(1, scenario.geometry.fullW),
                                                               (std::max)(1, scenario.geometry.fullH), 0, 255, 0));
@@ -601,6 +609,197 @@ void RunModeMirrorRenderLowAlphaVisibilityTest(TestRunMode runMode = TestRunMode
     CleanupWindowOverlayCache();
     CleanupGPUResources();
     CleanupShaders();
+}
+
+// A 160 x 100 game stretched to 320 x 200 with relative stretching on.
+void RunModeMirrorRenderRelativeStretchingTest(TestRunMode runMode = TestRunMode::Automated) {
+    DummyWindow window(kWindowWidth, kWindowHeight, runMode == TestRunMode::Visual);
+    if (!g_hasModernGL) { std::cout << "SKIP (no GL 3.3+)" << std::endl; return; }
+    ResetGlobalTestState(PrepareCaseDirectory("mode_mirror_render_relative_stretching"));
+
+    constexpr int kFullW = 400, kFullH = 260, kGameX = 40, kGameY = 30, kRenderW = 160, kRenderH = 100;
+    const ExpectedMirrorRect unstretched{ "Mirror", 0, 0, 40, 20 }, stretched{ "Mirror", 0, 0, 80, 40 };
+    for (const char* anchor : { "topLeftViewport", "bottomRightViewport", "centerViewport", "topLeftScreen" }) {
+        const bool screenAnchored = std::string_view(anchor).ends_with("Screen");
+        for (const bool ignoreStretching : { false, true }) {
+            MirrorConfig mirror = MakeMirrorRenderTestConfig("Mirror", 20, 10, anchor, 10, 8, 2.0f);
+            ModeConfig mode;
+            mode.id = std::string("Stretch ") + anchor;
+            mode.width = kRenderW;
+            mode.height = kRenderH;
+            mode.relativeStretching = true;
+            mode.mirrorsIgnoreStretching = ignoreStretching;
+            mode.sources = { { ModeSourceType::Mirror, mirror.name } };
+            g_config.defaultMode = mode.id;
+            g_config.mirrors = { mirror };
+            g_config.modes = { mode };
+            g_configLoaded.store(true, std::memory_order_release);
+            InitializeMirrorRenderTestResources();
+            Expect(window.PrepareRenderSurface(), "GUI integration test window closed unexpectedly.");
+
+            ScopedTexture2D source(kRenderW, kRenderH, MakeSolidRgbaPixels(kRenderW, kRenderH, 0, 255, 0));
+            ScopedFramebufferSurface surface(kFullW, kFullH);
+            surface.BindAndClear();
+            GLState state{};
+            SaveGLState(&state);
+            Expect(RenderModeOverlaysForIntegrationTest(g_config, mode, state, kFullW, kFullH, kGameX, kGameY, kRenderW * 2, kRenderH * 2,
+                                                        false, source.id(), false, kRenderW, kRenderH),
+                   "Expected the stretched mode to draw its mirror.");
+            glFinish();
+
+            const std::string label = std::string("Mirror at ") + anchor + (ignoreStretching ? " (old)" : " (fixed)");
+            const ExpectedMirrorRect rect = GetCachedMirrorRect(mirror.name);
+            const ExpectedMirrorRect& size = ignoreStretching || screenAnchored ? unstretched : stretched;
+            Expect(rect.width == size.width && rect.height == size.height,
+                   label + " has the wrong size: " + std::to_string(rect.width) + "x" + std::to_string(rect.height) + ".");
+            ExpectSolidColorRect(rect, kFullH, kExpectedMirrorRenderGreen, label);
+            ExpectBackgroundPixel(rect.x - 2, rect.y + rect.height / 2, kFullH, label + " should end at its left edge.");
+            ExpectBackgroundPixel(rect.x + rect.width + 2, rect.y + rect.height / 2, kFullH, label + " should end at its right edge.");
+            ExpectBackgroundPixel(rect.x + rect.width / 2, rect.y + rect.height + 2, kFullH, label + " should end at its bottom edge.");
+        }
+    }
+
+    CleanupGPUResources();
+    CleanupShaders();
+}
+
+void RunModeMirrorRenderTransparentOutputBorderTest(TestRunMode runMode = TestRunMode::Automated) {
+    DummyWindow window(kWindowWidth, kWindowHeight, runMode == TestRunMode::Visual);
+    if (!g_hasModernGL) { std::cout << "SKIP (no GL 3.3+)" << std::endl; return; }
+    ResetGlobalTestState(PrepareCaseDirectory("mode_mirror_render_transparent_output_border"));
+
+    const SimulatedOverlayGeometry geometry{ "transparent-output", 320, 200, 0, 0, 320, 200 };
+    // The left half of the capture matches, so the border runs down its middle.
+    std::vector<unsigned char> pixels = MakeSolidRgbaPixels(geometry.fullW, geometry.fullH, 0, 0, 255);
+    for (int y = 0; y < geometry.fullH; ++y) {
+        for (int x = 0; x < 10; ++x) {
+            unsigned char* pixel = &pixels[(static_cast<size_t>(y) * geometry.fullW + x) * 4];
+            pixel[1] = 255;
+            pixel[2] = 0;
+        }
+    }
+
+    for (const bool hide : { false, true }) {
+        MirrorConfig mirror = MakeMirrorRenderTestConfig("Outline", 20, 10, "topLeftScreen", 40, 40, 4.0f);
+        mirror.rawOutput = false;
+        mirror.border.dynamicThickness = 2;
+        mirror.colors.targetColors = { { 0.0f, 1.0f, 0.0f, 1.0f } };
+        mirror.colors.output = { 1.0f, 1.0f, 0.0f, 0.0f };
+        mirror.colors.border = { 1.0f, 0.0f, 0.0f, 1.0f };
+        mirror.colorSensitivity = 0.2f;
+        mirror.hideWhenOutputTransparent = hide;
+        ModeConfig mode;
+        mode.id = hide ? "Transparent Output (old)" : "Transparent Output";
+        mode.width = geometry.fullW;
+        mode.height = geometry.fullH;
+        mode.sources = { { ModeSourceType::Mirror, mirror.name } };
+        g_config.defaultMode = mode.id;
+        g_config.mirrors = { mirror };
+        g_config.modes = { mode };
+        g_configLoaded.store(true, std::memory_order_release);
+        InitializeMirrorRenderTestResources();
+
+        ScopedTexture2D source(geometry.fullW, geometry.fullH, pixels);
+        RenderModeOverlayFrameToSimulatedSurface(window, g_config, mode, geometry, source.id(), [&](const SurfaceSize& surface) {
+            const ExpectedMirrorRect rect = GetCachedMirrorRect(mirror.name);
+            // 2 pixels of padding and 10 matched pixels, each 4 pixels wide on the screen, and then a border of 2 screen pixels.
+            const int y = rect.y + rect.height / 2;
+            ExpectFramebufferPixelColorNear(rect.x + 4 * 12 + 1, y, surface.height,
+                                            hide ? kExpectedRenderSurfaceClear : Color{ 1.0f, 0.0f, 0.0f, 1.0f },
+                                            hide ? "An old transparent output color should hide the border too."
+                                                 : "A transparent output color should leave the border.",
+                                            0.05f);
+            ExpectBackgroundPixel(rect.x + 4 * 7, y, surface.height, "A transparent output color should show nothing inside the border.");
+        });
+    }
+
+    CleanupGPUResources();
+    CleanupShaders();
+}
+
+void RunModeEyeZoomSlideZoomInTest(TestRunMode runMode = TestRunMode::Automated) {
+    DummyWindow window(kWindowWidth, kWindowHeight, runMode == TestRunMode::Visual);
+    if (!g_hasModernGL) { std::cout << "SKIP (no GL 3.3+)" << std::endl; return; }
+    ResetGlobalTestState(PrepareCaseDirectory("mode_eyezoom_slide_zoom_in"));
+    InitializeMirrorRenderTestResources();
+
+    constexpr int kFullW = 800, kFullH = 400;
+    EyeZoomConfig zoom;
+    zoom.cloneWidth = 20;
+    zoom.cloneHeight = 100;
+    zoom.windowWidth = 200;
+    zoom.useCustomSizePosition = true;
+    zoom.positionX = 40;
+    zoom.positionY = 40;
+    zoom.zoomAreaWidth = 200;
+    zoom.zoomAreaHeight = 200;
+
+    ScopedTexture2D source(200, 400, MakeSolidRgbaPixels(200, 400, 0, 255, 0));
+    auto drawnAtTransitionStart = [&](bool slide, bool alwaysSlide) {
+        zoom.slideZoomIn = slide;
+        zoom.openGlAlwaysSlideZoomIn = alwaysSlide;
+        Expect(window.PrepareRenderSurface(), "GUI integration test window closed unexpectedly.");
+        ScopedFramebufferSurface surface(kFullW, kFullH);
+        surface.BindAndClear();
+        GLState state{};
+        SaveGLState(&state);
+        handleEyeZoomMode(state, zoom, kFullW, kFullH, 1.0f, 0, false, source.id(), 200, 400);
+        glFinish();
+        for (int x = 45; x < 240; x += 10) {
+            if (!IsColorNear(ReadFramebufferPixelColor(x, 60, kFullH), kExpectedRenderSurfaceClear, 0.02f)) { return true; }
+        }
+        return false;
+    };
+    Expect(!drawnAtTransitionStart(true, false), "Expected a sliding zoom to start outside the screen.");
+    Expect(drawnAtTransitionStart(false, false), "Expected the zoom to be in place at once with sliding turned off.");
+    Expect(!drawnAtTransitionStart(false, true), "Expected an old config to keep sliding with the setting turned off.");
+
+    CleanupGPUResources();
+    CleanupShaders();
+}
+
+void RunCursorTrailStampSpacingTest(TestRunMode runMode = TestRunMode::Automated) {
+    (void)runMode;
+    constexpr float kSpacing = 6.0f;
+
+    // The old spacing spreads the stamps evenly over one frame's movement and forgets anything shorter.
+    for (const float distance : { 0.0f, 5.9f, 6.0f, 20.0f, 100.0f, 5000.0f }) {
+        float carry = 3.0f;
+        const CursorTrailSteps steps = PlaceCursorTrailStamps(distance, kSpacing, 128, false, carry);
+        const int count = distance < kSpacing ? 0 : (std::min)(128, static_cast<int>(distance / kSpacing));
+        Expect(steps.count == count, "Wrong old stamp count for a distance of " + std::to_string(distance) + ".");
+        for (int i = 0; i < count; ++i) {
+            Expect(steps.At(i) == static_cast<float>(i + 1) / static_cast<float>(count), "Old stamps should be spread evenly.");
+        }
+    }
+
+    // The new spacing gives the same stamps at any frame rate.
+    for (const float perFrame : { 0.7f, 2.0f, 5.0f, 6.0f, 17.0f, 240.0f }) {
+        float carry = 0.0f, moved = 0.0f;
+        int stamps = 0;
+        while (moved < 1200.0f) {
+            const CursorTrailSteps steps = PlaceCursorTrailStamps(perFrame, kSpacing, 128, true, carry);
+            for (int i = 0; i < steps.count; ++i) {
+                ++stamps;
+                Expect(std::fabs(moved + steps.At(i) * perFrame - static_cast<float>(stamps) * kSpacing) < 0.05f,
+                       "Expected a stamp every 6 pixels when the cursor moves " + std::to_string(perFrame) + " pixels a frame.");
+            }
+            moved += perFrame;
+        }
+        Expect(std::abs(stamps - static_cast<int>(moved / kSpacing)) <= 1, "Expected slow and fast movement to leave the same trail.");
+    }
+
+    float carry = 0.0f;
+    const CursorTrailSteps jump = PlaceCursorTrailStamps(5000.0f, kSpacing, 128, true, carry);
+    Expect(jump.count == 128 && jump.At(127) == 1.0f && carry == 0.0f, "Expected a long jump to be spread over the largest stamp count.");
+}
+
+void RunGradientStopSortTest(TestRunMode runMode = TestRunMode::Automated) {
+    (void)runMode;
+    std::vector<GradientColorStop> stops = { { { 1.0f, 0.0f, 0.0f }, 0.8f }, { { 0.0f, 1.0f, 0.0f }, 0.2f }, { { 0.0f, 0.0f, 1.0f }, 0.8f } };
+    SortGradientStops(stops);
+    Expect(stops[0].color.g == 1.0f && stops[1].color.r == 1.0f && stops[2].color.b == 1.0f,
+           "Expected stops in order of position, and equal positions to keep their order.");
 }
 
 void RunModeMirrorGroupRenderTest(TestRunMode runMode = TestRunMode::Automated) {
@@ -1035,6 +1234,232 @@ void RunModeMirrorGroupRelativePositionResolutionTest(TestRunMode runMode = Test
         CleanupShaders();
     }
 
+// During the bounces of a transition, fps-limited mirrors have to follow the game like the other mirrors do.
+void RunModeMirrorTransitionPlacementTest(TestRunMode runMode = TestRunMode::Automated) {
+    DummyWindow window(kWindowWidth, kWindowHeight, runMode == TestRunMode::Visual);
+    if (!g_hasModernGL) { std::cout << "SKIP (no GL 3.3+)" << std::endl; return; }
+    ResetGlobalTestState(PrepareCaseDirectory("mode_mirror_transition_placement"));
+
+    MirrorConfig mirror = MakeMirrorRenderTestConfig("Transition Mirror", 20, 12, "topLeftViewport", 30, 20, 4.0f);
+    mirror.fps = 1;
+
+    ModeConfig mode;
+    mode.id = "Transition Target";
+    mode.width = mode.manualWidth = 1000;
+    mode.height = mode.manualHeight = 600;
+    mode.sources = { { ModeSourceType::Mirror, mirror.name } };
+    ModeConfig source;
+    source.id = "Transition Source";
+    source.width = source.manualWidth = 600;
+    source.height = source.manualHeight = 400;
+
+    g_config.defaultMode = mode.id;
+    g_config.mirrors = { mirror };
+    g_config.modes = { mode, source };
+    g_configLoaded.store(true, std::memory_order_release);
+    PublishConfigSnapshot();
+    InitializeMirrorRenderTestResources();
+
+    const SurfaceSize surface = GetWindowClientSize(window.hwnd());
+    ScopedTexture2D sourceTexture(mode.width, mode.height, MakeSolidRgbaPixels(mode.width, mode.height, 0, 255, 0));
+    g_cachedGameTextureId.store(sourceTexture.id(), std::memory_order_release);
+
+    ViewportTransitionSnapshot snapshot;
+    snapshot.active = snapshot.isBounceTransition = true;
+    snapshot.fromModeId = source.id;
+    snapshot.toModeId = mode.id;
+    snapshot.fromWidth = source.width;
+    snapshot.fromHeight = source.height;
+    snapshot.fromX = GetCenteredAxisOffset(surface.width, source.width);
+    snapshot.fromY = GetCenteredAxisOffset(surface.height, source.height);
+    snapshot.toWidth = mode.width;
+    snapshot.toHeight = mode.height;
+    snapshot.toX = GetCenteredAxisOffset(surface.width, mode.width);
+    snapshot.toY = GetCenteredAxisOffset(surface.height, mode.height);
+    snapshot.fromNativeWidth = snapshot.toNativeWidth = surface.width;
+    snapshot.fromNativeHeight = snapshot.toNativeHeight = surface.height;
+    snapshot.gameTransition = GameTransitionType::Bounce;
+    snapshot.overlayTransition = OverlayTransitionType::Cut;
+    snapshot.backgroundTransition = BackgroundTransitionType::Cut;
+    snapshot.progress = 0.9f;
+    snapshot.moveProgress = 1.0f; // the bounces after the movement
+
+    struct MirrorSpan { int x = -1, width = 0; };
+    // Returns where the mirror is on a frame that uses its cache and on one that does not.
+    auto findMirror = [&](bool oldTransitions) {
+        g_config.modes.front().oldMirrorTransitions = oldTransitions;
+        PublishConfigSnapshot();
+        std::vector<MirrorSpan> frames;
+        {
+            std::unique_lock<std::shared_mutex> lock(g_mirrorInstancesMutex);
+            g_mirrorInstances[mirror.name].lastUpdateTime = {}; // the first frame captures the mirror
+        }
+        // The mirror is not captured again after the last change of the game's size.
+        for (int width : { 900, 900, 800 }) {
+            snapshot.currentWidth = width;
+            snapshot.currentHeight = width / 2;
+            snapshot.currentX = GetCenteredAxisOffset(surface.width, snapshot.currentWidth);
+            snapshot.currentY = GetCenteredAxisOffset(surface.height, snapshot.currentHeight);
+            g_viewportTransitionSnapshots[0] = g_viewportTransitionSnapshots[1] = snapshot;
+            Expect(window.PrepareRenderSurface(), "The test window closed unexpectedly.");
+            GLState state{};
+            SaveGLState(&state);
+            RenderMode(&g_config.modes.front(), state, mode.width, mode.height, false, false);
+            glFinish();
+
+            std::vector<unsigned char> pixels(static_cast<size_t>(surface.width) * surface.height * 4);
+            glReadPixels(0, 0, surface.width, surface.height, GL_RGBA, GL_UNSIGNED_BYTE, pixels.data());
+            int left = surface.width, right = -1;
+            for (int i = 0; i < surface.width * surface.height; ++i) {
+                const unsigned char* p = &pixels[static_cast<size_t>(i) * 4];
+                if (p[0] >= 20 || p[1] <= 235 || p[2] >= 20) { continue; }
+                left = (std::min)(left, i % surface.width);
+                right = (std::max)(right, i % surface.width);
+            }
+            frames.push_back(right < 0 ? MirrorSpan{} : MirrorSpan{ left, right - left + 1 });
+        }
+        std::shared_lock<std::shared_mutex> lock(g_mirrorInstancesMutex);
+        const auto& cache = g_mirrorInstances[mirror.name].cachedRenderState;
+        Expect(cache.isValid && cache.finalW == 900 && cache.outputRelativeTo == g_config.mirrors.front().output.relativeTo,
+               "Only the first frame should capture the mirror.");
+        return std::pair{ frames[1], frames[2] };
+    };
+    const int oldX = findMirror(true).second.x;
+    const int newX = findMirror(false).second.x;
+
+    // Mirrors that ignore relative stretching keep their size on both kinds of frames.
+    std::string stretchErrors;
+    g_config.modes.front().relativeStretching = g_config.modes.front().mirrorsIgnoreStretching = true;
+    for (const char* anchor : { "topLeftViewport", "topLeftScreen" }) {
+        g_config.mirrors.front().output.relativeTo = anchor;
+        for (const bool oldTransitions : { true, false }) {
+            const auto [cached, uncached] = findMirror(oldTransitions);
+            if (cached.width != 80 || uncached.width != 80) {
+                stretchErrors += std::string(" ") + anchor + (oldTransitions ? " (old): " : ": ") + std::to_string(cached.width) + " and " +
+                                 std::to_string(uncached.width) + ".";
+            }
+        }
+    }
+
+    g_viewportTransitionSnapshots[0] = g_viewportTransitionSnapshots[1] = ViewportTransitionSnapshot{};
+    g_cachedGameTextureId.store(0, std::memory_order_release);
+    CleanupGPUResources();
+
+    const std::string found = " Found it at " + std::to_string(oldX) + " and " + std::to_string(newX) + ".";
+    Expect(oldX == snapshot.toX + 30, "An unedited setup should keep where its fps-limited mirrors are during the bounces." + found);
+    Expect(newX == snapshot.currentX + 30, "An fps-limited mirror should follow the game during the bounces." + found);
+    Expect(stretchErrors.empty(), "A mirror that ignores stretching should stay 80 pixels wide during the bounces." + stretchErrors);
+}
+
+void RunModeRemovedItemsFreeTexturesTest(TestRunMode runMode = TestRunMode::Automated) {
+    DummyWindow window(kWindowWidth, kWindowHeight, runMode == TestRunMode::Visual);
+    if (!g_hasModernGL) { std::cout << "SKIP (no GL 3.3+)" << std::endl; return; }
+    ResetGlobalTestState(PrepareCaseDirectory("mode_removed_items_free_textures"));
+
+    MirrorConfig mirror = MakeMirrorRenderTestConfig("Before", 20, 12, "topLeftScreen", 0, 0, 2.0f);
+    ModeConfig mode;
+    mode.id = "Removed Items";
+    mode.width = mode.manualWidth = kWindowWidth;
+    mode.height = mode.manualHeight = kWindowHeight;
+    mode.background.selectedMode = "image";
+    mode.background.image = "background.png";
+    mode.sources = { { ModeSourceType::Mirror, mirror.name } };
+
+    g_config.defaultMode = mode.id;
+    g_config.mirrors = { mirror };
+    g_config.modes = { mode };
+    g_configLoaded.store(true, std::memory_order_release);
+    PublishConfigSnapshot();
+    InitializeMirrorRenderTestResources();
+    SetRenderBackendForTests(RenderBackend::OpenGL);
+
+    const SurfaceSize surface = GetWindowClientSize(window.hwnd());
+    ScopedTexture2D sourceTexture(surface.width, surface.height, MakeSolidRgbaPixels(surface.width, surface.height, 0, 255, 0));
+    g_cachedGameTextureId.store(sourceTexture.id(), std::memory_order_release);
+
+    auto render = [&]() {
+        PublishConfigSnapshot();
+        for (int frame = 0; frame < 2; ++frame) {
+            Expect(window.PrepareRenderSurface(), "The test window closed unexpectedly.");
+            GLState state{};
+            SaveGLState(&state);
+            RenderMode(&g_config.modes.front(), state, surface.width, surface.height, false, false);
+        }
+    };
+    auto addBackground = [](const std::string& modeId) {
+        GLuint texture = 0;
+        glGenTextures(1, &texture);
+        std::lock_guard<std::mutex> lock(g_backgroundTexturesMutex);
+        g_backgroundTextures[modeId].textureId = texture;
+    };
+    auto hasBackground = [](const std::string& modeId) {
+        std::lock_guard<std::mutex> lock(g_backgroundTexturesMutex);
+        return g_backgroundTextures.contains(modeId);
+    };
+    auto hasMirror = [](const std::string& name) {
+        std::shared_lock<std::shared_mutex> lock(g_mirrorInstancesMutex);
+        return g_mirrorInstances.contains(name);
+    };
+
+    render();
+    const size_t oneMirror = GetMirrorCaptureResourceCountForTests();
+    Expect(hasMirror("Before") && oneMirror > 0, "The mirror should have textures after it is drawn.");
+
+    addBackground(mode.id);
+    addBackground("Deleted Mode");
+    g_config.mirrors.front().name = "After";
+    g_config.modes.front().sources = { { ModeSourceType::Mirror, "After" } };
+    render();
+    Expect(!hasMirror("Before") && hasMirror("After") && GetMirrorCaptureResourceCountForTests() == oneMirror,
+           "A renamed mirror should not leave textures under its old name.");
+    Expect(hasBackground(mode.id) && !hasBackground("Deleted Mode"), "Only the background of a deleted mode should be freed.");
+
+    {
+        std::lock_guard<std::mutex> lock(g_decodedImagesMutex);
+        DecodedImageData removed{};
+        removed.type = DecodedImageData::Type::Background;
+        removed.id = mode.id;
+        g_decodedImagesQueue.push_back(removed);
+    }
+    ProcessPendingDecodedImages();
+    Expect(!hasBackground(mode.id), "A background whose picture cannot be loaded should be removed.");
+
+    g_config.mirrors.clear();
+    g_config.modes.front().sources.clear();
+    render();
+    Expect(!hasMirror("After") && GetMirrorCaptureResourceCountForTests() == 0, "A deleted mirror should free its textures.");
+
+    Expect(IsImageWithinTextureLimit(16384, 16384, 16384) && !IsImageWithinTextureLimit(16385, 10, 16384) &&
+               !IsImageWithinTextureLimit(10, 16385, 16384),
+           "A picture that is larger than the graphics card allows should be skipped.");
+
+    g_cachedGameTextureId.store(0, std::memory_order_release);
+    CleanupGPUResources();
+    SetRenderBackendForTests(RenderBackend::Unknown);
+}
+
+void RunModeBorderCornerLimitTest(TestRunMode runMode = TestRunMode::Automated) {
+    DummyWindow window(kWindowWidth, kWindowHeight, runMode == TestRunMode::Visual);
+    if (!g_hasModernGL) { std::cout << "SKIP (no GL 3.3+)" << std::endl; return; }
+    ResetGlobalTestState(PrepareCaseDirectory("mode_border_corner_limit"));
+    ResetOverlayRenderTestResources();
+
+    const SurfaceSize surface = GetWindowClientSize(window.hwnd());
+    auto drawBorder = [&](int radius, bool oldCorners) {
+        Expect(window.PrepareRenderSurface(), "The test window closed unexpectedly.");
+        RenderGameBorder(200, 200, 100, 100, 20, radius, { 1.0f, 0.0f, 0.0f, 1.0f }, surface.width, surface.height, oldCorners);
+        glFinish();
+        std::vector<unsigned char> pixels(160 * 160 * 4);
+        glReadPixels(170, surface.height - 330, 160, 160, GL_RGBA, GL_UNSIGNED_BYTE, pixels.data());
+        return pixels;
+    };
+    Expect(drawBorder(500, false) == drawBorder(50, false), "A corner radius should end at half the size of the framed area.");
+    Expect(drawBorder(500, true) == drawBorder(70, true), "An unedited border should keep its old corner limit.");
+    Expect(drawBorder(500, true) != drawBorder(500, false), "The old corner limit should differ for a radius that is too large.");
+    Expect(drawBorder(30, true) == drawBorder(30, false), "A radius that fits should look the same with both corner limits.");
+    CleanupGPUResources();
+}
+
 void RunModeWindowOverlayRenderTest(TestRunMode runMode = TestRunMode::Automated) {
     DummyWindow window(kWindowWidth, kWindowHeight, runMode == TestRunMode::Visual);
     if (!g_hasModernGL) { std::cout << "SKIP (no GL 3.3+)" << std::endl; return; }
@@ -1427,6 +1852,28 @@ void RunModeImageOverlayRenderMpegTest(TestRunMode runMode = TestRunMode::Automa
     CleanupShaders();
 }
 
+void RunVideoOddSizeEdgesTest(TestRunMode runMode = TestRunMode::Automated) {
+    (void)runMode;
+    const std::filesystem::path root = PrepareCaseDirectory("video_odd_size_edges");
+    const std::filesystem::path path = root / "odd.mpg";
+    const std::vector<unsigned char> fixture = DecodeBase64(kEmbeddedMpegFixtureBase64);
+    std::string video(fixture.begin(), fixture.end());
+    // The fixture is one 16x16 block, so other sizes only change its headers.
+    const std::string size16("\0\0\1\xB3\x01\x00\x10", 7);
+    const std::string size15("\0\0\1\xB3\x00\xF0\x0F", 7);
+    for (size_t at = 0; (at = video.find(size16, at)) != std::string::npos; ++at) { video.replace(at, size15.size(), size15); }
+    std::ofstream(path, std::ios::binary | std::ios::trunc).write(video.data(), static_cast<std::streamsize>(video.size()));
+
+    VideoProbeResult result;
+    Expect(ProbeMpegVideoFile(Narrow(path.wstring()), result) && result.width == 15 && result.height == 15,
+           "Expected a 15x15 video: " + result.error);
+    for (int i = 0; i < 15 * 15; ++i) {
+        const std::uint8_t* pixel = &result.firstFrameRgba[static_cast<size_t>(i) * 4];
+        Expect(pixel[0] > 150 && pixel[1] < 90 && pixel[2] < 90 && pixel[3] == 255,
+               "Expected a red pixel at " + std::to_string(i % 15) + "," + std::to_string(i / 15) + ".");
+    }
+}
+
 void RunModeNinjabrainOverlayRenderTest(TestRunMode runMode = TestRunMode::Automated) {
     DummyWindow window(kWindowWidth, kWindowHeight, runMode == TestRunMode::Visual);
     if (!g_hasModernGL) { std::cout << "SKIP (no GL 3.3+)" << std::endl; return; }
@@ -1595,6 +2042,17 @@ void RunModeNinjabrainOverlayRenderTest(TestRunMode runMode = TestRunMode::Autom
         const Color staleSample = renderWithoutOverlayAndSample(window);
         Expect(IsColorNear(staleSample, kExpectedRenderSurfaceClear),
                "Expected the Ninjabrain overlay preview fixture to hide when its data is stale.");
+
+        nb.hideIfStale = false;
+        PublishConfigSnapshot();
+        (void)renderAndSample(window);
+        Expect(IsNinjabrainOverlayGrabbableForIntegrationTest(), "A Ninjabrain overlay that is drawn should be grabbable.");
+        nb.enabled = false;
+        PublishConfigSnapshot();
+        GLState state{};
+        SaveGLState(&state);
+        RenderMode(&g_config.modes.front(), state, surface.width, surface.height, false, false);
+        Expect(!IsNinjabrainOverlayGrabbableForIntegrationTest(), "A Ninjabrain overlay that is gone should not be grabbable.");
     }
 
     PublishNinjabrainData(NinjabrainData{});
@@ -1709,6 +2167,48 @@ void RunGlStateRestoresPixelStoreTest(TestRunMode runMode = TestRunMode::Automat
     Expect(restored.unpackAlignment == gameValues.unpackAlignment, "Expected RestoreGLState to restore GL_UNPACK_ALIGNMENT.");
 }
 
+void RunTextureGridRestoresStateTest(TestRunMode runMode = TestRunMode::Automated) {
+    DummyWindow window(kWindowWidth, kWindowHeight, runMode == TestRunMode::Visual);
+    if (!g_hasModernGL) { std::cout << "SKIP (no GL 3.3+)" << std::endl; return; }
+    InitializeGPUResources();
+    const bool previousGlInitialized = g_glInitialized.exchange(true);
+
+    GLuint textures[2] = {};
+    glGenTextures(2, textures);
+    glBindTexture(GL_TEXTURE_2D, textures[0]);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 64, 32, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+    glActiveTexture(GL_TEXTURE3);
+    glBindTexture(GL_TEXTURE_2D, textures[1]);
+    glDisable(GL_BLEND);
+    glBlendFuncSeparate(GL_ONE, GL_SRC_COLOR, GL_DST_ALPHA, GL_ZERO);
+
+    const auto readState = []() {
+        std::array<GLint, 8> state{};
+        glGetIntegerv(GL_ACTIVE_TEXTURE, &state[0]);
+        glGetIntegerv(GL_TEXTURE_BINDING_2D, &state[1]);
+        glActiveTexture(GL_TEXTURE0);
+        glGetIntegerv(GL_TEXTURE_BINDING_2D, &state[2]);
+        glActiveTexture(state[0]);
+        glGetIntegerv(GL_BLEND_SRC_RGB, &state[3]);
+        glGetIntegerv(GL_BLEND_DST_RGB, &state[4]);
+        glGetIntegerv(GL_BLEND_SRC_ALPHA, &state[5]);
+        glGetIntegerv(GL_BLEND_DST_ALPHA, &state[6]);
+        state[7] = glIsEnabled(GL_BLEND);
+        return state;
+    };
+    const auto before = readState();
+    RenderTextureGridOverlay(true, 64, 32);
+    const auto afterGrid = readState();
+    RenderTextureGridOverlay(true, 63, 31);
+    const auto afterEmptyGrid = readState();
+
+    glActiveTexture(GL_TEXTURE0);
+    glDeleteTextures(2, textures);
+    g_glInitialized.store(previousGlInitialized);
+    Expect(afterGrid == before, "The texture grid should restore texture bindings and blending.");
+    Expect(afterEmptyGrid == before, "The texture grid should restore texture bindings when it has no texture to show.");
+}
+
 void RunScopedUnpackStateTest(TestRunMode runMode = TestRunMode::Automated) {
     DummyWindow window(kWindowWidth, kWindowHeight, runMode == TestRunMode::Visual);
     if (!g_hasModernGL) { std::cout << "SKIP (no GL 3.3+)" << std::endl; return; }
@@ -1749,6 +2249,515 @@ void RunScopedUnpackStateTest(TestRunMode runMode = TestRunMode::Automated) {
     Expect(after[0] == kGameRowLength && after[1] == kGameSkipPixels && after[2] == kGameSkipRows,
            "Expected ScopedUnpackState to restore row length and skip values on scope exit.");
     Expect(after[3] == kGameAlignment, "Expected ScopedUnpackState to restore the unpack alignment on scope exit.");
+}
+
+void RunGlCursorLoadKeepsTextureBindingTest(TestRunMode runMode = TestRunMode::Automated) {
+    DummyWindow window(kWindowWidth, kWindowHeight, runMode == TestRunMode::Visual);
+    if (!g_hasModernGL) { std::cout << "SKIP (no GL 3.3+)" << std::endl; return; }
+    const std::filesystem::path root = PrepareCaseDirectory("gl_cursor_load_keeps_texture_binding");
+    ResetGlobalTestState(root);
+
+    ScopedTexture2D gameTexture(1, 1, MakeSolidRgbaPixels(1, 1, 0, 0, 0));
+    glBindTexture(GL_TEXTURE_2D, gameTexture.id());
+    const std::filesystem::path cursorPath = root / "test.cur";
+    WriteTestCursorFile(cursorPath);
+    const CursorTextures::CursorData* cursor = CursorTextures::LoadOrFindCursor(cursorPath.wstring(), IMAGE_CURSOR, 32);
+    GLint bound = 0;
+    glGetIntegerv(GL_TEXTURE_BINDING_2D, &bound);
+    const bool loaded = cursor && cursor->texture != 0;
+    glBindTexture(GL_TEXTURE_2D, 0);
+    CursorTextures::Cleanup();
+
+    Expect(loaded, "Expected the test cursor to load as an OpenGL texture.");
+    Expect(bound == static_cast<GLint>(gameTexture.id()), "Loading a cursor should leave the game's texture bound.");
+}
+
+void RunScopedStateUnbindsSamplerTest(TestRunMode runMode = TestRunMode::Automated) {
+    DummyWindow window(kWindowWidth, kWindowHeight, runMode == TestRunMode::Visual);
+    if (!g_hasModernGL) { std::cout << "SKIP (no GL 3.3+)" << std::endl; return; }
+    if (!(GLEW_VERSION_3_3 || GLEW_ARB_sampler_objects)) { std::cout << "SKIP (no sampler object support)" << std::endl; return; }
+
+    GLuint gameSampler = 0;
+    glGenSamplers(1, &gameSampler);
+    glBindSampler(0, gameSampler);
+
+    GLint inside = -1, after = -1;
+    {
+        gloverlay::ScopedState scoped;
+        glGetIntegerv(GL_SAMPLER_BINDING, &inside);
+    }
+    glGetIntegerv(GL_SAMPLER_BINDING, &after);
+    glBindSampler(0, 0);
+    glDeleteSamplers(1, &gameSampler);
+
+    Expect(inside == 0, "Expected ScopedState to unbind the game's sampler from the texture unit it draws with.");
+    Expect(after == static_cast<GLint>(gameSampler), "Expected ScopedState to restore the game's sampler on scope exit.");
+}
+
+void RunModeWindowOverlayHitTestMatchesRenderTest(TestRunMode runMode = TestRunMode::Automated) {
+    (void)runMode;
+    ResetGlobalTestState(PrepareCaseDirectory("mode_window_overlay_hit_test_matches_render"));
+
+    WindowOverlayConfig stretched;
+    stretched.name = "Stretched";
+    stretched.x = 10;
+    stretched.y = 10;
+    stretched.relativeTo = "topLeftViewport";
+    stretched.separateScale = true;
+    stretched.scaleX = 2.0f;
+    stretched.scaleY = 1.0f;
+    stretched.enableInteraction = true;
+
+    WindowOverlayConfig screen;
+    screen.name = "Screen";
+    screen.x = 20;
+    screen.y = 500;
+    screen.relativeTo = "topLeftScreen";
+    screen.enableInteraction = true;
+
+    ModeConfig mode;
+    mode.id = "Hit Test";
+    mode.width = 400;
+    mode.height = 300;
+    mode.stretch.enabled = true;
+    mode.stretch.x = 100;
+    mode.stretch.y = 50;
+    mode.stretch.width = 800;
+    mode.stretch.height = 300;
+    mode.relativeStretching = true;
+    mode.sources = { { ModeSourceType::WindowOverlay, stretched.name }, { ModeSourceType::WindowOverlay, screen.name } };
+
+    g_config.defaultMode = mode.id;
+    g_config.windowOverlays = { stretched, screen };
+    g_config.modes = { mode };
+    {
+        std::lock_guard<std::mutex> lock(g_modeIdMutex);
+        g_currentModeId = mode.id;
+        g_modeIdBuffers[0] = mode.id;
+        g_modeIdBuffers[1] = mode.id;
+    }
+    PublishConfigSnapshot();
+
+    for (const auto& overlay : g_config.windowOverlays) {
+        WindowOverlayPixelFrame frame;
+        Expect(StageWindowOverlayTestFrame(overlay, MakeSolidRgbaPixels(200, 100, 255, 64, 32), 200, 100) &&
+                   AcquireWindowOverlayPixelFrame(overlay, frame),
+               "Failed to stage a window overlay frame for the hit test.");
+    }
+
+    // Drawn at 110,60 and 200*2 (scale) *2 (stretch) = 800 pixels wide, 100 pixels tall.
+    Expect(GetWindowOverlayAtPoint(110 + 799, 60 + 99, kWindowWidth, kWindowHeight) == stretched.name,
+           "The far corner of a stretched window overlay should be clickable.");
+    Expect(GetWindowOverlayAtPoint(110 + 800, 60 + 99, kWindowWidth, kWindowHeight).empty(),
+           "A point beside the window overlay should not hit it.");
+    int x = 0, y = 0;
+    Expect(TranslateToWindowOverlayCoords(stretched.name, 110 + 400, 60 + 50, kWindowWidth, kWindowHeight, x, y) && x == 100 && y == 50,
+           "The middle of a stretched window overlay should map to the middle of the window.");
+
+    Expect(GetWindowOverlayAtPoint(20, 500, kWindowWidth, kWindowHeight) == screen.name,
+           "A window overlay anchored to the top left of the screen should be clickable where it is drawn.");
+    Expect(TranslateToWindowOverlayCoords(screen.name, 25, 507, kWindowWidth, kWindowHeight, x, y) && x == 5 && y == 7,
+           "Clicks on a screen-anchored window overlay should map to the pixel under the cursor.");
+
+    CleanupWindowOverlayCache();
+}
+
+void RunModeWindowOverlayFollowsConfigTest(TestRunMode runMode = TestRunMode::Automated) {
+    (void)runMode;
+    ResetGlobalTestState(PrepareCaseDirectory("mode_window_overlay_follows_config"));
+
+    auto makeOverlay = [](const char* name, const char* title) {
+        WindowOverlayConfig overlay;
+        overlay.name = name;
+        overlay.windowTitle = title;
+        return overlay;
+    };
+    auto getEntry = [](const char* name) {
+        std::lock_guard<std::mutex> lock(g_windowOverlayCacheMutex);
+        auto it = g_windowOverlayCache.find(name);
+        return it != g_windowOverlayCache.end() ? it->second : nullptr;
+    };
+
+    Config first;
+    first.windowOverlays = { makeOverlay("Kept", "Kept Title"), makeOverlay("Changed", "Old Title"), makeOverlay("Removed", "Removed Title") };
+    ReconcileWindowOverlays(first);
+    const auto kept = getEntry("Kept");
+    Expect(kept && getEntry("Changed") && getEntry("Removed"), "Each configured window overlay should get a cache entry.");
+
+    Config second;
+    second.windowOverlays = { makeOverlay("Kept", "Kept Title"), makeOverlay("Changed", "New Title"), makeOverlay("Added", "Added Title") };
+    second.windowOverlays[0].fps = 7;
+    ReconcileWindowOverlays(second);
+    Expect(getEntry("Kept") == kept && kept->fps.load() == 7, "An unchanged window overlay should keep its capture and take the new FPS.");
+    Expect(getEntry("Changed") && getEntry("Changed")->windowTitle == "New Title", "A window overlay should follow its new window title.");
+    Expect(getEntry("Added") && getEntry("Added")->windowTitle == "Added Title", "A new window overlay should be captured without a restart.");
+    Expect(!getEntry("Removed"), "A removed window overlay should stop being captured.");
+
+    CleanupWindowOverlayCache();
+}
+
+void RunModeWindowOverlayCaptureScheduleTest(TestRunMode runMode = TestRunMode::Automated) {
+    (void)runMode;
+    using namespace std::chrono_literals;
+
+    // One second of a capture thread whose captures each take this long.
+    const auto countCaptures = [](int fps, std::chrono::microseconds captureTime) {
+        const std::chrono::microseconds interval(1000000 / fps);
+        const auto start = std::chrono::steady_clock::time_point{} + 1h;
+        auto now = start;
+        auto lastCapture = start;
+        int captures = 0;
+        while (now < start + 1s) {
+            if (now - lastCapture >= interval) {
+                lastCapture = GetScheduledWindowCaptureTime(lastCapture, now, interval);
+                now += captureTime;
+                ++captures;
+            }
+            now += GetWindowCapturePause(now, lastCapture + interval);
+        }
+        return captures;
+    };
+    for (const int fps : { 10, 30, 45, 60 }) {
+        const int captures = countCaptures(fps, 5ms);
+        Expect(std::abs(captures - fps) <= 1,
+               "Expected about " + std::to_string(fps) + " captures in a second, got " + std::to_string(captures) + ".");
+    }
+    // Too slow for 60 FPS: the thread still sleeps between captures and does not try to catch up.
+    Expect(countCaptures(60, 40ms) <= 23, "Slow captures should leave the capture thread time to sleep.");
+
+    Expect(!IsWindowCaptureTooLarge(3840, 2160) && !IsWindowCaptureTooLarge(5120, 2880), "Common window sizes should be captured.");
+    Expect(IsWindowCaptureTooLarge(7680, 4320) && IsWindowCaptureTooLarge(40000, 40000), "Windows over the capture limit should be skipped.");
+}
+
+void RunModeWindowOverlayRetriesMissingBuffersTest(TestRunMode runMode = TestRunMode::Automated) {
+    (void)runMode;
+    ResetGlobalTestState(PrepareCaseDirectory("mode_window_overlay_retries_missing_buffers"));
+
+    // Windows of this process are not captured, so this uses the desktop.
+    const HWND target = GetDesktopWindow();
+    RECT client{};
+    Expect(GetClientRect(target, &client) && client.right > 0 && client.bottom > 0, "Failed to get the size of the desktop.");
+    if (IsWindowCaptureTooLarge(client.right, client.bottom)) { std::cout << "SKIP (desktop too large to capture)" << std::endl; return; }
+
+    WindowOverlayConfig overlay;
+    overlay.name = "Desktop";
+    overlay.captureMethod = "BitBlt";
+    overlay.forceUpdate = false;
+
+    // The state after there was not enough memory for the buffers.
+    WindowOverlayCacheEntry entry;
+    entry.targetWindow.store(target);
+    entry.width = entry.writeBuffer->width = client.right;
+    entry.height = entry.writeBuffer->height = client.bottom;
+
+    Expect(CaptureWindowContent(entry, overlay) && entry.hasNewFrame.load() && entry.readyBuffer->pixelData,
+           "The window should be captured again once there is enough memory.");
+}
+
+void RunModeWindowOverlayBusyTargetTest(TestRunMode runMode = TestRunMode::Automated) {
+    (void)runMode;
+    using namespace std::chrono_literals;
+    ResetGlobalTestState(PrepareCaseDirectory("mode_window_overlay_busy_target"));
+    ImmDisableIME(static_cast<DWORD>(-1)); // Its thread could start while this program exits, which crashes.
+
+    // The window of another program that is busy, so it does not handle its messages.
+    std::atomic<HWND> busyWindow{ nullptr };
+    std::atomic<bool> release{ false };
+    std::atomic<int> wheelMessages{ 0 };
+    std::thread busyThread([&] {
+        HWND hwnd = CreateWindowExW(0, L"STATIC", L"", WS_POPUP, 0, 0, 40, 40, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(&wheelMessages));
+        SetWindowLongPtrW(hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(+[](HWND window, UINT message, WPARAM wParam, LPARAM lParam) -> LRESULT {
+            if (message == WM_MOUSEWHEEL) { ++*reinterpret_cast<std::atomic<int>*>(GetWindowLongPtrW(window, GWLP_USERDATA)); }
+            if (message == WM_CLOSE) { PostQuitMessage(0); }
+            return DefWindowProcW(window, message, wParam, lParam);
+        }));
+        busyWindow.store(hwnd);
+        const auto deadline = std::chrono::steady_clock::now() + 5s;
+        while (!release.load() && std::chrono::steady_clock::now() < deadline) { std::this_thread::sleep_for(1ms); }
+        MSG message;
+        while (GetMessageW(&message, nullptr, 0, 0) > 0) { DispatchMessageW(&message); }
+        DestroyWindow(hwnd);
+    });
+    while (!busyWindow.load()) { std::this_thread::sleep_for(1ms); }
+
+    WindowOverlayConfig overlay;
+    overlay.name = "Busy";
+    g_config.windowOverlays = { overlay };
+    PublishConfigSnapshot();
+    ReconcileWindowOverlays(g_config);
+    {
+        std::lock_guard<std::mutex> lock(g_windowOverlayCacheMutex);
+        g_windowOverlayCache.at(overlay.name)->targetWindow.store(busyWindow.load());
+    }
+    FocusWindowOverlay(overlay.name);
+
+    const auto start = std::chrono::steady_clock::now();
+    const bool forwarded =
+        ForwardMouseToWindowOverlay(WM_MOUSEWHEEL, 10, 10, MAKEWPARAM(0, WHEEL_DELTA), kWindowWidth, kWindowHeight);
+    const auto wheelTime = std::chrono::steady_clock::now() - start;
+    const bool respondingWhileBusy = IsWindowResponding(busyWindow.load());
+    release.store(true);
+    const bool respondingAfterwards = IsWindowResponding(busyWindow.load());
+
+    UnfocusWindowOverlay();
+    CleanupWindowOverlayCache();
+    SendMessageW(busyWindow.load(), WM_CLOSE, 0, 0);
+    busyThread.join();
+
+    Expect(forwarded && wheelTime < 1s, "Scrolling over a busy program should not make the game wait for it.");
+    Expect(wheelMessages.load() == 1, "The program should get the scroll once it is no longer busy.");
+    Expect(!respondingWhileBusy, "A program that does not handle its messages should be reported, so it is not captured.");
+    Expect(respondingAfterwards, "A program that handles its messages again should be captured again.");
+}
+
+void RunModeWindowOverlayForwardsKeysOnceTest(TestRunMode runMode = TestRunMode::Automated) {
+    (void)runMode;
+    ResetGlobalTestState(PrepareCaseDirectory("mode_window_overlay_forwards_keys_once"));
+    ImmDisableIME(static_cast<DWORD>(-1)); // Its thread could start while this program exits, which crashes.
+
+    HWND edit = CreateWindowExW(0, L"EDIT", L"abcdef", WS_POPUP, 0, 0, 100, 40, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+    Expect(edit != nullptr, "Failed to create a text field.");
+    WindowOverlayConfig overlay;
+    overlay.name = "Text";
+    g_config.windowOverlays = { overlay };
+    PublishConfigSnapshot();
+    ReconcileWindowOverlays(g_config);
+    {
+        std::lock_guard<std::mutex> lock(g_windowOverlayCacheMutex);
+        g_windowOverlayCache.at(overlay.name)->targetWindow.store(edit);
+    }
+    FocusWindowOverlay(overlay.name);
+    SendMessageW(edit, EM_SETSEL, 6, 6);
+
+    const LPARAM scanCode = static_cast<LPARAM>(MapVirtualKeyW(VK_BACK, MAPVK_VK_TO_VSC)) << 16;
+    ForwardKeyboardToWindowOverlay(WM_KEYDOWN, VK_BACK, 1 | scanCode);
+    ForwardKeyboardToWindowOverlay(WM_KEYUP, VK_BACK, 0xC0000001 | scanCode);
+    MSG message;
+    while (PeekMessageW(&message, edit, 0, 0, PM_REMOVE)) {
+        TranslateMessage(&message);
+        DispatchMessageW(&message);
+    }
+    wchar_t text[16] = {};
+    GetWindowTextW(edit, text, static_cast<int>(std::size(text)));
+
+    UnfocusWindowOverlay();
+    CleanupWindowOverlayCache();
+    DestroyWindow(edit);
+    Expect(std::wstring(text) == L"abcde", "One Backspace should delete one character, got: " + Narrow(text));
+}
+
+void RunModeImageSizeUnknownUntilLoadedTest(TestRunMode runMode = TestRunMode::Automated) {
+    (void)runMode;
+    ResetGlobalTestState(PrepareCaseDirectory("mode_image_size_unknown_until_loaded"));
+
+    ImageConfig image;
+    image.name = "Image Size Unknown Until Loaded";
+    image.relativeSizing = false;
+    image.scale = 0.5f;
+
+    int width = 0, height = 0;
+    Expect(!CalculateImageDimensions(image, width, height), "The size of an image that is not loaded should be reported as unknown.");
+
+    {
+        std::lock_guard<std::mutex> lock(g_userImagesMutex);
+        UserImageInstance& instance = g_userImages[image.name];
+        instance.textureId = 1;
+        instance.width = 320;
+        instance.height = 200;
+    }
+    const bool known = CalculateImageDimensions(image, width, height);
+    {
+        std::lock_guard<std::mutex> lock(g_userImagesMutex);
+        g_userImages.erase(image.name);
+    }
+    Expect(known && width == 160 && height == 100, "The size of a loaded image should be known.");
+}
+
+void RunVirtualCameraTimestampTest(TestRunMode runMode = TestRunMode::Automated) {
+    (void)runMode;
+    constexpr uint64_t kSixtyHours = 60ull * 3600;
+    for (uint64_t frequency : { 10000000ull, 24000000ull, 3000000000ull }) {
+        Expect(CounterToVirtualCameraTimestamp(kSixtyHours * frequency + frequency / 2, frequency) == kSixtyHours * 10000000ull + 5000000ull,
+               "Virtual camera timestamps should stay right after days of uptime.");
+    }
+}
+
+void RunEditorCornerDragTest(TestRunMode runMode = TestRunMode::Automated) {
+    (void)runMode;
+    // The corner across from the dragged one stays put for every anchor. The renderers count offsets from the right and bottom differently.
+    for (RenderBackend backend : { RenderBackend::OpenGL, RenderBackend::Vulkan }) {
+        SetRenderBackendForTests(backend);
+        const char* anchors[] = { "topLeftScreen",    "topRightScreen",    "bottomLeftScreen",    "bottomRightScreen",   "centerScreen",
+                                  "topLeftViewport",  "topRightViewport",  "bottomLeftViewport",  "bottomRightViewport", "centerViewport" };
+        for (const char* anchor : anchors) {
+            for (int corner = 0; corner < 4; ++corner) {
+                auto place = [&](int x, int y, int w, int h) {
+                    int left, top;
+                    if (backend == RenderBackend::Vulkan) {
+                        GetRelativeCoords(anchor, x, y, w, h, 1000, 700, left, top);
+                    } else {
+                        GetRelativeCoordsForImageWithViewport(anchor, x, y, w, h, 0, 0, 1000, 700, 1000, 700, left, top);
+                    }
+                    return RECT{ left, top, left + w, top + h };
+                };
+                auto fixedCorner = [&](const RECT& r) {
+                    return POINT{ (corner == 0 || corner == 2) ? r.right : r.left, corner < 2 ? r.bottom : r.top };
+                };
+                int x = 40, y = 30;
+                const POINT before = fixedCorner(place(x, y, 101, 60));
+                PinOverlayCorner(anchor, place(x, y, 150, 91), corner, before, x, y);
+                const POINT after = fixedCorner(place(x, y, 150, 91));
+                Expect(before.x == after.x && before.y == after.y,
+                       std::string("Resizing should keep the opposite corner in place for ") + anchor + ".");
+            }
+        }
+    }
+    SetRenderBackendForTests(RenderBackend::Unknown);
+
+    auto expectCrop = [](const ResolvedCrop& crop, int top, int bottom, int left, int right, const char* message) {
+        Expect(crop.top == top && crop.bottom == bottom && crop.left == left && crop.right == right, message);
+    };
+    const ResolvedCrop edges{ 10, 20, 30, 40 };
+    expectCrop(DragCropCorner(edges, 0, 5, 6, false, false, 200, 100), 16, 20, 35, 40, "The top left corner should move the top and left edge.");
+    expectCrop(DragCropCorner(edges, 3, -5, -6, false, false, 200, 100), 10, 26, 30, 45, "The bottom right corner should move the bottom and right edge.");
+    expectCrop(DragCropCorner(edges, 0, 5000, 5000, false, false, 200, 100), 79, 20, 159, 40, "A crop should leave at least one pixel.");
+    expectCrop(DragCropCorner(edges, 3, 5000, 5000, false, false, 200, 100), 10, 0, 30, 0, "A crop edge should stop at the picture's edge.");
+    expectCrop(DragCropCorner(edges, 1, 0, 0, false, false, 50, 25), 10, 20, 30, 40, "A click without a drag should change nothing.");
+    // With a crop to a size, right and bottom hold the size that is kept.
+    expectCrop(DragCropCorner(edges, 3, 7, 8, true, true, 200, 100), 10, 28, 30, 47, "Dragging the right edge out should keep more of the picture.");
+    expectCrop(DragCropCorner(edges, 0, 7, 8, true, true, 200, 100), 18, 12, 37, 33, "Dragging the left edge in should keep the right edge in place.");
+    expectCrop(DragCropCorner(edges, 3, 5000, 5000, true, true, 200, 100), 10, 90, 30, 170, "A crop to a size should stop at the picture's edge.");
+
+    ExpectFloatNear(ResizeRelativeImageScale(0.02f, 1.0f), 0.02f, "Clicking the corner of a small image should not make it bigger.");
+    ExpectFloatNear(ResizeRelativeImageScale(0.02f, 0.1f), 0.02f, "A small image should not shrink further.");
+    ExpectFloatNear(ResizeRelativeImageScale(1.0f, 0.001f), 0.05f, "An image should not shrink below the usual limit.");
+
+    ImageConfig unsized;
+    unsized.width = unsized.height = 0;
+    Expect(!RestoreImageAspectRatio(unsized, 320, 200) && unsized.width == 0 && unsized.height == 0,
+           "An image without a saved size should keep having none.");
+    ImageConfig sized;
+    sized.width = 640;
+    sized.height = 200;
+    Expect(RestoreImageAspectRatio(sized, 320, 200) && sized.width == 480 && sized.height == 300,
+           "An image should get the shape of its picture again.");
+}
+
+void RunEditorMirrorDragTest(TestRunMode runMode = TestRunMode::Automated) {
+    (void)runMode;
+    const char* anchors[] = { "topLeftViewport", "bottomRightViewport", "centerViewport", "topRightScreen" };
+    for (const char* anchor : anchors) {
+        int dx = 0, dy = 0;
+        ScreenDeltaToMirrorOutputDelta(anchor, 12, 8, dx, dy);
+        int fromX, fromY, toX, toY;
+        GetRelativeCoords(anchor, 40, 30, 60, 50, 1000, 700, fromX, fromY);
+        GetRelativeCoords(anchor, 40 + dx, 30 + dy, 60, 50, 1000, 700, toX, toY);
+        Expect(toX - fromX == 12 && toY - fromY == 8, std::string("A dragged mirror should follow the mouse for ") + anchor + ".");
+    }
+}
+
+void RunEditorSelectionPanelPositionTest(TestRunMode runMode = TestRunMode::Automated) {
+    (void)runMode;
+    constexpr int kPanelW = 220, kPanelH = 120, kScreenW = 1000, kScreenH = 700;
+    const RECT overlays[] = { { 100, 100, 300, 200 }, { 700, 100, 950, 200 }, { 50, 100, 950, 200 }, { 50, 500, 950, 690 }, { 100, 650, 300, 690 } };
+    for (const RECT& overlay : overlays) {
+        const POINT pos = GetSelectionPanelPosition(overlay, kPanelW, kPanelH, kScreenW, kScreenH);
+        Expect(pos.x >= 0 && pos.y >= 0 && pos.x + kPanelW <= kScreenW && pos.y + kPanelH <= kScreenH,
+               "The info panel of a selected overlay should stay on the screen.");
+        Expect(pos.x >= overlay.right + 16 || pos.x + kPanelW <= overlay.left - 16 || pos.y >= overlay.bottom + 16 ||
+                   pos.y + kPanelH <= overlay.top - 16,
+               "The info panel of a selected overlay should not cover its resize handles.");
+    }
+}
+
+void RunModeMirrorCaptureZoneResizeTest(TestRunMode runMode = TestRunMode::Automated) {
+    (void)runMode;
+    constexpr int kGameW = 1000, kGameH = 700;
+    const char* anchors[] = { "topLeftViewport", "topRightViewport", "bottomLeftViewport", "bottomRightViewport", "centerViewport" };
+    const POINT drags[] = { { 15, 9 }, { -15, -9 }, { 500, 500 }, { -500, -500 } };
+
+    for (const char* anchor : anchors) {
+        for (int corner = 0; corner < 4; ++corner) {
+            for (const POINT& drag : drags) {
+                MirrorCaptureConfig zone;
+                zone.relativeTo = anchor;
+                zone.x = 40;
+                zone.y = 30;
+                int width = 61, height = 40;
+                int left, top;
+                GetRelativeCoords(anchor, zone.x, zone.y, width, height, kGameW, kGameH, left, top);
+                const bool dragRight = corner == 1 || corner == 3;
+                const bool dragBottom = corner == 2 || corner == 3;
+                const int fixedX = dragRight ? left : left + width;
+                const int fixedY = dragBottom ? top : top + height;
+
+                ResizeCaptureZone(zone, width, height, corner, drag.x, drag.y, kGameW, kGameH);
+
+                GetRelativeCoords(anchor, zone.x, zone.y, width, height, kGameW, kGameH, left, top);
+                Expect(width >= 4 && height >= 4 && fixedX == (dragRight ? left : left + width) && fixedY == (dragBottom ? top : top + height),
+                       std::string("Resizing a capture zone should keep the opposite corner in place for ") + anchor + ".");
+            }
+        }
+    }
+}
+
+void RunRenderNinjabrainTranslatedGlyphsTest(TestRunMode runMode = TestRunMode::Automated) {
+    DummyWindow window(kWindowWidth, kWindowHeight, runMode == TestRunMode::Visual);
+    ResetGlobalTestState(PrepareCaseDirectory("render_ninjabrain_translated_glyphs"));
+    PublishConfigSnapshot();
+
+    struct RestoreEnglishTranslation {
+        ~RestoreEnglishTranslation() {
+            LoadTranslation("en");
+            RequestDynamicGuiFontRefresh(true);
+        }
+    } restoreEnglishTranslation;
+
+    Expect(LoadTranslation("zh_CN"), "Expected embedded zh_CN translations to load.");
+    RequestDynamicGuiFontRefresh(true);
+    Expect(window.BeginFrame(), "GUI integration test window closed unexpectedly while rebuilding fonts.");
+    ImGui::EndFrame();
+
+    const std::wstring text = Utf8ToWide(tr("ninjabrain.failed_line1"));
+    ImFont* guiFont = ImGui::GetIO().FontDefault;
+    ImFont* ninjabrainFont = GetNinjabrainFont();
+    Expect(!text.empty() && guiFont && ninjabrainFont, "Expected the GUI and Ninjabrain fonts to load.");
+    for (wchar_t c : text) {
+        if (!guiFont->IsGlyphInFont(static_cast<ImWchar>(c))) { std::cout << "SKIP (no Chinese system font)" << std::endl; return; }
+        Expect(ninjabrainFont->IsGlyphInFont(static_cast<ImWchar>(c)), "Translated Ninjabrain text should not render as question marks.");
+    }
+}
+
+void RunRebindIndicatorFollowsProfileSwitchTest(TestRunMode runMode = TestRunMode::Automated) {
+    DummyWindow window(kWindowWidth, kWindowHeight, runMode == TestRunMode::Visual);
+    if (!g_hasModernGL) { std::cout << "SKIP (no GL 3.3+)" << std::endl; return; }
+    const std::filesystem::path root = PrepareCaseDirectory("rebind_indicator_follows_profile_switch");
+    ResetGlobalTestState(root);
+    LoadConfig();
+    WriteSolidBmpFixtureToDisk(root, "green.bmp", 640, 640, 32, 192, 96);
+    WriteSolidBmpFixtureToDisk(root, "red.bmp", 640, 640, 192, 32, 32);
+
+    g_config.keyRebinds.enabled = false;
+    g_config.keyRebinds.indicatorMode = 2;
+    g_config.keyRebinds.indicatorPosition = 1;
+    g_config.keyRebinds.indicatorImageDisabled = "red.bmp";
+    Expect(CreateNewProfile("Red"), "CreateNewProfile should create the second profile.");
+    g_config.keyRebinds.indicatorImageDisabled = "green.bmp";
+    InvalidateRebindIndicatorTexture();
+
+    const SurfaceSize surface = GetWindowClientSize(window.hwnd());
+    auto renderAndSample = [&]() {
+        Expect(window.PrepareRenderSurface(), "GUI integration test window closed unexpectedly.");
+        RenderRebindIndicator();
+        glFinish();
+        return ReadFramebufferPixelColor(surface.width - surface.height / 4, surface.height / 4, surface.height);
+    };
+    const Color before = renderAndSample();
+    SwitchProfile("Red");
+    const Color after = renderAndSample();
+    Expect(before.g > before.r, "The first profile's indicator image should be drawn.");
+    Expect(after.r > after.g, "Switching profiles should load the new profile's indicator image.");
 }
 
 void RunRebindIndicatorRendersBelowSettingsGuiTest(TestRunMode runMode = TestRunMode::Automated) {

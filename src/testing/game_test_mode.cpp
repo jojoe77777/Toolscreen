@@ -5,6 +5,7 @@
 #include "common/utils.h"
 #include "config/config_toml.h"
 #include "gui/gui.h"
+#include "features/browser_overlay.h"
 #include "features/window_overlay.h"
 #include "hooks/hook_chain.h"
 #include "hooks/input_hook.h"
@@ -15,6 +16,7 @@
 #include "render/vulkan/vulkan_renderer.h"
 #include "version.h"
 
+#include "MinHook.h"
 #include "imgui.h"
 #include "imgui_internal.h"
 
@@ -33,6 +35,7 @@
 #include <functional>
 #include <future>
 #include <mutex>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -41,6 +44,7 @@
 uint64_t GetObsPassImGuiFramesReusedForTests();
 bool ReadPublishedObsComposePixelForTests(int x, int y, unsigned char outRgba[4]);
 void GetPublishedObsComposeSizeForTests(int& width, int& height);
+void PublishConfigAndResizeActiveMode(HWND hwnd, const char* resizeSource);
 extern std::atomic<bool> g_configLoaded;
 extern std::atomic<void*> g_lastSdlCursorWindow;
 extern std::atomic<bool> g_nativeCursorGrabbed;
@@ -232,12 +236,19 @@ auto RunOnRenderThread(Fn fn, std::chrono::milliseconds timeout = std::chrono::s
     using Result = decltype(fn());
     auto task = std::make_shared<std::packaged_task<Result()>>(std::move(fn));
     std::future<Result> future = task->get_future();
+    // Whoever sets this first decides whether the task runs or is dropped.
+    auto claimed = std::make_shared<std::atomic<bool>>(false);
     {
         std::lock_guard<std::mutex> lock(s_renderTasksMutex);
-        s_renderTasks.emplace_back([task] { (*task)(); });
+        s_renderTasks.emplace_back([task, claimed] {
+            if (!claimed->exchange(true)) (*task)();
+        });
     }
     if (future.wait_for(timeout) != std::future_status::ready) {
+        const bool running = claimed->exchange(true);
         ReportRenderThreadStall("a queued render-thread step did not run");
+        // fn may use the caller's locals, so they must outlive a step that has already started.
+        if (running) future.wait();
         throw TestFailure{ "Timed out waiting for the render thread to run a test step." };
     }
     return future.get();
@@ -320,6 +331,8 @@ constexpr const char* kTestMirrorOpaqueRealtime = "GameTestMirrorOpaqueRealtime"
 constexpr const char* kTestMirrorOpaqueLimited = "GameTestMirrorOpaqueLimited";
 constexpr const char* kTestMirrorStaticBorder = "GameTestMirrorStaticBorder";
 constexpr const char* kTestColorKeyOverlay = "GameTestColorKeyOverlay";
+constexpr const char* kTestBrowserOverlay = "GameTestBrowserOverlay";
+constexpr const char* kTestEditorOverlay = "GameTestEditorOverlay";
 
 void RemoveTestFixtureOnRenderThread() {
     std::erase_if(g_config.mirrors, [](const MirrorConfig& mirror) {
@@ -459,6 +472,410 @@ void TestGuiToggleRendersImGui() {
     Require(WaitForFrames(10, std::chrono::seconds(5)), "Frames stopped while the settings GUI was open.");
     const int laterFrame = RunOnRenderThread([] { return ImGui::GetCurrentContext() ? ImGui::GetFrameCount() : -1; });
     Require(laterFrame > firstFrame, "ImGui did not render new frames while the settings GUI was open.");
+}
+
+// The overlay editor hit-tests browser overlays every frame. On Vulkan there is no GL context and GLEW is not loaded, so
+// that must not upload the overlay to a GL texture.
+void TestOverlayEditorWithBrowserOverlay() {
+    BrowserOverlayConfig overlay;
+    overlay.name = kTestBrowserOverlay;
+    overlay.url = "about:blank";
+    overlay.browserWidth = 2;
+    overlay.browserHeight = 2;
+    overlay.scale = 16.0f;
+    overlay.relativeTo = "topLeftScreen";
+
+    const std::string modeId = GetPublishedCurrentModeId();
+    RunOnRenderThread([&] {
+        g_config.browserOverlays.push_back(overlay);
+        for (ModeConfig& mode : g_config.modes) {
+            if (EqualsIgnoreCase(mode.id, modeId)) mode.sources.push_back({ ModeSourceType::BrowserOverlay, kTestBrowserOverlay });
+        }
+        g_configIsDirty = true;
+        PublishGuiConfigSnapshot();
+    });
+    struct Cleanup {
+        ~Cleanup() {
+            g_overlayEditorMode.store(false, std::memory_order_release);
+            g_showGui.store(false, std::memory_order_release);
+            try {
+                RunOnRenderThread([] {
+                    for (ModeConfig& mode : g_config.modes) {
+                        RemoveAllModeSources(mode, ModeSourceType::BrowserOverlay, kTestBrowserOverlay);
+                    }
+                    std::erase_if(g_config.browserOverlays, [](const BrowserOverlayConfig& o) { return o.name == kTestBrowserOverlay; });
+                    g_configIsDirty = true;
+                    PublishGuiConfigSnapshot();
+                });
+            } catch (...) {}
+            RemoveBrowserOverlayFromCache(kTestBrowserOverlay);
+        }
+    } cleanup;
+    Require(StageBrowserOverlayTestFrame(overlay, std::vector<unsigned char>(2 * 2 * 4, 255), 2, 2), "Could not stage a browser overlay frame.");
+
+    g_showGui.store(true, std::memory_order_release);
+    g_overlayEditorMode.store(true, std::memory_order_release);
+    // The editor ignores overlays while the pointer is over the settings window.
+    const bool hitTested = WaitUntil([] { return RunOnRenderThread([] {
+            return g_browserOverlayDragMode.load(std::memory_order_relaxed) && ImGui::GetCurrentContext() && !ImGui::GetIO().WantCaptureMouse;
+        }); }, std::chrono::seconds(5));
+    Require(WaitForFrames(30, std::chrono::seconds(5)), "Frames stopped while the overlay editor was open.");
+    if (!hitTested) Skip("The mouse pointer stayed over the settings window.");
+}
+
+void SendMouse(DWORD flags, LONG x = 0, LONG y = 0) {
+    INPUT input{};
+    input.type = INPUT_MOUSE;
+    input.mi.dx = x;
+    input.mi.dy = y;
+    input.mi.dwFlags = flags;
+    SendInput(1, &input, sizeof(input));
+}
+
+void WriteSolidBmp(const std::wstring& path, int width, int height, const std::array<unsigned char, 4>& rgba) {
+    BITMAPINFOHEADER info{};
+    info.biSize = sizeof(info);
+    info.biWidth = width;
+    info.biHeight = height;
+    info.biPlanes = 1;
+    info.biBitCount = 32;
+    info.biCompression = BI_RGB;
+    const DWORD pixelBytes = static_cast<DWORD>(width) * height * 4;
+    BITMAPFILEHEADER file{};
+    file.bfType = 0x4D42;
+    file.bfOffBits = sizeof(file) + sizeof(info);
+    file.bfSize = file.bfOffBits + pixelBytes;
+    std::ofstream out(std::filesystem::path(path), std::ios::binary);
+    out.write(reinterpret_cast<const char*>(&file), sizeof(file));
+    out.write(reinterpret_cast<const char*>(&info), sizeof(info));
+    const char bgra[4] = { static_cast<char>(rgba[2]), static_cast<char>(rgba[1]), static_cast<char>(rgba[0]), static_cast<char>(rgba[3]) };
+    for (int i = 0; i < width * height; ++i) out.write(bgra, sizeof(bgra));
+    Require(out.good(), "Could not write the test image.");
+}
+
+// Drags an image, a window overlay and a browser overlay with the real mouse, all anchored to the bottom right of a game
+// that is stretched to the window. Each must follow the pointer. On Vulkan the presented pixels are checked too, because
+// the editor and the renderer place overlays with separate code.
+void TestOverlayEditorDragFollowsPointer() {
+    if (!IsResolutionChangeSupported(g_gameVersion)) Skip("Resolution changes are not supported on this game version.");
+    const HWND hwnd = g_subclassedHwnd.load(std::memory_order_acquire);
+    Require(hwnd != NULL, "No subclassed game window to send the mouse to.");
+    if (s_gameWindow) SetForegroundWindow(s_gameWindow);
+    if (!WaitUntil([&] { return IsWindowInForegroundTree(hwnd); }, std::chrono::seconds(2))) {
+        Skip("The game window is not in the foreground, so mouse input would go elsewhere.");
+    }
+    if (GetAsyncKeyState(VK_LBUTTON) & 0x8000) Skip("The left mouse button is already held down.");
+
+    const bool vulkan = GetRenderBackend() == RenderBackend::Vulkan;
+    constexpr int kSourceW = 40, kSourceH = 20, kGameW = 400, kGameH = 360;
+    RECT client{};
+    RunOnRenderThread([&] { GetClientRect(hwnd, &client); });
+    if (client.right < 600 || client.bottom < 400) Skip("The game window is too small to drag overlays in.");
+
+    const std::wstring imagePath = g_toolscreenPath + L"\\game_test_editor_overlay.bmp";
+
+    static bool s_buttonHeld = false;
+    s_buttonHeld = false;
+    struct Cleanup {
+        std::wstring imagePath;
+        POINT cursor{};
+        ~Cleanup() {
+            if (s_buttonHeld) SendMouse(MOUSEEVENTF_LEFTUP);
+            s_buttonHeld = false;
+            g_overlayEditorMode.store(false, std::memory_order_release);
+            g_showGui.store(false, std::memory_order_release);
+            try {
+                WaitForFrames(3, std::chrono::seconds(2));
+                RunOnRenderThread([] {
+                    g_imageCropMode = false;
+                    g_windowOverlayCropMode = false;
+                    SetImageKeepAspectRatioForTests(true);
+                    g_guiNeedsRecenter.store(true);
+                    std::erase_if(g_config.images, [](const ImageConfig& o) { return o.name == kTestEditorOverlay; });
+                    std::erase_if(g_config.windowOverlays, [](const WindowOverlayConfig& o) { return o.name == kTestEditorOverlay; });
+                    std::erase_if(g_config.browserOverlays, [](const BrowserOverlayConfig& o) { return o.name == kTestEditorOverlay; });
+                    InstallTestFixtureOnRenderThread(); // drops the overlays and stretching from the test mode
+                });
+                SwitchModeOnRenderThread(DefaultModeId());
+            } catch (...) {}
+            SetCursorPos(cursor.x, cursor.y);
+            RemoveBrowserOverlayFromCache(kTestEditorOverlay);
+            RemoveWindowOverlayFromCache(kTestEditorOverlay);
+            std::error_code ec;
+            std::filesystem::remove(std::filesystem::path(imagePath), ec);
+        }
+    } cleanup{ imagePath };
+    GetCursorPos(&cleanup.cursor);
+
+    // Vulkan counts offsets inwards from the bottom right corner; OpenGL adds them.
+    const int inward = vulkan ? 1 : -1;
+    ImageConfig image;
+    image.name = kTestEditorOverlay;
+    image.path = WideToUtf8(imagePath);
+    image.relativeSizing = false; // with no width or height, as in configs saved before relativeSizing existed
+    WindowOverlayConfig windowOverlay;
+    windowOverlay.name = kTestEditorOverlay;
+    windowOverlay.windowTitle = "Toolscreen game test window that does not exist";
+    BrowserOverlayConfig browser;
+    browser.name = kTestEditorOverlay;
+    browser.url = "data:text/html,<body style='background:%2300ff00'>"; // replaces the staged frame once it loads
+    browser.browserWidth = kSourceW;
+    browser.browserHeight = kSourceH;
+    image.relativeTo = windowOverlay.relativeTo = browser.relativeTo = "bottomRightViewport";
+    image.scale = windowOverlay.scale = browser.scale = 1.0f;
+    image.x = windowOverlay.x = browser.x = 30 * inward;
+    image.y = 30 * inward;
+    windowOverlay.y = 120 * inward;
+    browser.y = 210 * inward;
+
+    const std::array<unsigned char, 4> red{ 255, 0, 0, 255 }, green{ 0, 255, 0, 255 }, blue{ 0, 0, 255, 255 };
+    const auto frameOf = [&](const std::array<unsigned char, 4>& rgba) {
+        std::vector<unsigned char> pixels;
+        for (int i = 0; i < kSourceW * kSourceH; ++i) pixels.insert(pixels.end(), rgba.begin(), rgba.end());
+        return pixels;
+    };
+    WriteSolidBmp(imagePath, kSourceW, kSourceH, red);
+    ModeConfig stretched;
+    RunOnRenderThread([&] {
+        InstallTestFixtureOnRenderThread();
+        g_config.images.push_back(image);
+        g_config.windowOverlays.push_back(windowOverlay);
+        g_config.browserOverlays.push_back(browser);
+        for (ModeConfig& mode : g_config.modes) {
+            if (!EqualsIgnoreCase(mode.id, kTestModeId)) continue;
+            mode.width = mode.manualWidth = kGameW;
+            mode.height = mode.manualHeight = kGameH;
+            mode.stretch = StretchConfig{ true, client.right, client.bottom, 0, 0 };
+            mode.relativeStretching = true;
+            for (const ModeSourceType type : { ModeSourceType::Image, ModeSourceType::WindowOverlay, ModeSourceType::BrowserOverlay }) {
+                mode.sources.push_back({ type, kTestEditorOverlay });
+            }
+            stretched = mode;
+        }
+        g_configIsDirty = true;
+        PublishGuiConfigSnapshot();
+    });
+    Require(StageWindowOverlayTestFrame(windowOverlay, frameOf(blue), kSourceW, kSourceH), "Could not stage a window overlay frame.");
+    Require(StageBrowserOverlayTestFrame(browser, frameOf(green), kSourceW, kSourceH), "Could not stage a browser overlay frame.");
+    Require(SwitchModeOnRenderThread(kTestModeId), "SwitchToMode refused the test mode.");
+    Require(WaitForPublishedMode(kTestModeId, std::chrono::seconds(5)), "The test mode was not published as current.");
+    Require(WaitForFrames(30, std::chrono::seconds(5)), "Frames stopped after switching to the stretched mode.");
+    LoadImageAsync(DecodedImageData::Type::UserImage, image.name, image.path, g_toolscreenPath);
+    Require(WaitUntil([] { return RunOnRenderThread([] {
+                int w = 0, h = 0;
+                return GetImageSourceDimensions(kTestEditorOverlay, w, h) && w == kSourceW && h == kSourceH;
+            }); }, std::chrono::seconds(10)),
+            "The test image never loaded.");
+
+    g_showGui.store(true, std::memory_order_release);
+    g_overlayEditorMode.store(true, std::memory_order_release);
+    Require(WaitUntil([] { return g_imageDragMode.load() && g_windowOverlayDragMode.load() && g_browserOverlayDragMode.load(); },
+                      std::chrono::seconds(5)),
+            "The overlay editor did not turn on dragging.");
+
+    const auto find = [](auto& overlays) -> auto& {
+        for (auto& overlay : overlays) {
+            if (overlay.name == kTestEditorOverlay) return overlay;
+        }
+        throw TestFailure{ "A test overlay disappeared from the config." };
+    };
+    GameViewportGeometry geo{ kGameW, kGameH, 0, 0, client.right, client.bottom };
+    const auto rectOf = [&](ModeSourceType type) {
+        return RunOnRenderThread([&] {
+            if (type == ModeSourceType::Image) {
+                return GetImageScreenRect(find(g_config.images), stretched, geo, kSourceW, kSourceH, client.right, client.bottom);
+            }
+            if (type == ModeSourceType::BrowserOverlay) {
+                return GetBrowserOverlayScreenRect(find(g_config.browserOverlays), stretched, geo, kSourceW, kSourceH, client.right,
+                                                   client.bottom);
+            }
+            const WindowOverlayConfig& overlay = find(g_config.windowOverlays);
+            ModeViewportInfo viewport;
+            viewport.valid = true;
+            viewport.width = kGameW;
+            viewport.height = kGameH;
+            viewport.stretchWidth = client.right;
+            viewport.stretchHeight = client.bottom;
+            const ResolvedCrop crop = ResolveCrop(overlay.crop_top, overlay.crop_bottom, overlay.crop_left, overlay.crop_right,
+                                                  overlay.cropToWidth, overlay.cropToHeight, kSourceW, kSourceH);
+            return GetWindowOverlayScreenRect(overlay, stretched, viewport, kSourceW - crop.left - crop.right,
+                                              kSourceH - crop.top - crop.bottom, client.right, client.bottom);
+        });
+    };
+    const auto describe = [](const RECT& r) {
+        return std::to_string(r.left) + "," + std::to_string(r.top) + " to " + std::to_string(r.right) + "," + std::to_string(r.bottom);
+    };
+    const auto pointer = [&] {
+        return RunOnRenderThread([&] {
+            POINT p{};
+            GetCursorPos(&p);
+            ScreenToClient(hwnd, &p);
+            return p;
+        });
+    };
+    // Moves the real pointer and returns where it landed, which can be a pixel off.
+    const auto moveTo = [&](int x, int y) {
+        RunOnRenderThread([hwnd, x, y] {
+            POINT p{ x, y };
+            ClientToScreen(hwnd, &p);
+            const int left = GetSystemMetrics(SM_XVIRTUALSCREEN), top = GetSystemMetrics(SM_YVIRTUALSCREEN);
+            const double width = GetSystemMetrics(SM_CXVIRTUALSCREEN), height = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+            SendMouse(MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+                      static_cast<LONG>((p.x - left + 0.5) * 65536.0 / width), static_cast<LONG>((p.y - top + 0.5) * 65536.0 / height));
+        });
+        POINT landed{};
+        if (!WaitUntil([&] { landed = pointer(); return std::abs(landed.x - x) <= 1 && std::abs(landed.y - y) <= 1; }, std::chrono::seconds(1))) {
+            Skip("The mouse pointer could not be moved, or something else is moving it.");
+        }
+        Require(WaitForFrames(4, std::chrono::seconds(5)), "Frames stopped while the overlay editor was open.");
+        return landed;
+    };
+    // The settings window hides the overlays, and the editor ignores overlays under it. ImGui keeps a sliver of it on screen.
+    Require(WaitUntil([] { return RunOnRenderThread([] {
+                ImGuiContext* context = ImGui::GetCurrentContext();
+                if (!context) return false;
+                for (ImGuiWindow* window : context->Windows) {
+                    if (std::strncmp(window->Name, "Toolscreen v", 12) != 0) continue;
+                    if (window->Pos.x + window->Size.x < 100.0f) return true;
+                    ImGui::SetWindowPos(window, ImVec2(-10000.0f, 0.0f));
+                }
+                return false;
+            }); }, std::chrono::seconds(5)),
+            "Could not move the settings window out of the way.");
+    const auto press = [&] {
+        const bool free = WaitUntil([] { return RunOnRenderThread([] { return !ImGui::GetIO().WantCaptureMouse; }); }, std::chrono::seconds(5));
+        if (!free) {
+            throw TestFailure{ RunOnRenderThread([] {
+                const ImGuiContext& context = *ImGui::GetCurrentContext();
+                std::string text = "ImGui took the pointer at " + std::to_string(static_cast<int>(context.IO.MousePos.x)) + "," +
+                                   std::to_string(static_cast<int>(context.IO.MousePos.y));
+                if (const ImGuiWindow* window = context.HoveredWindow) {
+                    text += " for the window '" + std::string(window->Name) + "' at " + std::to_string(static_cast<int>(window->Pos.x)) + "," +
+                            std::to_string(static_cast<int>(window->Pos.y)) + " size " + std::to_string(static_cast<int>(window->Size.x)) + "x" +
+                            std::to_string(static_cast<int>(window->Size.y));
+                }
+                return text + ".";
+            }) };
+        }
+        const bool overGame = RunOnRenderThread([&] {
+            POINT p{};
+            GetCursorPos(&p);
+            DWORD pid = 0;
+            GetWindowThreadProcessId(WindowFromPoint(p), &pid);
+            return pid == GetCurrentProcessId() && IsWindowInForegroundTree(hwnd);
+        });
+        if (!overGame) Skip("Another window covers the game, so the click would go to it.");
+        s_buttonHeld = true;
+        SendMouse(MOUSEEVENTF_LEFTDOWN);
+        Require(WaitUntil([] { return (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0; }, std::chrono::seconds(1)), "The mouse press did not arrive.");
+        Require(WaitForFrames(4, std::chrono::seconds(5)), "Frames stopped after pressing the mouse button.");
+    };
+    const auto release = [&] {
+        SendMouse(MOUSEEVENTF_LEFTUP);
+        s_buttonHeld = false;
+        Require(WaitUntil([] { return (GetAsyncKeyState(VK_LBUTTON) & 0x8000) == 0; }, std::chrono::seconds(1)), "The mouse release did not arrive.");
+        Require(WaitForFrames(6, std::chrono::seconds(5)), "Frames stopped after releasing the mouse button.");
+    };
+    std::array<float, 4> color{};
+    const auto shows = [&](int x, int y, const std::array<unsigned char, 4>& rgba) {
+        Require(WaitUntil([&] { return RunOnRenderThread([&] { return VulkanRenderer::TryGetPresentedPixelForTests(x, y, color); }); },
+                          std::chrono::seconds(3)),
+                "Could not read the presented frame.");
+        return std::abs(color[0] - rgba[0] / 255.0f) < 0.1f && std::abs(color[1] - rgba[1] / 255.0f) < 0.1f &&
+               std::abs(color[2] - rgba[2] / 255.0f) < 0.1f;
+    };
+    // A pixel sample is a few frames old, so ask for the same one until it has caught up.
+    const auto waitShows = [&](int x, int y, const std::array<unsigned char, 4>& rgba, bool expected) {
+        return WaitUntil([&] { return shows(x, y, rgba) == expected; }, std::chrono::seconds(10));
+    };
+
+    struct Item {
+        ModeSourceType type;
+        const char* what;
+        std::array<unsigned char, 4> color;
+    };
+    // From the bottom up: the panel that opens beside a selected overlay reaches down over the rows below it.
+    const Item items[] = { { ModeSourceType::Image, "image", red },
+                           { ModeSourceType::WindowOverlay, "window overlay", blue },
+                           { ModeSourceType::BrowserOverlay, "browser overlay", green } };
+    for (const Item& item : items) {
+        const std::string what = item.what;
+        const RECT before = rectOf(item.type);
+        const int middleX = (before.left + before.right) / 2, middleY = (before.top + before.bottom) / 2;
+        if (vulkan) {
+            Require(waitShows(middleX, middleY, item.color, true), "The " + what + " is not drawn at " + describe(before) + "; that spot shows " + std::to_string(color[0]) + "," +
+                                std::to_string(color[1]) + "," + std::to_string(color[2]) + ".");
+        }
+
+        const POINT from = moveTo(middleX, middleY);
+        press();
+        // Far enough left to uncover the old middle, and for the panel of the selected overlay to open on its right, clear of
+        // the corner cropped below.
+        const int distance = (std::max)(150, static_cast<int>(before.right - before.left) + 20);
+        const POINT to = moveTo(middleX - distance, middleY - 30);
+        // Checked before the release, which opens that panel over the old place.
+        if (vulkan) {
+            Require(waitShows(to.x, to.y, item.color, true), "The dragged " + what + " is not drawn under the pointer.");
+            Require(waitShows(middleX, middleY, item.color, false), "The dragged " + what + " is still drawn at its old place.");
+        }
+        release();
+        RECT expected = before;
+        OffsetRect(&expected, to.x - from.x, to.y - from.y);
+        const RECT after = rectOf(item.type);
+        Log("[GAME TEST] Dragged the " + what + " by " + std::to_string(to.x - from.x) + "," + std::to_string(to.y - from.y) + ": " +
+            describe(before) + " -> " + describe(after));
+        Require(EqualRect(&after, &expected), "The " + what + " went to " + describe(after) + " instead of " + describe(expected) + ".");
+        if (item.type == ModeSourceType::BrowserOverlay) continue; // it has no resize or crop handles
+
+        if (item.type == ModeSourceType::Image) {
+            // Pressing a resize handle without moving must keep the size, wherever on the handle the press lands.
+            for (const bool keepAspectRatio : { true, false }) {
+                RunOnRenderThread([&] {
+                    SetImageKeepAspectRatioForTests(keepAspectRatio);
+                    ImageConfig& edited = find(g_config.images);
+                    edited.width = edited.height = 0;
+                    g_configIsDirty = true;
+                    PublishGuiConfigSnapshot();
+                });
+                Require(WaitForFrames(5, std::chrono::seconds(5)), "Frames stopped after changing the image.");
+                moveTo(after.right - 6, after.bottom - 4);
+                press();
+                Require(WaitForFrames(5, std::chrono::seconds(5)), "Frames stopped while a resize handle was held.");
+                release();
+                const ImageConfig saved = RunOnRenderThread([&] { return find(g_config.images); });
+                Require(saved.width > 0 && saved.height > 0, "Pressing the image's bottom right corner did not start a resize.");
+                Require(saved.width == kSourceW && saved.height == kSourceH,
+                        "Pressing a resize handle changed the image to " + std::to_string(saved.width) + "x" + std::to_string(saved.height) +
+                            (keepAspectRatio ? " with" : " without") + " the aspect ratio locked.");
+            }
+            // A fixed size does not change when cropped, so crop with a scale instead.
+            RunOnRenderThread([&] {
+                ImageConfig& edited = find(g_config.images);
+                edited.relativeSizing = true;
+                g_configIsDirty = true;
+                PublishGuiConfigSnapshot();
+            });
+            Require(WaitForFrames(5, std::chrono::seconds(5)), "Frames stopped after changing the image.");
+        }
+
+        // The corner opposite the anchor moves when cropped, and must stay under the pointer.
+        RunOnRenderThread([&] { (item.type == ModeSourceType::Image ? g_imageCropMode : g_windowOverlayCropMode) = true; });
+        const RECT uncropped = rectOf(item.type);
+        const POINT cropFrom = moveTo(uncropped.left, uncropped.top);
+        press();
+        const POINT cropTo = moveTo(uncropped.left + 32, uncropped.top + 8);
+        release();
+        RunOnRenderThread([&] { (item.type == ModeSourceType::Image ? g_imageCropMode : g_windowOverlayCropMode) = false; });
+        const RECT cropped = rectOf(item.type);
+        Log("[GAME TEST] Cropped the " + what + " by " + std::to_string(cropTo.x - cropFrom.x) + "," + std::to_string(cropTo.y - cropFrom.y) +
+            ": " + describe(uncropped) + " -> " + describe(cropped));
+        // Cropping goes in whole source pixels, which cover up to client.right / kGameW screen pixels each.
+        const int slack = client.right / kGameW + 2;
+        Require(std::abs((cropped.left - uncropped.left) - (cropTo.x - cropFrom.x)) <= slack &&
+                    std::abs((cropped.top - uncropped.top) - (cropTo.y - cropFrom.y)) <= slack,
+                "Cropping the " + what + " moved its corner from " + describe(uncropped) + " to " + describe(cropped) + ", but the pointer moved " +
+                    std::to_string(cropTo.x - cropFrom.x) + "," + std::to_string(cropTo.y - cropFrom.y) + ".");
+    }
 }
 
 // EyeZoom renders a tall game image through the zoom snapshot, then keeps that snapshot alive while it transitions out.
@@ -728,6 +1145,7 @@ void TestRealKeyPassesThroughOnce() {
 }
 
 void TestConfigSaveRoundTrip() {
+    if (g_configLoadFailed.load(std::memory_order_acquire)) Skip("config.toml did not load, so there is nothing to save.");
     // Modes live in the active profile file, beside the shared config.toml.
     const std::string activeProfile = RunOnRenderThread([] {
         InstallTestFixtureOnRenderThread();
@@ -1572,6 +1990,8 @@ void TestSensitivityOverrideScalesSdlMotion() {
         g_tempSensitivityOverride.active = active;
         g_tempSensitivityOverride.sensitivityX = active ? sensitivity : 1.0f;
         g_tempSensitivityOverride.sensitivityY = active ? sensitivity : 1.0f;
+        g_tempSensitivityOverride.exactX = true;
+        g_tempSensitivityOverride.exactY = true;
         g_tempSensitivityOverride.activeSensHotkeyIndex = -1;
     };
     // Injects relative moves and returns the total xrel the game received for them.
@@ -1971,6 +2391,434 @@ long long PressRealKey(DWORD vk, std::chrono::milliseconds hold) {
     return downLatency;
 }
 
+// Everything Minecraft reads from SDL, in order: "K+26" is scancode 26 down, "B-1" the left button up, "W+" one wheel
+// notch up, "T:k" typed text. Recorded at SDL_PollEvent, because event watches also see what Toolscreen removes later.
+std::mutex s_polledInputMutex;
+std::vector<std::string> s_polledInput;
+std::atomic<int> s_polledMotions{ 0 };
+std::atomic<int> s_lastButtonX{ -1 };
+std::atomic<int> s_lastButtonY{ -1 };
+// The size Minecraft last read for its window.
+std::atomic<int> s_polledWindowWidth{ 0 };
+std::atomic<int> s_polledWindowHeight{ 0 };
+bool (*s_originalSdlPollEvent)(void*) = nullptr;
+
+bool RecordingSdlPollEvent(void* event) {
+    const bool result = s_originalSdlPollEvent(event);
+    if (!result || !event) return result;
+    const auto* bytes = static_cast<const unsigned char*>(event);
+    const auto read = [bytes](auto value, size_t offset) {
+        std::memcpy(&value, bytes + offset, sizeof(value));
+        return value;
+    };
+    const uint32_t type = read(uint32_t{}, 0);
+    std::string entry;
+    switch (type) {
+    case 0x206: // SDL_EVENT_WINDOW_RESIZED
+        s_polledWindowWidth.store(read(int32_t{}, 20));
+        s_polledWindowHeight.store(read(int32_t{}, 24));
+        break;
+    case 0x300: // SDL_EVENT_KEY_DOWN
+    case 0x301: // SDL_EVENT_KEY_UP
+        if (bytes[37] == 0) entry = (type == 0x300 ? "K+" : "K-") + std::to_string(read(uint32_t{}, 24));
+        break;
+    case 0x303: { // SDL_EVENT_TEXT_INPUT
+        const char* text = read(static_cast<const char*>(nullptr), 24);
+        entry = std::string("T:") + (text ? text : "");
+        break;
+    }
+    case 0x400: // SDL_EVENT_MOUSE_MOTION
+        if (read(uint32_t{}, 16) != 0) s_polledMotions.fetch_add(1);
+        break;
+    case 0x401: // SDL_EVENT_MOUSE_BUTTON_DOWN
+    case 0x402: // SDL_EVENT_MOUSE_BUTTON_UP
+        entry = (type == 0x401 ? "B+" : "B-") + std::to_string(bytes[24]);
+        s_lastButtonX.store(static_cast<int>(read(0.0f, 28)));
+        s_lastButtonY.store(static_cast<int>(read(0.0f, 32)));
+        break;
+    case 0x403: // SDL_EVENT_MOUSE_WHEEL
+        entry = read(0.0f, 28) > 0.0f ? "W+" : "W-";
+        break;
+    default:
+        break;
+    }
+    if (!entry.empty()) {
+        // Minecraft ignores input for any window but its own.
+        if (read(uint32_t{}, 16) == 0) entry += "(no window)";
+        std::lock_guard<std::mutex> lock(s_polledInputMutex);
+        s_polledInput.push_back(entry);
+    }
+    return result;
+}
+
+std::string TakePolledInput() {
+    std::lock_guard<std::mutex> lock(s_polledInputMutex);
+    std::string joined;
+    for (const std::string& entry : s_polledInput) joined += (joined.empty() ? "" : " ") + entry;
+    s_polledInput.clear();
+    return joined;
+}
+
+// Sends one real press, release or wheel notch the way a keyboard or mouse would.
+void SendRealInput(DWORD vk, bool up) {
+    INPUT input{};
+    input.type = INPUT_MOUSE;
+    switch (vk) {
+    case VK_LBUTTON: input.mi.dwFlags = up ? MOUSEEVENTF_LEFTUP : MOUSEEVENTF_LEFTDOWN; break;
+    case VK_RBUTTON: input.mi.dwFlags = up ? MOUSEEVENTF_RIGHTUP : MOUSEEVENTF_RIGHTDOWN; break;
+    case VK_MBUTTON: input.mi.dwFlags = up ? MOUSEEVENTF_MIDDLEUP : MOUSEEVENTF_MIDDLEDOWN; break;
+    case VK_XBUTTON1:
+    case VK_XBUTTON2:
+        input.mi.dwFlags = up ? MOUSEEVENTF_XUP : MOUSEEVENTF_XDOWN;
+        input.mi.mouseData = vk == VK_XBUTTON1 ? XBUTTON1 : XBUTTON2;
+        break;
+    case VK_TOOLSCREEN_SCROLL_UP:
+    case VK_TOOLSCREEN_SCROLL_DOWN:
+        if (up) return;
+        input.mi.dwFlags = MOUSEEVENTF_WHEEL;
+        input.mi.mouseData = static_cast<DWORD>(vk == VK_TOOLSCREEN_SCROLL_UP ? WHEEL_DELTA : -WHEEL_DELTA);
+        break;
+    default:
+        SendRealKey(vk, up);
+        return;
+    }
+    SendInput(1, &input, sizeof(input));
+}
+
+// Sends real keyboard and mouse input and requires that Minecraft reads exactly what it should: normal keys, buttons and
+// wheel, rebinds between all of them, disabled inputs and blocked hotkeys, with the cursor free and grabbed.
+void TestGameReceivesRealInput() {
+    HMODULE sdl = GetModuleHandleW(L"SDL3.dll");
+    if (!sdl) Skip("The game does not use SDL3.");
+    void* pollEvent = reinterpret_cast<void*>(GetProcAddress(sdl, "SDL_PollEvent"));
+    const auto setRelativeMouseMode =
+        reinterpret_cast<bool (*)(void*, bool)>(GetProcAddress(sdl, "SDL_SetWindowRelativeMouseMode"));
+    const auto getRelativeMouseMode = reinterpret_cast<bool (*)(void*)>(GetProcAddress(sdl, "SDL_GetWindowRelativeMouseMode"));
+    const auto startTextInput = reinterpret_cast<bool (*)(void*)>(GetProcAddress(sdl, "SDL_StartTextInput"));
+    const auto stopTextInput = reinterpret_cast<bool (*)(void*)>(GetProcAddress(sdl, "SDL_StopTextInput"));
+    const auto textInputActive = reinterpret_cast<bool (*)(void*)>(GetProcAddress(sdl, "SDL_TextInputActive"));
+    Require(pollEvent && setRelativeMouseMode && getRelativeMouseMode && startTextInput && stopTextInput && textInputActive,
+            "SDL3 is missing an input function.");
+    Require(WaitUntil([] { return g_lastSdlCursorWindow.load(std::memory_order_acquire) != nullptr; }, std::chrono::seconds(20)),
+            "Toolscreen never tracked the SDL window.");
+    void* window = g_lastSdlCursorWindow.load(std::memory_order_acquire);
+    Require(WaitUntil([] { return g_subclassedHwnd.load(std::memory_order_acquire) != NULL; }, std::chrono::seconds(20)),
+            "Toolscreen never subclassed the game window.");
+    const HWND hwnd = g_subclassedHwnd.load(std::memory_order_acquire);
+    if (s_gameWindow) SetForegroundWindow(s_gameWindow);
+    const auto requireFocus = [&] {
+        if (!WaitUntil([&] { return IsWindowInForegroundTree(hwnd); }, std::chrono::seconds(2))) {
+            Skip("The game window is not in the foreground (" + DescribeForegroundWindow() + "), so real input would go elsewhere.");
+        }
+    };
+    requireFocus();
+
+    RunOnRenderThread([] { InstallTestFixtureOnRenderThread(); });
+    const std::string defaultMode = DefaultModeId();
+    Require(SwitchModeOnRenderThread(defaultMode), "Could not start from the default mode.");
+    Require(WaitForPublishedMode(defaultMode, std::chrono::seconds(5)), "The default mode was not published.");
+
+    const MH_STATUS created = MH_CreateHook(pollEvent, reinterpret_cast<void*>(&RecordingSdlPollEvent),
+                                            reinterpret_cast<void**>(&s_originalSdlPollEvent));
+    Require((created == MH_OK || created == MH_ERROR_ALREADY_CREATED) && MH_EnableHook(pollEvent) == MH_OK,
+            "Could not record what the game reads from SDL.");
+
+    const KeyRebindsConfig oldRebinds = RunOnRenderThread([] { return g_config.keyRebinds; });
+    const auto isGrabbed = [&] { return RunOnRenderThread([&] { return getRelativeMouseMode(window); }); };
+    if (!s_waitForTitle.empty() && !WaitUntil(isGrabbed, std::chrono::seconds(10))) {
+        // In a world Minecraft grabs the mouse once loading is done, or at a click if its window was not in front then.
+        SendRealInput(VK_LBUTTON, false);
+        SendRealInput(VK_LBUTTON, true);
+        Require(WaitUntil(isGrabbed, std::chrono::seconds(5)), "Minecraft did not grab the mouse in the world.");
+    }
+    const bool wasRelative = isGrabbed();
+    const auto applyRebinds = [](const KeyRebindsConfig& rebinds) {
+        RunOnRenderThread([&] {
+            g_config.keyRebinds = rebinds;
+            RebuildHotkeyMainKeys();
+            PublishGuiConfigSnapshot();
+        });
+    };
+    struct Cleanup {
+        std::function<void()> run;
+        ~Cleanup() {
+            try {
+                run();
+            } catch (...) {}
+        }
+    } cleanup{ [&] {
+        MH_DisableHook(pollEvent);
+        applyRebinds(oldRebinds);
+        RunOnRenderThread([&] {
+            if (!wasRelative) stopTextInput(window);
+            return setRelativeMouseMode(window, wasRelative);
+        });
+        SwitchModeOnRenderThread(defaultMode);
+    } };
+
+    std::string failures;
+    int checks = 0;
+    const auto settle = [] { std::this_thread::sleep_for(std::chrono::milliseconds(120)); };
+    // Presses and releases vk and compares everything the game read with what it should have read.
+    const auto expect = [&](const std::string& what, DWORD vk, const std::string& expected) {
+        requireFocus();
+        (void)TakePolledInput();
+        SendRealInput(vk, false);
+        std::this_thread::sleep_for(std::chrono::milliseconds(60));
+        SendRealInput(vk, true);
+        settle();
+        std::string got = TakePolledInput();
+        // A mode switch on Vulkan can keep the game from reading its input for a moment.
+        for (int i = 0; i < 40 && got.size() < expected.size(); ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            const std::string late = TakePolledInput();
+            if (!late.empty()) got += (got.empty() ? "" : " ") + late;
+        }
+        ++checks;
+        const bool ok = got == expected;
+        Log("[GAME TEST] Real input, " + what + ": " + (ok ? "ok" : "WRONG") + ", the game read '" + got + "'.");
+        if (!ok) failures += "\n  " + what + ": expected '" + expected + "', the game read '" + got + "'";
+    };
+    const auto rebind = [](DWORD from, DWORD to) {
+        KeyRebind entry;
+        entry.fromKey = from;
+        entry.toKey = to;
+        return entry;
+    };
+
+    // The keys here must not be hotkeys of the default config (Z, J and left Alt), which win over a rebind.
+    // SDL scancodes: K 14, L 15, W 26, left Ctrl 224, left Shift 225. SDL buttons: 1 left, 2 middle, 3 right, 4 and 5 side.
+    const auto runAll = [&](const std::string& state) {
+        KeyRebindsConfig rebinds;
+        applyRebinds(rebinds);
+        expect(state + "key W", 'W', "K+26 K-26");
+        expect(state + "left Shift", VK_LSHIFT, "K+225 K-225");
+        expect(state + "left button", VK_LBUTTON, "B+1 B-1");
+        expect(state + "right button", VK_RBUTTON, "B+3 B-3");
+        expect(state + "middle button", VK_MBUTTON, "B+2 B-2");
+        expect(state + "side button 1", VK_XBUTTON1, "B+4 B-4");
+        expect(state + "side button 2", VK_XBUTTON2, "B+5 B-5");
+        expect(state + "wheel up", VK_TOOLSCREEN_SCROLL_UP, "W+");
+        expect(state + "wheel down", VK_TOOLSCREEN_SCROLL_DOWN, "W-");
+
+        s_polledMotions.store(0);
+        INPUT move{};
+        move.type = INPUT_MOUSE;
+        move.mi.dwFlags = MOUSEEVENTF_MOVE;
+        for (const LONG dx : { 3L, -3L }) {
+            move.mi.dx = dx;
+            SendInput(1, &move, sizeof(move));
+            std::this_thread::sleep_for(std::chrono::milliseconds(30));
+        }
+        settle();
+        ++checks;
+        if (s_polledMotions.load() == 0) failures += "\n  " + state + "mouse movement: the game read none";
+
+        rebinds.enabled = true;
+        KeyRebind disabledRight = rebind(VK_RBUTTON, VK_RBUTTON);
+        disabledRight.triggerOutputDisabled = true;
+        disabledRight.baseOutputDisabled = true;
+        KeyRebind disabledKey = rebind('H', 'H');
+        disabledKey.triggerOutputDisabled = true;
+        disabledKey.baseOutputDisabled = true;
+        KeyRebind typedKey = rebind('P', 'K');
+        typedKey.useCustomOutput = true;
+        typedKey.customOutputVK = 'K';
+        rebinds.rebinds = { rebind('O', 'K'),
+                            typedKey,
+                            rebind('U', VK_RBUTTON),
+                            rebind(VK_XBUTTON1, 'K'),
+                            rebind(VK_MBUTTON, VK_XBUTTON2),
+                            rebind(VK_LCONTROL, 'N'),
+                            rebind('Y', VK_LSHIFT),
+                            rebind(VK_TOOLSCREEN_SCROLL_DOWN, 'K'),
+                            rebind('I', VK_TOOLSCREEN_SCROLL_UP),
+                            disabledRight,
+                            disabledKey };
+        applyRebinds(rebinds);
+        expect(state + "O rebound to K", 'O', "K+14 K-14");
+        expect(state + "U rebound to the right button", 'U', "B+3 B-3");
+        expect(state + "side button 1 rebound to K", VK_XBUTTON1, "K+14 K-14");
+        expect(state + "middle button rebound to side button 2", VK_MBUTTON, "B+5 B-5");
+        expect(state + "left Ctrl rebound to N", VK_LCONTROL, "K+17 K-17");
+        expect(state + "Y rebound to left Shift", 'Y', "K+225 K-225");
+        expect(state + "wheel down rebound to K", VK_TOOLSCREEN_SCROLL_DOWN, "K+14 K-14");
+        expect(state + "I rebound to wheel up", 'I', "W+");
+        expect(state + "right button disabled", VK_RBUTTON, "");
+        expect(state + "H disabled", 'H', "");
+        expect(state + "W beside rebinds", 'W', "K+26 K-26");
+        expect(state + "left button beside rebinds", VK_LBUTTON, "B+1 B-1");
+
+        if (IsResolutionChangeSupported(g_gameVersion)) {
+            expect(state + "blocked hotkey", kTestRealInputHotkeyVk, "");
+            ++checks;
+            if (!WaitForPublishedMode(kTestModeId, std::chrono::seconds(2))) failures += "\n  " + state + "the hotkey did not switch the mode";
+            expect(state + "O rebound to K after a mode switch", 'O', "K+14 K-14");
+            expect(state + "left button after a mode switch", VK_LBUTTON, "B+1 B-1");
+            SwitchModeOnRenderThread(defaultMode);
+            WaitForPublishedMode(defaultMode, std::chrono::seconds(5));
+            settle();
+        }
+    };
+
+    // The top left corner of the title screen has nothing to click.
+    const auto parkCursor = [&] {
+        POINT corner{ 6, 6 };
+        ClientToScreen(hwnd, &corner);
+        SetCursorPos(corner.x, corner.y);
+        settle();
+    };
+
+    if (!wasRelative) {
+        parkCursor();
+        runAll("cursor free, ");
+
+        RunOnRenderThread([&] { return startTextInput(window); });
+        expect("typing W", 'W', "K+26 T:w K-26");
+        // What a rebound key types is a setting of its own.
+        expect("typing O, which triggers K", 'O', "K+14 T:o K-14");
+        expect("typing P, which triggers and types K", 'P', "K+14 T:k K-14");
+        RunOnRenderThread([&] { return stopTextInput(window); });
+
+        g_showGui.store(true, std::memory_order_release);
+        WaitForFrames(10, std::chrono::seconds(5));
+        expect("settings open, W", 'W', "");
+        expect("settings open, O rebound to K", 'O', "");
+        g_showGui.store(false, std::memory_order_release);
+        WaitForFrames(10, std::chrono::seconds(5));
+        parkCursor();
+        expect("settings closed again, W", 'W', "K+26 K-26");
+        expect("settings closed again, O rebound to K", 'O', "K+14 K-14");
+
+        // From 26.4 on, keyboard navigation in a menu hides the cursor until the mouse moves. The cursor is still free, so
+        // a rebind for menus has to keep working.
+        const auto sdlCursorVisible = reinterpret_cast<bool (*)()>(GetProcAddress(sdl, "SDL_CursorVisible"));
+        KeyRebindsConfig menuRebinds;
+        menuRebinds.enabled = true;
+        menuRebinds.rebinds = { rebind('O', 'K') };
+        menuRebinds.rebinds[0].cursorState = kKeyRebindCursorStateCursorFree;
+        applyRebinds(menuRebinds);
+        expect("menu rebind, O to K", 'O', "K+14 K-14");
+        SendRealInput(VK_TAB, false);
+        SendRealInput(VK_TAB, true);
+        settle();
+        if (sdlCursorVisible && !sdlCursorVisible()) {
+            expect("menu rebind, O to K, cursor hidden by the Tab key", 'O', "K+14 K-14");
+            ++checks;
+            if (IsCursorVisible()) failures += "\n  Toolscreen showed the cursor that the game hid";
+            for (const LONG dx : { 60L, 60L, -100L }) {
+                INPUT wiggle{};
+                wiggle.type = INPUT_MOUSE;
+                wiggle.mi.dwFlags = MOUSEEVENTF_MOVE;
+                wiggle.mi.dx = dx;
+                SendInput(1, &wiggle, sizeof(wiggle));
+                std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            }
+            settle();
+            ++checks;
+            if (!IsCursorVisible()) failures += "\n  the cursor stayed hidden after the mouse moved";
+        } else {
+            Log("[GAME TEST] The game does not hide the cursor for keyboard navigation.");
+        }
+    }
+
+    Require(RunOnRenderThread([&] { return setRelativeMouseMode(window, true); }), "SDL_SetWindowRelativeMouseMode(true) failed.");
+    settle();
+    runAll("cursor grabbed, ");
+
+    // From 26.4 on, Minecraft centers the mouse in the new game size after every resize. In a mode taller than the window
+    // that point is outside it, and SDL gives up the mouse at the next click. The game then ignores clicks and movement.
+    if (wasRelative && IsResolutionChangeSupported(g_gameVersion)) {
+        const auto getMouseState = reinterpret_cast<uint32_t (*)(float*, float*)>(GetProcAddress(sdl, "SDL_GetMouseState"));
+        const auto getWindowSize = reinterpret_cast<bool (*)(void*, int*, int*)>(GetProcAddress(sdl, "SDL_GetWindowSize"));
+        const auto getGlobalMouseState =
+            reinterpret_cast<uint32_t (*)(float*, float*)>(GetProcAddress(sdl, "SDL_GetGlobalMouseState"));
+        const auto getWindowPosition = reinterpret_cast<bool (*)(void*, int*, int*)>(GetProcAddress(sdl, "SDL_GetWindowPosition"));
+        Require(getMouseState && getWindowSize && getGlobalMouseState && getWindowPosition, "SDL3 is missing a mouse function.");
+        applyRebinds({});
+        const auto expectMouse = [&](const std::string& state) {
+            const std::string position = RunOnRenderThread([&] {
+                float x = 0.0f, y = 0.0f;
+                int w = 0, h = 0;
+                getMouseState(&x, &y);
+                getWindowSize(window, &w, &h);
+                return std::to_string(static_cast<int>(x)) + "," + std::to_string(static_cast<int>(y)) + " in " + std::to_string(w) + "x" +
+                       std::to_string(h);
+            });
+            Log("[GAME TEST] Real input, " + state + ": SDL's mouse is at " + position + ".");
+            const std::string where = " (SDL's mouse at " + position + ")";
+            expect(state + ", left button" + where, VK_LBUTTON, "B+1 B-1");
+            s_polledMotions.store(0);
+            for (const LONG dx : { 4L, -4L }) {
+                INPUT move{};
+                move.type = INPUT_MOUSE;
+                move.mi.dwFlags = MOUSEEVENTF_MOVE;
+                move.mi.dx = dx;
+                SendInput(1, &move, sizeof(move));
+                std::this_thread::sleep_for(std::chrono::milliseconds(30));
+            }
+            settle();
+            ++checks;
+            if (s_polledMotions.load() == 0) failures += "\n  " + state + where + ": the game no longer reads mouse movement after a click";
+            expect(state + ", right button" + where, VK_RBUTTON, "B+3 B-3");
+            ++checks;
+            if (!RunOnRenderThread([&] { return getRelativeMouseMode(window); })) failures += "\n  " + state + ": the game no longer grabs the mouse";
+        };
+        // Opens the inventory and clicks at once. Minecraft has put the cursor in the center of the game, so that is where
+        // the click belongs.
+        const auto expectScreenClick = [&](const std::string& state) {
+            const int width = s_polledWindowWidth.load();
+            const int height = s_polledWindowHeight.load();
+            expect(state + ", E opens the inventory", 'E', "K+8 K-8");
+            settle();
+            ++checks;
+            if (RunOnRenderThread([&] { return getRelativeMouseMode(window); })) failures += "\n  " + state + ": the inventory did not free the mouse";
+            // Where Minecraft itself puts the cursor, see MouseHandler.resyncMousePosition.
+            const auto [cursorX, cursorY] = RunOnRenderThread([&] {
+                float x = 0.0f, y = 0.0f;
+                int windowX = 0, windowY = 0;
+                getGlobalMouseState(&x, &y);
+                getWindowPosition(window, &windowX, &windowY);
+                return std::pair{ static_cast<int>(x) - windowX, static_cast<int>(y) - windowY };
+            });
+            Log("[GAME TEST] Real input, " + state + ": the game finds the cursor at " + std::to_string(cursorX) + "," + std::to_string(cursorY) + ".");
+            ++checks;
+            if (std::abs(cursorX - width / 2) > std::max(2, width / 100) || std::abs(cursorY - height / 2) > std::max(2, height / 100)) {
+                failures += "\n  " + state + ": the game finds the cursor at " + std::to_string(cursorX) + "," + std::to_string(cursorY) + " of " +
+                            std::to_string(width) + "x" + std::to_string(height);
+            }
+            expect(state + ", first click in the inventory", VK_LBUTTON, "B+1 B-1");
+            const int x = s_lastButtonX.load();
+            const int y = s_lastButtonY.load();
+            const std::string point = std::to_string(x) + "," + std::to_string(y) + " of " + std::to_string(width) + "x" + std::to_string(height);
+            Log("[GAME TEST] Real input, " + state + ": the first click in the inventory was at " + point + ".");
+            ++checks;
+            if (std::abs(x - width / 2) > std::max(2, width / 100) || std::abs(y - height / 2) > std::max(2, height / 100)) {
+                failures += "\n  " + state + ": the first click in the inventory was at " + point;
+            }
+            expect(state + ", Escape closes the inventory", VK_ESCAPE, "K+41 K-41");
+            settle();
+        };
+        expectMouse("default mode");
+        expectScreenClick("default mode");
+        for (const char* mode : { "EyeZoom", "Thin", "Wide" }) {
+            if (!SwitchModeOnRenderThread(mode) || !WaitForPublishedMode(mode, std::chrono::seconds(5))) continue;
+            WaitForFrames(20, std::chrono::seconds(5));
+            settle();
+            expectMouse(std::string("mode ") + mode);
+            expectScreenClick(std::string("mode ") + mode);
+            SwitchModeOnRenderThread(defaultMode);
+            WaitForPublishedMode(defaultMode, std::chrono::seconds(5));
+            WaitForFrames(20, std::chrono::seconds(5));
+            settle();
+            expectMouse(std::string("default mode after ") + mode);
+        }
+    }
+
+    Log("[GAME TEST] Real input: " + std::to_string(checks) + " checks.");
+    Require(failures.empty(), "Minecraft read the wrong input:" + failures);
+}
+
 // Reported freeze: after EyeZoom toggles the game stopped responding without crashing. Drive EyeZoom with real presses
 // of its configured hotkey and check, throughout and afterwards, that frames keep coming, the window keeps answering
 // messages, keys reach Windows promptly, and the game itself still receives every key down and up.
@@ -2321,6 +3169,187 @@ void TestEyeZoomConfigStableWhenLagging() {
                                   " lagging EyeZoom frames with nothing changing.");
 }
 
+struct GameWindowState {
+    RECT outer{};
+    int clientW = 0;
+    int clientH = 0;
+    bool fillsMonitor = false;
+
+    std::string Text() const {
+        return std::to_string(clientW) + "x" + std::to_string(clientH) + " at " + std::to_string(outer.left) + "," + std::to_string(outer.top);
+    }
+};
+
+GameWindowState ReadGameWindow() {
+    GameWindowState state;
+    const HWND hwnd = g_subclassedHwnd.load(std::memory_order_acquire);
+    RECT client{};
+    RECT monitor{};
+    if (!GetClientRect(hwnd, &client) || !GetWindowRect(hwnd, &state.outer)) return state;
+    state.clientW = client.right;
+    state.clientH = client.bottom;
+    // 26.x's borderless fullscreen window is one pixel wider than the monitor.
+    state.fillsMonitor = GetMonitorRectForWindow(hwnd, monitor) && state.clientW >= monitor.right - monitor.left &&
+                         state.clientH >= monitor.bottom - monitor.top;
+    return state;
+}
+
+// Waits until the window has kept one size for half a second, and the game has drawn frames since.
+GameWindowState WaitForSteadyGameWindow() {
+    GameWindowState last = ReadGameWindow();
+    auto since = std::chrono::steady_clock::now();
+    WaitUntil([&] {
+        const GameWindowState now = ReadGameWindow();
+        if (now.clientW != last.clientW || now.clientH != last.clientH) since = std::chrono::steady_clock::now();
+        last = now;
+        return std::chrono::steady_clock::now() - since >= std::chrono::milliseconds(500);
+    }, std::chrono::seconds(5));
+    Require(WaitForFrames(20, std::chrono::seconds(10)), "Frames stopped with the window at " + last.Text() + ".");
+    return ReadGameWindow();
+}
+
+// Minecraft 26.x remembers the size it was last sent as its windowed size, which is the mode size while a mode is active.
+// Leaving fullscreen must still bring back the window's real size, whatever mode was active when F11 was pressed.
+void TestFullscreenExitRestoresSize() {
+    if (!IsResolutionChangeSupported(g_gameVersion)) Skip("Resolution changes are not supported on this game version.");
+    if (!GetModuleHandleW(L"SDL3.dll")) Skip("Before 26.x Toolscreen centers the window at half the monitor's size instead.");
+    Require(WaitUntil([] { return g_subclassedHwnd.load(std::memory_order_acquire) != NULL; }, std::chrono::seconds(20)),
+            "Toolscreen never subclassed the game window.");
+    const HWND hwnd = g_subclassedHwnd.load(std::memory_order_acquire);
+    if (s_gameWindow) SetForegroundWindow(s_gameWindow);
+    if (!WaitUntil([&] { return IsWindowInForegroundTree(hwnd); }, std::chrono::seconds(2))) {
+        Skip("The game window is not in the foreground, so injected keys would go elsewhere.");
+    }
+
+    constexpr int kNarrowWidth = 384;
+    constexpr int kTolerance = 2;
+    const std::string defaultMode = DefaultModeId();
+    const bool startedBorderless = s_windowMode == "borderless" && ReadGameWindow().fillsMonitor;
+    const bool startedFullscreen = !startedBorderless && ReadGameWindow().fillsMonitor;
+    const auto waitForFullscreen = [](bool fullscreen) {
+        return WaitUntil([fullscreen] { return ReadGameWindow().fillsMonitor == fullscreen; }, std::chrono::seconds(5));
+    };
+
+    struct Cleanup {
+        HWND hwnd;
+        std::string defaultMode;
+        bool startedBorderless;
+        bool startedFullscreen;
+        RECT windowedRect{};
+        bool fixtureInstalled = false;
+        bool hadFixture = false;
+        bool restoreSetting = true;
+        std::optional<ModeConfig> fullscreenMode;
+
+        void RestoreWindowRect() const {
+            RECT now{};
+            if (IsRectEmpty(&windowedRect) || !GetWindowRect(hwnd, &now) || EqualRect(&now, &windowedRect)) return;
+            SetWindowPos(hwnd, NULL, windowedRect.left, windowedRect.top, windowedRect.right - windowedRect.left,
+                         windowedRect.bottom - windowedRect.top, SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+        ~Cleanup() {
+            try {
+                // Posted, because focus may be gone. An empty rect means that the test never left the initial state.
+                if (!IsRectEmpty(&windowedRect) && ReadGameWindow().fillsMonitor) {
+                    PostKeyPress(hwnd, VK_F11);
+                    WaitUntil([] { return !ReadGameWindow().fillsMonitor; }, std::chrono::seconds(5));
+                }
+                if (fixtureInstalled) {
+                    SwitchModeOnRenderThread(defaultMode);
+                    RunOnRenderThread([this] {
+                        g_config.restoreWindowedModeOnFullscreenExit = restoreSetting;
+                        for (ModeConfig& mode : g_config.modes) {
+                            if (fullscreenMode && EqualsIgnoreCase(mode.id, "Fullscreen")) mode = *fullscreenMode;
+                        }
+                        hadFixture ? InstallTestFixtureOnRenderThread() : RemoveTestFixtureOnRenderThread();
+                        PublishConfigAndResizeActiveMode(hwnd, "game test");
+                    });
+                }
+                RestoreWindowRect();
+                if (!IsRectEmpty(&windowedRect)) {
+                    if (startedBorderless) ToggleBorderlessWindowedFullscreen(hwnd);
+                    if (startedFullscreen) PostKeyPress(hwnd, VK_F11);
+                    if (startedBorderless || startedFullscreen) {
+                        WaitUntil([] { return ReadGameWindow().fillsMonitor; }, std::chrono::seconds(5));
+                    }
+                }
+                WaitForSteadyGameWindow();
+            } catch (...) {}
+        }
+    } cleanup{ hwnd, defaultMode, startedBorderless, startedFullscreen };
+
+    if (startedBorderless) ToggleBorderlessWindowedFullscreen(hwnd);
+    if (startedFullscreen) PressRealKey(VK_F11, std::chrono::milliseconds(60));
+    if (!waitForFullscreen(false)) Skip("The window still fills the monitor at " + ReadGameWindow().Text() + ", so there is no windowed size to test.");
+    const GameWindowState windowed = WaitForSteadyGameWindow();
+    cleanup.windowedRect = windowed.outer;
+    if (windowed.clientW < kNarrowWidth + 100) Skip("The game window is too small: " + windowed.Text() + ".");
+
+    RunOnRenderThread([&] {
+        cleanup.hadFixture = std::any_of(g_config.modes.begin(), g_config.modes.end(),
+                                         [](const ModeConfig& mode) { return EqualsIgnoreCase(mode.id, kTestModeId); });
+        cleanup.restoreSetting = g_config.restoreWindowedModeOnFullscreenExit;
+        cleanup.fixtureInstalled = true;
+        g_config.restoreWindowedModeOnFullscreenExit = true;
+        InstallTestFixtureOnRenderThread();
+        for (ModeConfig& mode : g_config.modes) {
+            if (EqualsIgnoreCase(mode.id, "Fullscreen")) cleanup.fullscreenMode = mode;
+            if (!EqualsIgnoreCase(mode.id, kTestModeId)) continue;
+            mode.width = mode.manualWidth = kNarrowWidth;
+            mode.height = mode.manualHeight = windowed.clientH;
+        }
+        PublishGuiConfigSnapshot();
+    });
+
+    std::string failures;
+    const auto goFullscreenAndBack = [&](const std::string& label, const std::string& modeId) {
+        Require(SwitchModeOnRenderThread(modeId), "SwitchToMode refused " + modeId + ".");
+        Require(WaitForPublishedMode(modeId, std::chrono::seconds(5)), modeId + " was not published as current.");
+        // Let the game take in the mode size before it remembers one.
+        const GameWindowState before = WaitForSteadyGameWindow();
+        PressRealKey(VK_F11, std::chrono::milliseconds(60));
+        if (!waitForFullscreen(true)) {
+            Skip("The game did not go fullscreen after F11 (" + label + "): the window went from " + before.Text() + " to " +
+                 ReadGameWindow().Text() + ".");
+        }
+        const GameWindowState fullscreen = WaitForSteadyGameWindow();
+        PressRealKey(VK_F11, std::chrono::milliseconds(60));
+        const bool left = waitForFullscreen(false);
+        const GameWindowState after = WaitForSteadyGameWindow();
+        const std::string sizes = label + ": window " + before.Text() + " -> fullscreen " + fullscreen.Text() + " -> back " + after.Text();
+        Log("[GAME TEST] " + sizes);
+        if (!left || std::abs(after.clientW - before.clientW) > kTolerance || std::abs(after.clientH - before.clientH) > kTolerance) {
+            failures += (failures.empty() ? "" : "; ") + sizes + (left ? "" : " (F11 did not leave fullscreen)");
+        }
+        Require(left, failures);
+        // One wrong size must not become the size that the next step starts from.
+        cleanup.RestoreWindowRect();
+        WaitForSteadyGameWindow();
+    };
+
+    try {
+        goFullscreenAndBack("From a " + std::to_string(kNarrowWidth) + " px wide mode", kTestModeId);
+        goFullscreenAndBack("From " + defaultMode, defaultMode);
+        if (cleanup.fullscreenMode) {
+            Require(SwitchModeOnRenderThread(kTestModeId), "SwitchToMode refused the test mode.");
+            RunOnRenderThread([] {
+                for (ModeConfig& mode : g_config.modes) {
+                    if (!EqualsIgnoreCase(mode.id, "Fullscreen")) continue;
+                    mode.useRelativeSize = true;
+                    mode.relativeWidth = 0.5f;
+                    mode.relativeHeight = 0.5f;
+                }
+                PublishGuiConfigSnapshot();
+            });
+            goFullscreenAndBack("From Fullscreen at half the internal resolution", "Fullscreen");
+        }
+    } catch (const TestSkipped&) {
+        // A later step that could not run must not hide a wrong size from an earlier one.
+        if (failures.empty()) throw;
+    }
+    Require(failures.empty(), "Leaving fullscreen changed the window's size. " + failures);
+}
+
 struct TestCase {
     const char* name;
     void (*fn)();
@@ -2336,14 +3365,18 @@ const TestCase kTests[] = {
     { "mode.eyezoom_renders_and_switches", &TestEyeZoomRendersAndSwitches },
     { "mode.eyezoom_slide_transitions", &TestEyeZoomSlideTransitions },
     { "mode.eyezoom_config_stable_when_lagging", &TestEyeZoomConfigStableWhenLagging },
+    { "window.fullscreen_exit_restores_size", &TestFullscreenExitRestoresSize },
     { "input.hotkey_switches_mode", &TestHotkeySwitchesMode },
     { "input.low_level_hook_dedicated_thread", &TestLowLevelHookOnDedicatedThread },
     { "input.real_key_passes_through_once", &TestRealKeyPassesThroughOnce },
     { "input.sensitivity_override_scales_sdl_motion", &TestSensitivityOverrideScalesSdlMotion },
     { "input.sdl_warp_lands_in_presented_game", &TestSdlWarpLandsInPresentedGame },
     { "input.eyezoom_click_reaches_game_point", &TestEyeZoomClickReachesGamePoint },
+    { "input.game_receives_real_input", &TestGameReceivesRealInput },
     { "input.responsive_through_eyezoom_toggles", &TestResponsiveThroughEyeZoomToggles },
     { "gui.toggle_renders_imgui", &TestGuiToggleRendersImGui },
+    { "gui.overlay_editor_with_browser_overlay", &TestOverlayEditorWithBrowserOverlay },
+    { "gui.overlay_editor_drag_follows_pointer", &TestOverlayEditorDragFollowsPointer },
     { "gui.obs_pass_reuses_screen_frame", &TestObsPassReusesScreenImGuiFrame },
     { "hooks.third_party_swap_chain", &TestThirdPartySwapBuffersChain },
     { "vulkan.layer_wait_does_not_block_other_calls", &TestVulkanLayerWaitDoesNotBlockOtherCalls },

@@ -55,7 +55,6 @@ void WalkSuspendedThread(HANDLE thread, ThreadSample& sample) {
     context.ContextFlags = CONTEXT_FULL;
     if (!GetThreadContext(thread, &context)) return;
 
-    sample.frames.reserve(kMaxFrames);
     for (size_t i = 0; i < kMaxFrames && context.Rip != 0; ++i) {
         sample.frames.push_back(context.Rip);
         DWORD64 imageBase = 0;
@@ -143,6 +142,7 @@ std::string DumpInterestingThreadStacks() {
         if (!thread) continue;
         ThreadSample sample;
         sample.threadId = threadId;
+        sample.frames.reserve(kMaxFrames); // WalkSuspendedThread must not allocate
         if (SuspendThread(thread) != static_cast<DWORD>(-1)) {
             WalkSuspendedThread(thread, sample);
             ResumeThread(thread);

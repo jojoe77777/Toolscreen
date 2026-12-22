@@ -1,3 +1,6 @@
+#include "hooks/glfw_module.h"
+
+#include <filesystem>
 #include <functional>
 #include <iostream>
 #include <stdexcept>
@@ -163,6 +166,65 @@ void VulkanTeardownWaitsForRecording() {
     Expect(!model.recording, "recording completion releases teardown");
 }
 
+// Copies of the stand-in GLFW, loaded from a folder of this process's own.
+struct FakeGlfw {
+    std::filesystem::path directory =
+        std::filesystem::temp_directory_path() / (L"toolscreen_fake_glfw_" + std::to_wstring(GetCurrentProcessId()));
+    std::vector<HMODULE> modules;
+    std::vector<HWND> windows;
+
+    FakeGlfw() { std::filesystem::create_directories(directory); }
+    ~FakeGlfw() {
+        for (HWND window : windows) DestroyWindow(window);
+        for (HMODULE module : modules) FreeLibrary(module);
+        std::error_code ignored;
+        std::filesystem::remove_all(directory, ignored);
+    }
+
+    HMODULE Load(const wchar_t* fileName) {
+        wchar_t self[MAX_PATH]{};
+        GetModuleFileNameW(nullptr, self, MAX_PATH);
+        const auto target = directory / fileName;
+        std::filesystem::copy_file(std::filesystem::path(self).parent_path() / L"toolscreen_fake_glfw.dll", target);
+        HMODULE module = LoadLibraryW(target.c_str());
+        Expect(module != nullptr, "the stand-in GLFW must load");
+        modules.push_back(module);
+        return module;
+    }
+
+    HWND CreateGameWindow(HMODULE module) {
+        const auto create = reinterpret_cast<void* (*)(int, int, const char*, void*, void*)>(GetProcAddress(module, "glfwCreateWindow"));
+        HWND window = static_cast<HWND>(create(100, 100, "", nullptr, nullptr));
+        Expect(window != nullptr, "the stand-in GLFW must create a window");
+        windows.push_back(window);
+        return window;
+    }
+};
+
+void RenamedGlfwIsFoundFromTheGameWindow() {
+    FakeGlfw glfw;
+    HMODULE renamed = glfw.Load(L"glfw3.dll");
+    HWND window = glfw.CreateGameWindow(renamed);
+    Expect(GlfwModule::FindForWindow(window) == renamed, "the game window must lead to the renamed GLFW");
+    SetWindowLongPtrW(window, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(&DefWindowProcW));
+    Expect(GlfwModule::FindForWindow(window) == renamed, "a subclassed game window must still lead to its GLFW");
+    HWND other = CreateWindowExW(0, L"STATIC", L"", WS_OVERLAPPEDWINDOW, 0, 0, 10, 10, nullptr, nullptr, nullptr, nullptr);
+    glfw.windows.push_back(other);
+    Expect(GlfwModule::FindForWindow(other) == nullptr, "a renamed GLFW must not be picked for a window it did not create");
+    Expect(GlfwModule::FindForWindow(nullptr) == nullptr, "a missing window must not lead to a renamed GLFW");
+}
+
+void GlfwThatOwnsTheGameWindowWins() {
+    FakeGlfw glfw;
+    HMODULE standard = glfw.Load(L"glfw.dll");
+    HMODULE custom = glfw.Load(L"custom.dll");
+    Expect(GlfwModule::FindForWindow(glfw.CreateGameWindow(custom)) == custom, "a loaded but unused glfw.dll must not win");
+    Expect(GlfwModule::FindForWindow(glfw.CreateGameWindow(standard)) == standard, "glfw.dll must win for its own window");
+    HWND other = CreateWindowExW(0, L"STATIC", L"", WS_OVERLAPPEDWINDOW, 0, 0, 10, 10, nullptr, nullptr, nullptr, nullptr);
+    glfw.windows.push_back(other);
+    Expect(GlfwModule::FindForWindow(other) == standard, "a window GLFW did not create must fall back to glfw.dll");
+}
+
 struct TestCase { const char* name; std::function<void()> run; };
 const std::vector<TestCase>& Registry() {
     static const std::vector<TestCase> tests = {
@@ -174,6 +236,8 @@ const std::vector<TestCase>& Registry() {
         {"opengl_latches_only_after_initialization", OpenGlLatchesOnlyAfterInitialization},
         {"vulkan_rejects_missing_exact_window", VulkanRejectsMissingExactWindow},
         {"vulkan_teardown_waits_for_recording", VulkanTeardownWaitsForRecording},
+        {"renamed_glfw_is_found_from_the_game_window", RenamedGlfwIsFoundFromTheGameWindow},
+        {"glfw_that_owns_the_game_window_wins", GlfwThatOwnsTheGameWindowWins},
     };
     return tests;
 }

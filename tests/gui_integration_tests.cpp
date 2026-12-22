@@ -5,19 +5,32 @@
 #include "common/mode_dimensions.h"
 #include "common/profiler.h"
 #include "common/utils.h"
+#include "common/video_media.h"
 #include "config/config_migration.h"
 #include "config/config_toml.h"
+#include "features/cursor_trail.h"
 #include "features/browser_overlay.h"
+#include "features/fake_cursor.h"
+#include "features/ninjabrain_api.h"
 #include "features/ninjabrain_client.h"
 #include "features/ninjabrain_data.h"
+#include "features/virtual_camera.h"
 #include "features/window_overlay.h"
 #include "gui/gui.h"
 #include "gui/gui_internal.h"
+#include "gui/imgui_input_queue.h"
 #include "hooks/input_hook.h"
+#include "MinHook.h"
+#include "third_party/stb_image.h"
 #include "imgui_impl_opengl3.h"
 #include "imgui_impl_win32.h"
+#include "imgui_internal.h"
 #include "platform/resource.h"
 #include "render/render.h"
+#include "render/render_backend.h"
+#include "render/vulkan/vulkan_hooks.h"
+#include "render/vulkan/vulkan_renderer.h"
+#include "runtime/input_setting_override.h"
 #include "runtime/logic_thread.h"
 
 #include <GL/glew.h>
@@ -25,12 +38,16 @@
 
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <iostream>
 #include <chrono>
 #include <cstdint>
 #include <cstring>
 #include <cmath>
 #include <limits>
+#include <set>
+#include <map>
+#include <shared_mutex>
 #include <stdexcept>
 #include <array>
 #include <string>
@@ -42,9 +59,39 @@
 extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam);
 extern std::atomic<bool> g_configLoaded;
 extern std::atomic<HWND> g_subclassedHwnd;
+extern std::atomic<bool> g_nativeCursorGrabbed;
+extern std::atomic<void*> g_lastSdlCursorWindow;
 extern FILTERKEYS g_originalFilterKeys;
 extern std::atomic<bool> g_originalFilterKeysCaptured;
 bool GetEffectiveKeyRepeatTimings(int& outStartDelayMs, int& outRepeatDelayMs);
+
+// Hooks in dllmain.cpp that hook_tests.inl calls directly.
+extern std::atomic<DWORD> g_lastSwapBuffersThreadId;
+extern std::atomic<GLuint> g_lastTrackedGameTextureBindId;
+extern void(APIENTRY* oglBlitFramebuffer)(GLint, GLint, GLint, GLint, GLint, GLint, GLint, GLint, GLbitfield, GLenum);
+extern void* (*oglfwCreateWindow)(int width, int height, const char* title, void* monitor, void* share);
+extern HWND (*glfwGetWin32WindowProc)(void* window);
+extern void (*oglfwDestroyWindow)(void* window);
+void APIENTRY hkglBindTexture(GLenum target, GLuint texture);
+void APIENTRY hkglBlitFramebuffer(GLint srcX0, GLint srcY0, GLint srcX1, GLint srcY1, GLint dstX0, GLint dstY0, GLint dstX1, GLint dstY1,
+                                  GLbitfield mask, GLenum filter);
+void* hkglfwCreateWindow(int width, int height, const char* title, void* monitor, void* share);
+void hkglfwDestroyWindow(void* window);
+bool IsBlankCursor(HCURSOR cursor);
+bool SubclassGameWindow(HWND hwnd);
+void SetSdlGameWindowForTest(HWND hwnd, bool (*pushEvent)(void* event));
+extern std::pair<float, float> g_sdlMouseForTest;
+extern std::pair<float, float> g_sdlMouseEventForTest;
+bool hkSdlSetWindowRelativeMouseMode(void* window, bool enabled);
+void hkSdlWarpMouseInWindow(void* window, float x, float y);
+uint32_t hkSdlGetGlobalMouseState(float* x, float* y);
+bool hkSdlSetWindowFullscreenMode(void* window, const void* mode);
+bool hkSdlSetWindowSize(void* window, int width, int height);
+LONG ScaleRawMouseDelta(LONG delta, float sensitivity, float& remainder, bool exact);
+bool ShouldStayInertInProcess(const std::wstring& layerHostPid, DWORD ownPid, const std::wstring& exeName, bool hasJvm);
+
+GameVersion ParseMinecraftVersionId(const std::string& id);
+std::vector<ImageConfig> FindImagesToReload(const std::vector<ImageConfig>& imagesToCheck);
 
 namespace {
 
@@ -520,6 +567,13 @@ void ResetGlobalTestState(const std::filesystem::path& root) {
     }
 
     ClearGuiTabSelectionOverride();
+    ResetTransientBindingUiState();
+    s_mainHotkeyToBind = -1;
+    s_sensHotkeyToBind = -1;
+    s_exclusionToBind = { -1, -1 };
+    s_altHotkeyToBind = { -1, -1 };
+    // The tests share one ImGui context, so a popup that is still open would cover the next test.
+    if (ImGui::GetCurrentContext() && !ImGui::GetCurrentContext()->OpenPopupStack.empty()) { ImGui::ClosePopupToLevel(0, false); }
     PublishNinjabrainData(NinjabrainData{});
     LoadLangs();
     Expect(!GetLangs().empty(), "Expected embedded language metadata to load.");
@@ -1038,6 +1092,26 @@ std::vector<unsigned char> DecodeBase64(std::string_view encoded) {
     return decoded;
 }
 
+void WriteTestCursorFile(const std::filesystem::path& path) {
+    // One opaque 32x32 image with 32-bit colors, followed by its empty mask.
+    std::vector<unsigned char> file(6 + 16 + sizeof(BITMAPINFOHEADER) + 32 * 32 * 4, 0xFF);
+    file.resize(file.size() + 32 * 4, 0);
+    const DWORD imageBytes = static_cast<DWORD>(file.size() - 22);
+    const unsigned char header[22] = { 0, 0, 2, 0, 1, 0, 32, 32, 0, 0, 0, 0, 0, 0, static_cast<unsigned char>(imageBytes),
+                                       static_cast<unsigned char>(imageBytes >> 8), 0, 0, 22, 0, 0, 0 };
+    BITMAPINFOHEADER info{};
+    info.biSize = sizeof(info);
+    info.biWidth = 32;
+    info.biHeight = 64;
+    info.biPlanes = 1;
+    info.biBitCount = 32;
+    std::memcpy(file.data(), header, sizeof(header));
+    std::memcpy(file.data() + sizeof(header), &info, sizeof(info));
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    out.write(reinterpret_cast<const char*>(file.data()), static_cast<std::streamsize>(file.size()));
+    Expect(out.good(), "Failed to write the test cursor.");
+}
+
 std::filesystem::path WriteEmbeddedFixtureToDisk(const std::filesystem::path& root, const std::filesystem::path& relativePath,
                                                  std::string_view base64Payload) {
     const std::filesystem::path fixturePath = root / relativePath;
@@ -1360,7 +1434,10 @@ void ExpectMirrorRenderMatchesExpectedPlacement(const MirrorConfig& mirror, cons
                expectedRect.y + expectedRect.height <= surface.height,
            label + " should remain fully inside the simulated surface.");
 
-    (void)expectVisibleRender;
+    if (expectVisibleRender) {
+        ExpectMirrorRectNear(GetCachedMirrorRect(mirror.name), expectedRect, label);
+        ExpectSolidColorRect(expectedRect, surface.height, kExpectedMirrorRenderGreen, label);
+    }
 }
 
 void InitializeMirrorRenderTestResources() {
@@ -2575,10 +2652,21 @@ void RunVisualLoop(DummyWindow& window, std::string_view testCaseName, RenderFra
     std::cout << "EXIT " << testCaseName << std::endl;
 }
 
+template <typename Fn> class ScopeExit {
+  public:
+    explicit ScopeExit(Fn run) : run_(std::move(run)) {}
+    ~ScopeExit() { run_(); }
+
+  private:
+    Fn run_;
+};
+
 // The suite is split across tests/gui_integration/*.inl so new coverage does not accumulate in one monolithic file.
 #include "gui_integration/config_tests.inl"
 #include "gui_integration/rebind_tests.inl"
 #include "gui_integration/render_tests.inl"
 #include "gui_integration/ui_and_log_tests.inl"
+#include "gui_integration/hook_tests.inl"
+#include "gui_integration/vulkan_tests.inl"
 #include "gui_integration/runner.inl"
 

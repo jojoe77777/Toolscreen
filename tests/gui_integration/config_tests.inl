@@ -1,3 +1,251 @@
+// A config from a version that did not have the drawing fixes, with every setting that they change in use.
+constexpr std::string_view kOldDrawingConfigToml = R"(configVersion = 5
+defaultMode = "Old"
+
+[eyezoom]
+slideZoomIn = false
+
+[keyRebinds]
+indicatorMode = 1
+indicatorPosition = 0
+
+[cursorTrail]
+enabled = true
+
+[[mirror]]
+name = "Old"
+captureWidth = 40
+captureHeight = 30
+[mirror.border]
+type = "Dynamic"
+dynamicThickness = 2
+[mirror.colors]
+output = [255, 0, 0, 0]
+
+[[image]]
+name = "Old"
+path = "C:/temp/old.png"
+enableColorKey = true
+colorKeys = [{ color = [255, 0, 255], sensitivity = 0.1 }, { color = [0, 255, 0], sensitivity = 0.1 }]
+[image.border]
+enabled = true
+width = 6
+radius = 12
+
+[[windowOverlay]]
+name = "Old"
+[windowOverlay.border]
+enabled = true
+width = 6
+radius = 12
+
+[[browserOverlay]]
+name = "Old"
+url = "https://example.com"
+enableColorKey = true
+colorKeys = [{ color = [255, 0, 255], sensitivity = 0.1 }, { color = [0, 255, 0], sensitivity = 0.1 }]
+[browserOverlay.border]
+enabled = true
+width = 6
+radius = 12
+
+[[mode]]
+id = "Old"
+width = 400
+height = 300
+relativeStretching = true
+gameTransition = "Bounce"
+[mode.border]
+enabled = true
+width = 6
+radius = 12
+[mode.background]
+selectedMode = "gradient"
+gradientAngle = 90
+gradientStops = [{ color = [255, 0, 0], position = 0 }, { color = [0, 0, 255], position = 1 }]
+)";
+
+enum class DrawingBehavior { Fixed, Old };
+
+void SetDrawingSettings(Config& config, bool old) {
+    config.eyezoom.openGlAlwaysSlideZoomIn = old;
+    config.keyRebinds.indicatorTopLeftAtBottomRight = old;
+    config.cursorTrail.carryStampSpacing = !old;
+    config.cursorTrail.linearFade = old;
+    for (auto& mirror : config.mirrors) {
+        mirror.clampCaptureToFrame = mirror.hideWhenOutputTransparent = mirror.border.vulkanUnpadded = old;
+    }
+    for (auto& image : config.images) {
+        image.border.vulkanOldPlacement = image.border.openGlOldCorners = old;
+        for (auto& key : image.colorKeys) { key.vulkanEncoded = old; }
+    }
+    for (auto& overlay : config.windowOverlays) { overlay.captureWindowFrame = overlay.border.vulkanOldPlacement = overlay.border.openGlOldCorners = old; }
+    for (auto& overlay : config.browserOverlays) {
+        overlay.border.vulkanOldPlacement = overlay.border.openGlOldCorners = old;
+        for (auto& key : overlay.colorKeys) { key.vulkanEncoded = old; }
+    }
+    for (auto& mode : config.modes) {
+        mode.mirrorsIgnoreStretching = mode.border.vulkanOldPlacement = mode.background.gradientFromTop = old;
+        mode.oldMirrorTransitions = mode.border.openGlOldCorners = old;
+    }
+}
+
+// Every setting that a drawing fix changed, and whether it still has its old behavior.
+std::map<std::string, bool> GetOldDrawingSettings(const Config& config) {
+    std::map<std::string, bool> old;
+    old["eyezoom.slideZoomIn"] = config.eyezoom.openGlAlwaysSlideZoomIn;
+    old["keyRebinds.indicatorPosition"] = config.keyRebinds.indicatorTopLeftAtBottomRight;
+    old["cursorTrail.stampSpacingPx"] = !config.cursorTrail.carryStampSpacing;
+    old["the cursor trail's look"] = config.cursorTrail.linearFade;
+    for (const auto& mirror : config.mirrors) {
+        old["captures at the frame's edge of mirror " + mirror.name] = mirror.clampCaptureToFrame;
+        old["the output color of mirror " + mirror.name] = mirror.hideWhenOutputTransparent;
+        old["the border of mirror " + mirror.name] = mirror.border.vulkanUnpadded;
+    }
+    auto addColorKeys = [&](const std::vector<ColorKeyConfig>& keys, const std::string& owner) {
+        for (size_t i = 0; i < keys.size(); ++i) { old["color key " + std::to_string(i + 1) + " of " + owner] = keys[i].vulkanEncoded; }
+    };
+    for (const auto& image : config.images) {
+        addColorKeys(image.colorKeys, "image " + image.name);
+        old["the border of image " + image.name] = image.border.vulkanOldPlacement;
+        old["the border corners of image " + image.name] = image.border.openGlOldCorners;
+    }
+    for (const auto& overlay : config.windowOverlays) {
+        old["the capture of window overlay " + overlay.name] = overlay.captureWindowFrame;
+        old["the border of window overlay " + overlay.name] = overlay.border.vulkanOldPlacement;
+        old["the border corners of window overlay " + overlay.name] = overlay.border.openGlOldCorners;
+    }
+    for (const auto& overlay : config.browserOverlays) {
+        addColorKeys(overlay.colorKeys, "browser overlay " + overlay.name);
+        old["the border of browser overlay " + overlay.name] = overlay.border.vulkanOldPlacement;
+        old["the border corners of browser overlay " + overlay.name] = overlay.border.openGlOldCorners;
+    }
+    for (const auto& mode : config.modes) {
+        old["relative stretching in mode " + mode.id] = mode.mirrorsIgnoreStretching;
+        old["the border of mode " + mode.id] = mode.border.vulkanOldPlacement;
+        old["the border corners of mode " + mode.id] = mode.border.openGlOldCorners;
+        old["mirrors during a transition to mode " + mode.id] = mode.oldMirrorTransitions;
+        old["the gradient of mode " + mode.id] = mode.background.gradientFromTop;
+    }
+    return old;
+}
+
+void ExpectDrawingSettings(DrawingBehavior behavior, const std::string& context, const Config& config) {
+    const bool old = behavior == DrawingBehavior::Old;
+    for (const auto& [name, isOld] : GetOldDrawingSettings(config)) {
+        // Loading adds the built-in modes that a config lacks, and those are new.
+        if (old && name.find(" mode ") != std::string::npos && !name.ends_with(" mode Old")) { continue; }
+        Expect(isOld == old, context + (old ? " should keep the old behavior of " : " should have the fix for ") + name + ".");
+    }
+}
+
+void ExpectDrawingSettings(DrawingBehavior behavior, const std::string& context) { ExpectDrawingSettings(behavior, context, g_config); }
+
+void RunConfigLoadOldDrawingSettingsTest(TestRunMode runMode = TestRunMode::Automated) {
+    RunConfigLoadCase("config_load_old_drawing_settings", []() { WriteRawConfigTomlToDisk(kOldDrawingConfigToml); },
+                      []() {
+                          ExpectConfigLoadSucceeded("config-load-old-drawing-settings");
+                          Expect(g_config.mirrors.size() == 1 && g_config.images.size() == 1 && g_config.windowOverlays.size() == 1 &&
+                                     g_config.browserOverlays.size() == 1,
+                                 "Expected the old config to load its items.");
+                          ExpectDrawingSettings(DrawingBehavior::Old, "An old config");
+                          SaveAndReloadCurrentConfig();
+                          ExpectDrawingSettings(DrawingBehavior::Old, "An old config that was saved and loaded again");
+
+                          // Fixed values are saved too, or the settings in use would turn old again.
+                          SetDrawingSettings(g_config, false);
+                          SaveAndReloadCurrentConfig();
+                          ExpectDrawingSettings(DrawingBehavior::Fixed, "An edited config that was saved and loaded again");
+                      },
+                      runMode);
+}
+
+void RunConfigLoadUnusedDrawingSettingsTest(TestRunMode runMode = TestRunMode::Automated) {
+    RunConfigLoadCase("config_load_unused_drawing_settings",
+                      []() {
+                          WriteRawConfigTomlToDisk(R"(configVersion = 5
+defaultMode = "Plain"
+
+[eyezoom]
+slideZoomIn = true
+
+[keyRebinds]
+indicatorMode = 1
+indicatorPosition = 1
+
+[cursorTrail]
+enabled = false
+
+[[mirror]]
+name = "Plain"
+captureWidth = 40
+captureHeight = 30
+[mirror.border]
+type = "Dynamic"
+dynamicThickness = 0
+[mirror.colors]
+output = [255, 0, 0]
+
+[[image]]
+name = "Plain"
+[image.border]
+enabled = false
+width = 6
+radius = 12
+
+[[windowOverlay]]
+name = "Plain"
+captureMethod = "BitBlt"
+
+[[browserOverlay]]
+name = "Plain"
+
+[[mode]]
+id = "Plain"
+width = 400
+height = 300
+relativeStretching = false
+gameTransition = "Cut"
+[mode.background]
+selectedMode = "color"
+)");
+                      },
+                      []() {
+                          ExpectConfigLoadSucceeded("config-load-unused-drawing-settings");
+                          // A capture can reach past the frame's edge in any game size, so this one is kept for every old mirror.
+                          Expect(g_config.mirrors.size() == 1 && g_config.mirrors.front().clampCaptureToFrame,
+                                 "Expected an old mirror to keep how it captures at the frame's edge.");
+                          g_config.mirrors.front().clampCaptureToFrame = false;
+                          ExpectDrawingSettings(DrawingBehavior::Fixed, "A setting that an old config does not use");
+                      },
+                      runMode);
+}
+
+void RunConfigLoadCursorTrailLookTest(TestRunMode runMode = TestRunMode::Automated) {
+    struct Case {
+        const char* toml;
+        bool carryStampSpacing, linearFade;
+    };
+    const Case cases[] = {
+        { "enabled = false", true, false },
+        { "enabled = true", false, true },
+        { "enabled = false\nstampSpacingPx = 9", false, false },
+        { "enabled = false\nlifetimeMs = 777", true, true },
+        { "enabled = true\ncarryStampSpacing = true\nlinearFade = false", true, false },
+    };
+    for (const Case& test : cases) {
+        RunConfigLoadCase("config_load_cursor_trail_look",
+                          [&]() { WriteRawConfigTomlToDisk(std::string("configVersion = 5\n[cursorTrail]\n") + test.toml + "\n"); },
+                          [&]() {
+                              ExpectConfigLoadSucceeded("config-load-cursor-trail-look");
+                              Expect(g_config.cursorTrail.carryStampSpacing == test.carryStampSpacing &&
+                                         g_config.cursorTrail.linearFade == test.linearFade,
+                                     std::string("Wrong cursor trail behavior for a config with ") + test.toml + ".");
+                          },
+                          runMode);
+    }
+}
+
 void RunConfigDefaultLoadTest(TestRunMode runMode = TestRunMode::Automated) {
     DummyWindow window(kWindowWidth, kWindowHeight, runMode == TestRunMode::Visual);
     const std::filesystem::path root = PrepareCaseDirectory("config_default_load");
@@ -47,6 +295,8 @@ void RunConfigDefaultLoadTest(TestRunMode runMode = TestRunMode::Automated) {
             }
         }
     }
+
+    ExpectDrawingSettings(DrawingBehavior::Fixed, "A new config");
 
     if (runMode == TestRunMode::Visual) {
         RunVisualLoop(window, "config-default-load", &RenderInteractiveSettingsFrame);
@@ -1152,6 +1402,103 @@ captureMethod = "Auto"
                       runMode);
 }
 
+void RunConfigLoadWindowOverlayFrameCropKeptTest(TestRunMode runMode = TestRunMode::Automated) {
+    RunConfigLoadCase("config_load_window_overlay_frame_crop_kept",
+                      []() {
+                          WriteRawConfigTomlToDisk(R"(configVersion = 5
+defaultMode = "Fullscreen"
+
+[[windowOverlay]]
+name = "Cropped"
+crop_top = 31
+
+[[windowOverlay]]
+name = "Uncropped"
+
+[[windowOverlay]]
+name = "Cropped BitBlt"
+crop_top = 31
+captureMethod = "BitBlt"
+
+[[windowOverlay]]
+name = "Cropped Client"
+crop_top = 31
+captureWindowFrame = false
+)");
+                      },
+                      []() {
+                          ExpectConfigLoadSucceeded("config-load-window-overlay-frame-crop-kept");
+                          Expect(FindWindowOverlayOrThrow("Cropped").captureWindowFrame,
+                                 "A crop saved while captures still had the title bar should keep that capture.");
+                          Expect(FindWindowOverlayOrThrow("Uncropped").captureWindowFrame,
+                                 "An overlay saved while captures still had the title bar should keep it without a crop too.");
+                          Expect(!FindWindowOverlayOrThrow("Cropped BitBlt").captureWindowFrame, "BitBlt never captured the title bar.");
+                          Expect(!FindWindowOverlayOrThrow("Cropped Client").captureWindowFrame, "A saved captureWindowFrame value should be kept.");
+                      },
+                      runMode);
+}
+
+void RunConfigLoadWindowOverlayFpsExactTest(TestRunMode runMode = TestRunMode::Automated) {
+    const auto expectValues = [](const std::string& context) {
+        Expect(!FindWindowOverlayOrThrow("Older").fpsExact, context + ": an overlay of an older version should keep its capture rate.");
+        Expect(FindWindowOverlayOrThrow("Exact").fpsExact, context + ": a saved fpsExact value should be kept.");
+    };
+    RunConfigLoadCase("config_load_window_overlay_fps_exact",
+                      []() {
+                          WriteRawConfigTomlToDisk(R"(configVersion = 5
+defaultMode = "Fullscreen"
+
+[[windowOverlay]]
+name = "Older"
+fps = 60
+
+[[windowOverlay]]
+name = "Exact"
+fps = 60
+fpsExact = true
+)");
+                      },
+                      [&]() {
+                          ExpectConfigLoadSucceeded("config-load-window-overlay-fps-exact");
+                          expectValues("First start");
+                          SaveAndReloadCurrentConfig();
+                          expectValues("Second start");
+                          Expect(WindowOverlayConfig{}.fpsExact, "A new window overlay should keep the FPS it is set to.");
+                      },
+                      runMode);
+}
+
+void RunConfigLoadWindowOverlayAnsiTitleMatchesTest(TestRunMode runMode = TestRunMode::Automated) {
+    static const std::string kTitle = "Caf\xC3\xA9 - \xE8\xA6\x81\xE5\xA1\x9E Player";
+    RunConfigLoadCase("config_load_window_overlay_ansi_title_matches",
+                      []() {
+                          // What versions that used GetWindowTextA put in the config.
+                          const std::wstring wide = Utf8ToWide(kTitle);
+                          char ansi[128] = {};
+                          WideCharToMultiByte(CP_ACP, 0, wide.c_str(), -1, ansi, sizeof(ansi), nullptr, nullptr);
+
+                          Config config;
+                          WindowOverlayConfig overlay;
+                          overlay.name = "Ansi";
+                          overlay.windowTitle = ansi;
+                          config.windowOverlays.push_back(overlay);
+                          overlay.name = "Utf8";
+                          overlay.windowTitle = kTitle;
+                          config.windowOverlays.push_back(overlay);
+                          WriteConfigFixtureToDisk(config);
+                      },
+                      []() {
+                          ExpectConfigLoadSucceeded("config-load-window-overlay-ansi-title-matches");
+                          Expect(MatchesSavedWindowText(FindWindowOverlayOrThrow("Ansi").windowTitle, kTitle),
+                                 "A window title saved as ANSI bytes should still match its window.");
+                          Expect(MatchesSavedWindowText(FindWindowOverlayOrThrow("Utf8").windowTitle, kTitle), "A UTF-8 window title should match.");
+                          Expect(!MatchesSavedWindowText(FindWindowOverlayOrThrow("Ansi").windowTitle, "Cafe - Player"),
+                                 "A different window title should not match.");
+                          Expect(!MatchesSavedWindowText("", ""), "An empty saved title should not match any window.");
+                      },
+                      runMode);
+}
+
 void RunConfigLoadWindowOverlayCropMigratedTest(TestRunMode runMode = TestRunMode::Automated) {
     RunConfigLoadCase("config_load_window_overlay_crop_migrated",
                       []() {
@@ -2064,6 +2411,148 @@ void RunConfigLoadThinMinWidthEnforcedTest(TestRunMode runMode = TestRunMode::Au
                       runMode);
 }
 
+// INST_MC_DIR must survive characters outside the ANSI code page and paths longer than MAX_PATH.
+void RunInstanceDirectoryUnicodePathTest(TestRunMode runMode = TestRunMode::Automated) {
+    (void)runMode;
+    const std::filesystem::path instance = PrepareCaseDirectory("instance_directory_unicode_path") / L"\u65e5\u672c\u8a9e \u0159";
+    std::filesystem::create_directories(instance);
+    std::ofstream(instance / L"mmc-pack.json", std::ios::binary)
+        << R"({"components":[{"cachedName":"Minecraft","version":"1.16.1"}]})";
+
+    const std::wstring previous = GetEnvironmentVariableWide(L"INST_MC_DIR");
+    const std::wstring minecraftDir = (instance / L".minecraft").wstring();
+    SetEnvironmentVariableW(L"INST_MC_DIR", minecraftDir.c_str());
+    const std::wstring readBack = GetEnvironmentVariableWide(L"INST_MC_DIR");
+    const GameVersion version = GetGameVersionFromCommandLine();
+
+    const std::wstring longDir = L"C:\\" + std::wstring(400, L'\u65e5');
+    SetEnvironmentVariableW(L"INST_MC_DIR", longDir.c_str());
+    const std::wstring longReadBack = GetEnvironmentVariableWide(L"INST_MC_DIR");
+    SetEnvironmentVariableW(L"INST_MC_DIR", nullptr);
+    const std::wstring unset = GetEnvironmentVariableWide(L"INST_MC_DIR");
+    if (!previous.empty()) SetEnvironmentVariableW(L"INST_MC_DIR", previous.c_str());
+
+    Expect(readBack == minecraftDir, "Expected INST_MC_DIR to keep its non-ASCII characters.");
+    Expect(version.valid && version.major == 1 && version.minor == 16 && version.patch == 1,
+           "Expected the game version to be read from mmc-pack.json in a non-ASCII instance folder.");
+    Expect(longReadBack == longDir, "Expected INST_MC_DIR to be read in full when it is longer than MAX_PATH.");
+    Expect(unset.empty(), "Expected an unset INST_MC_DIR to read as empty.");
+}
+
+// Builds the upload for a game in root / "game" that has this latest.log.
+static std::string BuildUploadForGameLog(const std::filesystem::path& root, const std::string& minecraftLog) {
+    const std::filesystem::path game = root / "game";
+    std::filesystem::create_directories(game / "logs");
+    std::ofstream(game / "logs" / "latest.log", std::ios::binary) << minecraftLog;
+
+    const std::wstring previous = GetEnvironmentVariableWide(L"INST_MC_DIR");
+    const std::filesystem::path previousDirectory = std::filesystem::current_path();
+    SetEnvironmentVariableW(L"INST_MC_DIR", nullptr);
+    std::filesystem::current_path(game);
+    std::string bundle;
+    std::string error;
+    const bool built = BuildDebugInfoUploadText(bundle, error);
+    std::filesystem::current_path(previousDirectory);
+    if (!previous.empty()) SetEnvironmentVariableW(L"INST_MC_DIR", previous.c_str());
+
+    Expect(built, "Expected the upload text to be built: " + error);
+    return bundle;
+}
+
+void RunUploadWithoutInstanceDirectoryTest(TestRunMode runMode = TestRunMode::Automated) {
+    (void)runMode;
+    const std::filesystem::path root = PrepareCaseDirectory("upload_without_instance_directory");
+    ResetGlobalTestState(root);
+    std::string log = "[Client thread/INFO]: (Session ID is token:abc123:0123)\r\n(Session ID is token:abc123\n";
+    for (int i = 1; i <= 40000; ++i) { log += "game line " + std::to_string(i) + "\n"; }
+    const std::string bundle = BuildUploadForGameLog(root, log);
+
+    Expect(bundle.find("game line 40000\n") != std::string::npos, "Expected the game's log to be found without INST_MC_DIR.");
+    Expect(bundle.find("abc123") == std::string::npos && bundle.find("(Session ID is <hidden>)\r\n(Session ID is <hidden>\n") != std::string::npos,
+           "Expected the login token to be hidden in the game's log.");
+    Expect(std::count(bundle.begin(), bundle.end(), '\n') <= 25000, "Expected the upload to fit the line limit of the service.");
+    const size_t config = bundle.find("configVersion");
+    Expect(config != std::string::npos && config < bundle.find("game line 1\n"), "Expected the config to come before the logs.");
+}
+
+void RunUploadHidesPlayerTest(TestRunMode runMode = TestRunMode::Automated) {
+    (void)runMode;
+    const std::string uuid = "0123abcd-4567-89ef-0123-456789abcdef";
+    const std::string uuidDigits = "0123abcd456789ef0123456789abcdef";
+    struct GameLog {
+        std::string caseName;
+        std::vector<std::pair<std::string, std::string>> lines; // Minecraft's text and what is uploaded
+    };
+    const std::vector<GameLog> logs = {
+        { "1.8",
+          { { "[12:00:00] [Client thread/INFO]: Setting user: Steve_77\r\n", "[12:00:00] [Client thread/INFO]: Setting user: <player>\r\n" },
+            { "[12:00:00] [Client thread/INFO]: (Session ID is token:abc123:" + uuidDigits + ")\r\n",
+              "[12:00:00] [Client thread/INFO]: (Session ID is <hidden>)\r\n" },
+            { "[12:00:09] [Server thread/INFO]: Steve_77[local:E:1a2b3c4d] logged in with entity id 253 at (0.5, 64.0, -12.5)\r\n",
+              "[12:00:09] [Server thread/INFO]: <player>[local:E:1a2b3c4d] logged in with entity id 253 at (0.5, 64.0, -12.5)\r\n" },
+            { "[12:00:09] [Client thread/INFO]: [CHAT] Steve_77 joined the game\r\n",
+              "[12:00:09] [Client thread/INFO]: [CHAT] <player> joined the game\r\n" },
+            { "[12:00:10] [Client thread/INFO]: [CHAT] <Steve_77> hi, I am not Steve_777\r\n",
+              "[12:00:10] [Client thread/INFO]: [CHAT] <<player>> hi, I am not Steve_777\r\n" },
+            { "[12:00:11] [Server thread/INFO]: com.mojang.authlib.GameProfile@1f[id=" + uuid + ",name=Steve_77,legacy=false] (/10.0.0.7:50000) lost connection: x\r\n",
+              "[12:00:11] [Server thread/INFO]: com.mojang.authlib.GameProfile@1f[id=<hidden>,name=<player>,legacy=false] (<hidden>) lost connection: x\r\n" } } },
+        { "1.16.1",
+          { { "[12:00:00] [Render thread/INFO]: Setting user: Render\n", "[12:00:00] [Render thread/INFO]: Setting user: <player>\n" },
+            { "[12:00:08] [User Authenticator #1/INFO]: UUID of player Render is " + uuid + "\n",
+              "[12:00:08] [User Authenticator #1/INFO]: UUID of player <player> is <hidden>\n" },
+            { "[12:00:09] [Server thread/INFO]: Render[/192.168.1.5:54321] logged in with entity id 217 at (214.5, 66.0, -262.5)\n",
+              "[12:00:09] [Server thread/INFO]: <player>[<hidden>] logged in with entity id 217 at (214.5, 66.0, -262.5)\n" },
+            { "[12:00:09] [Server thread/INFO]: [Render: Set own game mode to Creative Mode]\n",
+              "[12:00:09] [Server thread/INFO]: [<player>: Set own game mode to Creative Mode]\n" },
+            { "[12:00:10] [Render thread/WARN]: Missing playerdata/" + uuid + ".dat\n", "[12:00:10] [Render thread/WARN]: Missing playerdata/<hidden>.dat\n" },
+            { "\tat net.minecraft.Render.run(Render.java:12)\n", "\tat net.minecraft.Render.run(Render.java:12)\n" } } },
+        // Without the start of the game, as in a log that was continued after midnight.
+        { "26.3",
+          { { "[00:00:01] [Server thread/INFO]: System chat: Steve_77 joined the game\n", "[00:00:01] [Server thread/INFO]: System chat: <player> joined the game\n" },
+            { "[00:00:01] [Server thread/INFO]: Steve_77[local:E:6d2417ba] logged in with entity id 104 at (-53.3, 63.0, 23.7)\n",
+              "[00:00:01] [Server thread/INFO]: <player>[local:E:6d2417ba] logged in with entity id 104 at (-53.3, 63.0, 23.7)\n" },
+            { "[00:00:02] [Server thread/INFO]: Saving chunks for level 'ServerLevel[New World]'/minecraft:the_end\n",
+              "[00:00:02] [Server thread/INFO]: Saving chunks for level 'ServerLevel[New World]'/minecraft:the_end\n" } } },
+    };
+    for (const GameLog& game : logs) {
+        const std::filesystem::path root = PrepareCaseDirectory("upload_hides_player");
+        ResetGlobalTestState(root);
+        std::string log;
+        for (const auto& [written, uploaded] : game.lines) { log += written; }
+        const std::string bundle = BuildUploadForGameLog(root, log);
+        for (const auto& [written, uploaded] : game.lines) {
+            Expect(bundle.find("\n" + uploaded) != std::string::npos, "Expected this line in the upload of a " + game.caseName + " log: " + uploaded);
+        }
+        Expect(bundle.find(uuid) == std::string::npos && bundle.find(uuidDigits) == std::string::npos,
+               "Expected no UUID in the upload of a " + game.caseName + " log.");
+    }
+
+    // The line that gives the name away is cut out of this long log. Toolscreen's log, the paths and the config hold the name too.
+    const std::filesystem::path root = PrepareCaseDirectory("upload_hides_player_long") / "Steve_77";
+    ResetGlobalTestState(root);
+    g_config.defaultMode = "Fullscreen";
+    ImageConfig image;
+    image.name = "Picture";
+    image.path = "C:\\Users\\Steve_77\\picture.png";
+    g_config.images = { image };
+    const ScopedLogSessionClaim claim(root / "logs");
+    std::ofstream(std::filesystem::path(claim.session().logFilePath), std::ios::binary)
+        << "[2026-12-23 12:00:00.000] Loading image C:\\Users\\Steve_77\\picture.png\n";
+    std::string log;
+    for (int i = 1; i <= 40000; ++i) {
+        log += i == 12000 ? std::string("[12:00:00] [Render thread/INFO]: Setting user: Steve_77\n") : "game line " + std::to_string(i) + "\n";
+    }
+    log += "[12:30:00] [Render thread/INFO]: [CHAT] Steve_77 was slain by Zombie\n";
+    const std::string bundle = BuildUploadForGameLog(root, log);
+    Expect(bundle.find("Setting user: ") == std::string::npos && bundle.find("[CHAT] <player> was slain by Zombie\n") != std::string::npos,
+           "Expected the name to be read from the part of the log that is cut out.");
+    Expect(bundle.find("Loading image C:\\Users\\<player>\\picture.png") != std::string::npos, "Expected Toolscreen's own log to be covered.");
+    Expect(bundle.find("defaultMode") != std::string::npos && bundle.find("Fullscreen") != std::string::npos, "Expected the config to stay readable.");
+    const size_t left = bundle.find("Steve_77");
+    Expect(left == std::string::npos, "Expected no player name anywhere in the upload, found: " +
+                                          (left == std::string::npos ? std::string() : bundle.substr(left < 80 ? 0 : left - 80, 160)));
+}
+
 void RunConfigLoadBrowserOverlayDefaultsTest(TestRunMode runMode = TestRunMode::Automated) {
     RunConfigLoadCase("config_load_browser_overlay_defaults",
                       []() {
@@ -2175,6 +2664,322 @@ secondaryMode = "Target Mode"
                       runMode);
 }
 
+// Answers for the real mouse: which physical buttons are down and whether Windows swaps left and right.
+class FakeMouseButtons {
+  public:
+    static inline std::set<int> physicalDown;
+    static inline bool swapped = false;
+
+    FakeMouseButtons() {
+        physicalDown.clear();
+        swapped = false;
+        m_initialized = MH_Initialize();
+        Expect(MH_CreateHook(kAsyncKeyState, reinterpret_cast<void*>(&AsyncKeyState), nullptr) == MH_OK &&
+                   MH_CreateHook(kSystemMetrics, reinterpret_cast<void*>(&SystemMetrics),
+                                 reinterpret_cast<void**>(&s_systemMetrics)) == MH_OK &&
+                   MH_EnableHook(kAsyncKeyState) == MH_OK && MH_EnableHook(kSystemMetrics) == MH_OK,
+               "Failed to replace the mouse buttons.");
+    }
+    ~FakeMouseButtons() {
+        MH_RemoveHook(kAsyncKeyState);
+        MH_RemoveHook(kSystemMetrics);
+        if (m_initialized == MH_OK) { MH_Uninitialize(); }
+    }
+    FakeMouseButtons(const FakeMouseButtons&) = delete;
+    FakeMouseButtons& operator=(const FakeMouseButtons&) = delete;
+
+  private:
+    static SHORT WINAPI AsyncKeyState(int vk) { return physicalDown.contains(vk) ? static_cast<SHORT>(0x8000) : 0; }
+    static int WINAPI SystemMetrics(int index) { return index == SM_SWAPBUTTON ? swapped : s_systemMetrics(index); }
+
+    static inline void* const kAsyncKeyState = reinterpret_cast<void*>(&GetAsyncKeyState);
+    static inline void* const kSystemMetrics = reinterpret_cast<void*>(&GetSystemMetrics);
+    static inline int(WINAPI* s_systemMetrics)(int) = nullptr;
+    MH_STATUS m_initialized = MH_ERROR_NOT_INITIALIZED;
+};
+
+// Every setting that still behaves as it did in the version that saved it.
+static std::set<std::string> SettingsWithOldBehavior(const Config& config) {
+    std::set<std::string> settings;
+    const auto add = [&](bool isOld, const std::string& name) {
+        if (isOld) { settings.insert(name); }
+    };
+    add(!config.mouseSensitivityExact, "mouseSensitivity");
+    add(!config.fpsLimitOnVulkan, "fpsLimit");
+    add(config.keyRepeatLegacyAuto, "keyRepeat");
+    for (const ModeConfig& mode : config.modes) {
+        add(!mode.modeSensitivityExact, "mode " + mode.id);
+        add(!mode.modeSensitivityXExact, "mode " + mode.id + " X");
+        add(!mode.modeSensitivityYExact, "mode " + mode.id + " Y");
+    }
+    for (const HotkeyConfig& hotkey : config.hotkeys) {
+        const std::string name = "hotkey " + GetKeyComboString(hotkey.keys);
+        add(!hotkey.conditions.ignoreStatesWithoutSource, name + " states");
+        add(!hotkey.cancelReleaseOnAnyKey, name + " release");
+        add(!hotkey.blockGrabbedMouseButton, name + " mouse button");
+    }
+    for (const SensitivityHotkeyConfig& hotkey : config.sensitivityHotkeys) {
+        const std::string name = "sensitivity hotkey " + GetKeyComboString(hotkey.keys);
+        add(!hotkey.conditions.ignoreStatesWithoutSource, name + " states");
+        add(!hotkey.sensitivityExact, name);
+        add(!hotkey.sensitivityXExact, name + " X");
+        add(!hotkey.sensitivityYExact, name + " Y");
+    }
+    for (const KeyRebind& rebind : config.keyRebinds.rebinds) {
+        add(!rebind.sourceCountsForHotkeys, "rebind " + std::to_string(rebind.fromKey) + " source");
+        add(rebind.legacyPauseScanCode, "rebind " + std::to_string(rebind.fromKey) + " pause");
+        add(rebind.scrollsAgainOnRelease, "rebind " + std::to_string(rebind.fromKey) + " scroll");
+    }
+    return settings;
+}
+
+static void ExpectSettingsWithOldBehavior(const Config& config, const std::set<std::string>& expected, const std::string& context) {
+    std::string difference;
+    const std::set<std::string> actual = SettingsWithOldBehavior(config);
+    for (const std::string& name : expected) {
+        if (!actual.contains(name)) { difference += " missing: " + name + ";"; }
+    }
+    for (const std::string& name : actual) {
+        if (!expected.contains(name)) { difference += " unexpected: " + name + ";"; }
+    }
+    Expect(difference.empty(), context + ": wrong settings with old behavior:" + difference);
+}
+
+// As an older version saved it: half of these settings are in use, the others are at their defaults.
+static std::string OlderVersionConfigToml() {
+    return "configVersion = " + std::to_string(GetConfigVersion()) + R"(
+defaultMode = "Fullscreen"
+mouseSensitivity = 0.6
+fpsLimit = 60
+useSystemKeyRepeat = true
+keyRepeatStartDelay = 200
+keyRepeatDelay = -1
+
+[[mode]]
+id = "Fullscreen"
+modeSensitivity = 1.0
+modeSensitivityX = 1.0
+modeSensitivityY = 1.0
+
+[[mode]]
+id = "Old"
+width = 800
+height = 600
+sensitivityOverrideEnabled = true
+separateXYSensitivity = true
+modeSensitivity = 0.5
+modeSensitivityX = -0.3
+modeSensitivityY = 1.0
+
+[[hotkey]]
+keys = [88]
+mainMode = "Fullscreen"
+secondaryMode = "Old"
+triggerOnRelease = true
+conditions = { gameState = ["inworld,cursor_grabbed", "any,cursor_free"], exclusions = [] }
+
+[[hotkey]]
+keys = [89]
+mainMode = "Fullscreen"
+secondaryMode = "Old"
+triggerOnRelease = false
+conditions = { gameState = ["any,cursor_grabbed"], exclusions = [] }
+
+[[hotkey]]
+keys = [162, 5]
+mainMode = "Fullscreen"
+secondaryMode = "Old"
+blockKeyFromGame = true
+
+[[hotkey]]
+keys = [90]
+mainMode = "Fullscreen"
+secondaryMode = "Old"
+altSecondaryModes = [{ keys = [6], mode = "Old" }]
+
+[[sensitivityHotkey]]
+keys = [70]
+sensitivity = 1.0
+separateXY = true
+sensitivityX = 0.4
+sensitivityY = 1.0
+conditions = { gameState = ["wall"], exclusions = [] }
+
+[[sensitivityHotkey]]
+keys = [71]
+sensitivity = 2.0
+
+[keyRebinds]
+enabled = true
+
+[[keyRebinds.rebinds]]
+fromKey = 162
+toKey = 114
+enabled = true
+
+[[keyRebinds.rebinds]]
+fromKey = 65
+toKey = 66
+customOutputVK = 19
+useCustomOutput = true
+enabled = true
+
+[[keyRebinds.rebinds]]
+fromKey = 67
+toKey = 68
+enabled = true
+
+[[keyRebinds.rebinds]]
+fromKey = 66
+toKey = 4096 # Scroll up
+)";
+}
+
+static const std::set<std::string> kOlderVersionConfigOldSettings = {
+    "mouseSensitivity",
+    "fpsLimit",
+    "keyRepeat",
+    "mode Old",
+    "mode Old X",
+    "hotkey " + GetKeyComboString({ 'X' }) + " states",
+    "hotkey " + GetKeyComboString({ 'X' }) + " release",
+    "hotkey " + GetKeyComboString({ VK_LCONTROL, VK_XBUTTON1 }) + " mouse button",
+    "hotkey " + GetKeyComboString({ 'Z' }) + " mouse button",
+    "sensitivity hotkey " + GetKeyComboString({ 'F' }) + " states",
+    "sensitivity hotkey " + GetKeyComboString({ 'F' }) + " X",
+    "sensitivity hotkey " + GetKeyComboString({ 'G' }),
+    "rebind 162 source",
+    "rebind 65 pause",
+    "rebind 66 scroll",
+};
+
+void RunConfigOldBehaviorRoundTripTest(TestRunMode runMode = TestRunMode::Automated) {
+    (void)runMode;
+    const auto roundTrip = [](const Config& config) {
+        toml::table table;
+        ConfigToToml(config, table);
+        Config loaded;
+        ConfigFromToml(table, loaded);
+        return loaded;
+    };
+
+    Config config;
+    ConfigFromToml(toml::parse(OlderVersionConfigToml()), config);
+    ExpectSettingsWithOldBehavior(config, kOlderVersionConfigOldSettings, "Loading the config of an older version");
+    ExpectSettingsWithOldBehavior(roundTrip(config), kOlderVersionConfigOldSettings, "Saving and loading it");
+
+    // The same values once the user has set all of them again.
+    config.mouseSensitivityExact = config.fpsLimitOnVulkan = true;
+    config.keyRepeatLegacyAuto = false;
+    for (ModeConfig& mode : config.modes) { mode.modeSensitivityExact = mode.modeSensitivityXExact = mode.modeSensitivityYExact = true; }
+    for (HotkeyConfig& hotkey : config.hotkeys) {
+        hotkey.conditions.ignoreStatesWithoutSource = hotkey.cancelReleaseOnAnyKey = hotkey.blockGrabbedMouseButton = true;
+    }
+    for (SensitivityHotkeyConfig& hotkey : config.sensitivityHotkeys) {
+        hotkey.conditions.ignoreStatesWithoutSource = true;
+        hotkey.sensitivityExact = hotkey.sensitivityXExact = hotkey.sensitivityYExact = true;
+    }
+    for (KeyRebind& rebind : config.keyRebinds.rebinds) { rebind.OnOutputKeyEdited(); }
+    ExpectSettingsWithOldBehavior(config, {}, "Setting everything again");
+    ExpectSettingsWithOldBehavior(roundTrip(config), {}, "Saving and loading the new settings");
+}
+
+void RunConfigOldBehaviorSwappedMouseButtonsTest(TestRunMode runMode = TestRunMode::Automated) {
+    (void)runMode;
+    FakeMouseButtons mouse;
+    const auto savedByOlderVersion = [] {
+        return toml::parse("configVersion = " + std::to_string(GetConfigVersion()) + R"(
+defaultMode = "Fullscreen"
+guiHotkey = [1, 73]
+borderlessHotkey = [2, 66]
+
+[[hotkey]]
+keys = [2, 1]
+mainMode = "Fullscreen"
+secondaryMode = "Thin"
+altSecondaryModes = [{ keys = [2, 88], mode = "Wide" }]
+conditions = { gameState = [], exclusions = [1, 4] }
+
+[[sensitivityHotkey]]
+keys = [2, 70]
+conditions = { gameState = [], exclusions = [2] }
+
+[keyRebinds]
+toggleHotkey = [1, 75]
+)");
+    };
+    using Keys = std::vector<DWORD>;
+    const auto expectKeys = [](const Config& config, bool renamed, const std::string& context) {
+        const DWORD left = renamed ? VK_RBUTTON : VK_LBUTTON;
+        const DWORD right = renamed ? VK_LBUTTON : VK_RBUTTON;
+        Expect(config.hotkeys.size() == 1 && config.sensitivityHotkeys.size() == 1, context + ": expected both hotkeys to load.");
+        const HotkeyConfig& hotkey = config.hotkeys.front();
+        Expect(hotkey.keys == Keys{ right, VK_LBUTTON }, context + ": expected only the held button to change its name.");
+        Expect(hotkey.altSecondaryModes.front().keys == Keys{ right, 'X' }, context + ": wrong alternative keys.");
+        Expect(hotkey.conditions.exclusions == Keys{ left, VK_MBUTTON }, context + ": wrong exclusions.");
+        Expect(config.sensitivityHotkeys.front().keys == Keys{ right, 'F' } &&
+                   config.sensitivityHotkeys.front().conditions.exclusions == Keys{ right },
+               context + ": wrong sensitivity hotkey.");
+        Expect(config.guiHotkey == Keys{ left, 'I' } && config.borderlessHotkey == Keys{ right, 'B' } &&
+                   config.keyRebinds.toggleHotkey == Keys{ left, 'K' },
+               context + ": wrong toggle hotkeys.");
+    };
+
+    Config config;
+    ConfigFromToml(savedByOlderVersion(), config);
+    expectKeys(config, false, "Loading without swapped buttons");
+
+    mouse.swapped = true;
+    config = {};
+    ConfigFromToml(savedByOlderVersion(), config);
+    expectKeys(config, true, "Loading with swapped buttons");
+    // The button the player holds stays the same one: 2 used to mean the physical right button.
+    mouse.physicalDown = { VK_RBUTTON };
+    Expect((GetLogicalAsyncKeyState(config.hotkeys.front().altSecondaryModes.front().keys.front()) & 0x8000) != 0,
+           "Expected the renamed hotkey to follow the same physical button.");
+
+    toml::table saved;
+    ConfigToToml(config, saved);
+    Config reloaded;
+    ConfigFromToml(saved, reloaded);
+    expectKeys(reloaded, true, "Loading a config of this version");
+
+    Config defaults;
+    Expect(LoadEmbeddedDefaultConfig(defaults), "The embedded default config should load.");
+    Expect(defaults.guiHotkey == Keys{ VK_LCONTROL, 'I' }, "Expected the default settings hotkey to stay.");
+}
+
+void RunConfigLoadOlderVersionKeepsBehaviorTest(TestRunMode runMode = TestRunMode::Automated) {
+    RunConfigLoadCase("config_load_older_version_keeps_behavior",
+                      []() { WriteRawConfigTomlToDisk(OlderVersionConfigToml()); },
+                      []() {
+                          ExpectConfigLoadSucceeded("config-load-older-version-keeps-behavior");
+                          ExpectSettingsWithOldBehavior(g_config, kOlderVersionConfigOldSettings, "First start");
+                          SaveAndReloadCurrentConfig();
+                          ExpectSettingsWithOldBehavior(g_config, kOlderVersionConfigOldSettings, "Second start");
+                          SaveAndReloadCurrentConfig();
+                          ExpectSettingsWithOldBehavior(g_config, kOlderVersionConfigOldSettings, "Third start");
+                      },
+                      runMode);
+}
+
+void RunConfigDefaultsHaveNoOldBehaviorTest(TestRunMode runMode = TestRunMode::Automated) {
+    (void)runMode;
+    Config config;
+    Expect(LoadEmbeddedDefaultConfig(config), "The embedded default config should load.");
+    ExpectSettingsWithOldBehavior(config, {}, "default.toml");
+
+    // What the settings recreate or add.
+    Config added;
+    added.modes = GetDefaultModesFromEmbedded();
+    added.hotkeys = GetDefaultHotkeysFromEmbedded();
+    added.modes.emplace_back();
+    added.hotkeys.emplace_back();
+    added.sensitivityHotkeys.emplace_back();
+    added.keyRebinds.rebinds.emplace_back();
+    ExpectSettingsWithOldBehavior(added, {}, "New entries");
+}
+
 void RunConfigLoadSensitivityHotkeyDefaultFlagsTest(TestRunMode runMode = TestRunMode::Automated) {
     RunConfigLoadCase("config_load_sensitivity_hotkey_default_flags",
                       []() {
@@ -2199,6 +3004,28 @@ keys = [70]
                           Expect(!hotkey.toggle, "Expected sensitivity hotkey toggle to default to false when omitted.");
                       },
                       runMode);
+}
+
+void RunConfigLoadRepairsBundledFontTest(TestRunMode runMode = TestRunMode::Automated) {
+    (void)runMode;
+    const std::filesystem::path root = PrepareCaseDirectory("config_load_repairs_bundled_font");
+    const auto extract = [&]() { ExtractBundledFontAssets(root, &ResetGlobalTestState); };
+    extract();
+    const std::filesystem::path path = root / "fonts" / "OpenSans-Regular.ttf";
+    const std::string font = ReadTextFileUtf8(path);
+    Expect(font.size() > 1000, "Expected the bundled font to be extracted.");
+
+    for (const size_t size : { size_t{ 0 }, size_t{ 1000 }, font.size() - 1 }) {
+        WriteTextFileUtf8(path, font.substr(0, size));
+        extract();
+        Expect(ReadTextFileUtf8(path) == font, "A font cut off after " + std::to_string(size) + " bytes should be repaired.");
+    }
+    for (const std::string& ownFont : { std::string("my own font"), font + "longer" }) {
+        WriteTextFileUtf8(path, ownFont);
+        extract();
+        Expect(ReadTextFileUtf8(path) == ownFont, "The user's own font file should be kept.");
+    }
+    Expect(ListDirectoryFileNamesSorted(root / "fonts").size() == GetBundledFontAssets().size(), "No temporary file should be left.");
 }
 
 void RunConfigLoadImageColorKeyDefaultSensitivityTest(TestRunMode runMode = TestRunMode::Automated) {
@@ -2355,6 +3182,11 @@ void WriteRawBytesToDisk(const std::filesystem::path& path, std::string_view byt
     out.close();
 }
 
+std::string ReadRawBytesFromDisk(const std::filesystem::path& path) {
+    std::ifstream in(path, std::ios::binary);
+    return std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+}
+
 void ExpectSingleRecoveryNotice(const std::string& context, bool expectRestored) {
     const std::vector<ConfigRecoveryNotice> notices = GetConfigRecoveryNotices();
     Expect(notices.size() == 1, context + " should record exactly one recovery notice.");
@@ -2489,14 +3321,199 @@ void RunConfigLoadStaleTempFilesRemovedTest(TestRunMode runMode = TestRunMode::A
 
     const std::filesystem::path staleTemp = root / "config.toml.tmp-1234-5678";
     const std::filesystem::path freshTemp = root / "config.toml.tmp-1234-9999";
-    WriteRawBytesToDisk(staleTemp, "partial");
+    const std::filesystem::path staleBackupTemp = root / "config.toml.bak.tmp-1234-5678-1";
+    const std::filesystem::path staleSnapshotTemp = root / "backups" / "config_1.toml.tmp-1234-5678";
+    const std::filesystem::path backup = root / "config.toml.bak";
+    const std::filesystem::path snapshot = root / "backups" / "config_1.toml";
+    std::filesystem::create_directories(root / "backups");
     WriteRawBytesToDisk(freshTemp, "in progress");
-    std::filesystem::last_write_time(staleTemp, std::filesystem::file_time_type::clock::now() - std::chrono::hours(1));
+    for (const auto& path : { staleTemp, staleBackupTemp, staleSnapshotTemp, backup, snapshot }) {
+        WriteRawBytesToDisk(path, "partial");
+        std::filesystem::last_write_time(path, std::filesystem::file_time_type::clock::now() - std::chrono::hours(1));
+    }
 
     LoadConfig();
     ExpectConfigLoadSucceeded("config-load-stale-temp-files-removed");
     Expect(!std::filesystem::exists(staleTemp), "Temp files left by an interrupted save should be removed on load.");
     Expect(std::filesystem::exists(freshTemp), "Recent temp files may belong to another instance's save and must be kept.");
+    Expect(!std::filesystem::exists(staleBackupTemp) && !std::filesystem::exists(staleSnapshotTemp),
+           "Temp files of interrupted backups should be removed too.");
+    Expect(std::filesystem::exists(backup) && std::filesystem::exists(snapshot), "Backups are not temp files and must be kept.");
+}
+
+void RunConfigLoadInterruptedSaveRestoredTest(TestRunMode runMode = TestRunMode::Automated) {
+    (void)runMode;
+    const std::filesystem::path root = PrepareCaseDirectory("config_load_interrupted_save_restored");
+    ResetGlobalTestState(root);
+    LoadConfig();
+    g_config.fpsLimit = 71;
+    SaveAndReloadCurrentConfig();
+
+    // A save that stopped after moving the old file aside, next to an older leftover.
+    const std::filesystem::path configPath = GetCurrentConfigPath();
+    const std::filesystem::path profilePath = root / "profiles" / "Default.toml";
+    const std::string configBytes = ReadRawBytesFromDisk(configPath);
+    const std::string profileBytes = ReadRawBytesFromDisk(profilePath);
+    auto leaveAside = [](const std::filesystem::path& path) {
+        const std::filesystem::path older = path.wstring() + L".rename-1-2";
+        WriteRawBytesToDisk(older, "fpsLimit = 1\n");
+        std::filesystem::last_write_time(older, std::filesystem::file_time_type::clock::now() - std::chrono::hours(1));
+        std::filesystem::rename(path, path.wstring() + L".rename-1-3-4");
+        const std::filesystem::path unfinished = path.wstring() + L".tmp-1-3-3";
+        WriteRawBytesToDisk(unfinished, "fpsLimit = 2\n");
+        std::filesystem::last_write_time(unfinished, std::filesystem::file_time_type::clock::now() - std::chrono::hours(1));
+    };
+    leaveAside(configPath);
+    leaveAside(profilePath);
+
+    ReloadConfigFromDisk();
+    ExpectConfigLoadSucceeded("config-load-interrupted-save-restored");
+    Expect(g_config.fpsLimit == 71, "Settings moved aside by an interrupted save should come back.");
+    Expect(ReadRawBytesFromDisk(configPath) == configBytes, "config.toml should be the newest file that was moved aside.");
+    Expect(ReadRawBytesFromDisk(profilePath) == profileBytes, "The profile should be the newest file that was moved aside.");
+
+    // Deleting config.toml on purpose still gives a new one, also with a .bak and the leftover of a finished save next to it.
+    g_config.fpsLimit = 72;
+    SaveAndReloadCurrentConfig();
+    Expect(std::filesystem::exists(root / "config.toml.bak"), "The save should have left a .bak.");
+    std::filesystem::rename(configPath, configPath.wstring() + L".rename-1-5-6");
+    std::filesystem::remove_all(root / "profiles");
+    std::filesystem::create_directories(root / "profiles");
+    WriteRawBytesToDisk(root / "profiles" / "Deleted.toml.rename-1-5-6", profileBytes);
+    std::filesystem::remove(root / "profiles.toml");
+    ReloadConfigFromDisk();
+    ExpectConfigLoadSucceeded("config-load-interrupted-save-restored deleted");
+    Expect(g_config.fpsLimit != 72, "A deleted config.toml should not come back from its .bak or a leftover.");
+    Expect(!std::filesystem::exists(root / "profiles" / "Deleted.toml"), "A deleted profile should not come back from a leftover.");
+}
+
+void RunConfigLoadFloatColorsTest(TestRunMode runMode = TestRunMode::Automated) {
+    (void)runMode;
+    ResetGlobalTestState(PrepareCaseDirectory("config_load_float_colors"));
+    WriteRawConfigTomlToDisk("[eyezoom]\ngridColor1 = [1.0, 0.5, 0.0]\ngridColor2 = [255, 1, 0]\n");
+
+    Config config;
+    Expect(LoadConfigFromTomlFile(GetCurrentConfigPath().wstring(), config), "The color fixture should load.");
+    ExpectColorNear(config.eyezoom.gridColor1, Color{ 1.0f, 0.5f, 0.0f, 1.0f }, "Float colors should be read as 0 to 1.");
+    ExpectColorNear(config.eyezoom.gridColor2, Color{ 1.0f, 1.0f / 255.0f, 0.0f, 1.0f }, "Whole numbers should be read as 0 to 255.");
+}
+
+void RunConfigSaveKeepsUnreadableFileTest(TestRunMode runMode = TestRunMode::Automated) {
+    (void)runMode;
+    ResetGlobalTestState(PrepareCaseDirectory("config_save_keeps_unreadable_file"));
+    const std::string broken = "configVersion = 6\nmouseSensitivity =\n";
+    WriteTextFileUtf8(GetCurrentConfigPath(), broken);
+    LoadConfig();
+    const bool failed = g_configLoadFailed.load();
+    g_configIsDirty = true;
+    Sleep(1100); // SaveConfig writes at most once a second
+    SaveConfig();
+    WaitForConfigSaveIdle(3000);
+    SaveConfigImmediate();
+    SaveConfigImmediate(true);
+    const std::string after = ReadRawBytesFromDisk(GetCurrentConfigPath());
+
+    WriteTextFileUtf8(GetCurrentConfigPath(), "configVersion = 6\nmouseSensitivity = 2.0\n");
+    ReloadConfigFromDisk();
+    g_config.debug.videoCacheBudgetMiB = 123;
+    g_configIsDirty = true;
+    SaveConfigImmediate();
+    ReloadConfigFromDisk();
+
+    Expect(failed, "Expected the broken config to fail to load.");
+    Expect(after == broken, "A config that could not be read must stay as it is, so that the user can repair it.");
+    Expect(g_config.debug.videoCacheBudgetMiB == 123, "Expected saving to work again once the config loads.");
+}
+
+void RunConfigSaveWhileSavingTest(TestRunMode runMode = TestRunMode::Automated) {
+    (void)runMode;
+    ResetGlobalTestState(PrepareCaseDirectory("config_save_while_saving"));
+    LoadConfig();
+    SaveAndReloadCurrentConfig();
+    const std::string before = ReadRawBytesFromDisk(GetCurrentConfigPath());
+
+    // A background save that does not finish.
+    SetConfigSavingForTest(true);
+    g_config.debug.videoCacheBudgetMiB = 123;
+    g_configIsDirty = true;
+    SaveConfigImmediate();
+    const bool stillDirty = g_configIsDirty.load();
+    const std::string afterTimeout = ReadRawBytesFromDisk(GetCurrentConfigPath());
+
+    // Windows ended the save thread, which had already cleared the dirty flag.
+    g_configIsDirty = false;
+    SaveConfigImmediate(true);
+    SetConfigSavingForTest(false);
+
+    Expect(stillDirty && afterTimeout == before, "A save should wait for the next chance while an older one is still writing.");
+    ReloadConfigFromDisk();
+    Expect(g_config.debug.videoCacheBudgetMiB == 123, "The exit save should replace a background save that never finished.");
+}
+
+void RunConfigSaveAfterGuiCloseTest(TestRunMode runMode = TestRunMode::Automated) {
+    DummyWindow window(kWindowWidth, kWindowHeight, runMode == TestRunMode::Visual);
+    ResetGlobalTestState(PrepareCaseDirectory("config_save_after_gui_close"));
+    LoadConfig();
+    SaveAndReloadCurrentConfig();
+    auto pollSave = []() {
+        for (int i = 0; i < 40 && g_configIsDirty.load(); ++i) {
+            SaveConfigAfterGuiClose();
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        }
+        Expect(WaitForConfigSaveIdle(3000), "The background save should finish.");
+        return !g_configIsDirty.load();
+    };
+
+    g_config.debug.videoCacheBudgetMiB = 123;
+    g_configIsDirty = true;
+    g_showGui = false;
+    Expect(!pollSave(), "Changes that were not made in the settings window should not start a save.");
+
+    g_showGui = true;
+    CloseSettingsGuiWindow();
+    const uint64_t publishedVersion = g_configSnapshotVersion.load();
+    Expect(pollSave(), "An edit made just before closing the settings window should be saved.");
+    Expect(g_configSnapshotVersion.load() == publishedVersion, "The save after closing should not publish the config again.");
+    ReloadConfigFromDisk();
+    Expect(g_config.debug.videoCacheBudgetMiB == 123, "The saved config should hold the last edit.");
+
+    g_configIsDirty = true;
+    Expect(!pollSave(), "One close should only lead to one save.");
+}
+
+void RunConfigLoadFullscreenStretchNotDirtyTest(TestRunMode runMode = TestRunMode::Automated) {
+    (void)runMode;
+    ResetGlobalTestState(PrepareCaseDirectory("config_load_fullscreen_stretch_not_dirty"));
+    LoadConfig();
+    SaveAndReloadCurrentConfig();
+    Expect(!g_configIsDirty.load(), "A config that was just saved should load clean.");
+
+    // A windowed client size saved by an earlier session.
+    Config config;
+    Expect(LoadConfigFromTomlFile(GetCurrentConfigPath().wstring(), config), "The saved config should load.");
+    auto setStretch = [](Config& target) {
+        for (auto& mode : target.modes) {
+            if (mode.id == "Fullscreen") {
+                mode.stretch.width = 123;
+                mode.stretch.height = 45;
+            }
+        }
+    };
+    setStretch(config);
+    Expect(SaveConfigToTomlFile(config, GetCurrentConfigPath().wstring()), "Writing the stretch fixture should succeed.");
+    Config profile;
+    setStretch(g_config);
+    ApplyProfileFields(g_config, profile);
+    Expect(SaveProfileSnapshot(kDefaultProfileName, profile), "Writing the profile stretch fixture should succeed.");
+
+    ReloadConfigFromDisk();
+    ExpectConfigLoadSucceeded("config-load-fullscreen-stretch-not-dirty");
+    for (const auto& mode : g_config.modes) {
+        if (mode.id == "Fullscreen") {
+            Expect(mode.stretch.width != 123 && mode.stretch.height != 45, "The Fullscreen stretch should be recalculated on load.");
+        }
+    }
+    Expect(!g_configIsDirty.load(), "Recalculating the Fullscreen stretch should not queue a save.");
 }
 
 void RunConfigLoadBinaryGarbageResetToDefaultsTest(TestRunMode runMode = TestRunMode::Automated) {

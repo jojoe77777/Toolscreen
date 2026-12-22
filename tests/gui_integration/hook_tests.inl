@@ -1,0 +1,726 @@
+void RunHookInputOverrideRecordTest(TestRunMode runMode = TestRunMode::Automated) {
+    (void)runMode;
+    using namespace InputSettingOverride;
+
+    // A private hive, so the test never touches the user's registry.
+    const std::filesystem::path hive =
+        std::filesystem::temp_directory_path() / (L"toolscreen_override_" + std::to_wstring(GetCurrentProcessId()) + L".dat");
+    HKEY root = nullptr;
+    Expect(RegLoadAppKeyW(hive.c_str(), &root, KEY_ALL_ACCESS, 0, 0) == ERROR_SUCCESS, "Failed to create a private registry hive.");
+    ScopeExit cleanup([&] {
+        RegCloseKey(root);
+        for (const wchar_t* suffix : { L"", L".LOG1", L".LOG2" }) {
+            std::error_code ignored;
+            std::filesystem::remove(hive.wstring() + suffix, ignored);
+        }
+    });
+
+    constexpr wchar_t kName[] = L"Speed";
+    int setting = 10; // stands in for the Windows setting
+    const auto read = [&](int& value) { value = setting; return true; };
+    const auto restore = [&](int value) { setting = value; return true; };
+    const auto same = std::equal_to<int>();
+    int original = 0;
+
+    Expect(ReadOriginal<int>(root, kName, read, same, original) && original == 10, "Without a record the current value is the original.");
+    Expect(WriteRecord(root, kName, 10, 3), "The record should be written.");
+    setting = 3;
+    Expect(ReadOriginal<int>(root, kName, read, same, original) && original == 10,
+           "Another instance's override must not be taken for the user's value.");
+    Expect(!RestoreAbandoned<int>(root, kName, read, same, restore) && setting == 3, "A running owner restores its own override.");
+    Expect(!TakenOver<int>(root, kName), "An instance has not taken over from itself.");
+    setting = 7;
+    Expect(ReadOriginal<int>(root, kName, read, same, original) && original == 7, "A value changed since the override is the user's.");
+
+    {
+        // Two threads doing their first apply together, as the render and logic threads do at startup.
+        int lost = 0;
+        for (int i = 0; i < 300; ++i) {
+            DeleteRecord(root, kName);
+            std::atomic<int> shared{ 10 };
+            std::atomic<bool> applied{ false };
+            std::atomic<int> saved{ 10 };
+            std::atomic<int> waiting{ 2 };
+            const auto apply = [&] {
+                --waiting;
+                while (waiting.load() > 0) YieldProcessor();
+                const Lock lock;
+                const Lock nested;
+                if (!applied.load()) {
+                    int value = 0;
+                    if (ReadOriginal<int>(root, kName, [&](int& v) { v = shared.load(); return true; }, same, value)) saved = value;
+                }
+                WriteRecord(root, kName, saved.load(), 5);
+                shared = 5;
+                applied = true;
+            };
+            std::thread first(apply);
+            std::thread second(apply);
+            first.join();
+            second.join();
+            if (saved.load() != 10) ++lost;
+        }
+        Expect(lost == 0, "Two threads applying at once must keep the user's value.");
+    }
+
+    {
+        // Stands in for a suspended instance that never releases the lock.
+        std::atomic<bool> held{ false };
+        std::atomic<bool> release{ false };
+        std::thread holder([&] {
+            const Lock lock;
+            held = true;
+            while (!release.load()) Sleep(1);
+        });
+        while (!held.load()) Sleep(1);
+        const ULONGLONG start = GetTickCount64();
+        for (int i = 0; i < 6; ++i) {
+            const Lock lock;
+            const Lock nested;
+        }
+        const ULONGLONG waited = GetTickCount64() - start;
+        release = true;
+        holder.join();
+        Expect(waited < 1000, "A stuck instance must not stall this one for every setting, waited " + std::to_string(waited) + " ms.");
+    }
+
+    STARTUPINFOW startup{ sizeof(startup) };
+    PROCESS_INFORMATION other{};
+    wchar_t self[MAX_PATH]{};
+    GetModuleFileNameW(nullptr, self, MAX_PATH);
+    Expect(CreateProcessW(self, nullptr, nullptr, nullptr, FALSE, CREATE_SUSPENDED | CREATE_NO_WINDOW, nullptr, nullptr, &startup, &other),
+           "Failed to start a second process.");
+    ScopeExit closeOther([&] {
+        TerminateProcess(other.hProcess, 0);
+        CloseHandle(other.hThread);
+        CloseHandle(other.hProcess);
+    });
+
+    Record<int> record{ OwnerFromProcess(other.hProcess), 10, 4 };
+    setting = 4;
+    Expect(WriteRecordData(root, kName, &record, sizeof(record)), "The second process's record should be written.");
+    Expect(TakenOver<int>(root, kName), "A running process that replaced the setting has taken over.");
+    Expect(!RestoreAbandoned<int>(root, kName, read, same, restore) && setting == 4, "A running process's override must stay.");
+
+    TerminateProcess(other.hProcess, 0);
+    WaitForSingleObject(other.hProcess, INFINITE);
+    // The process ID stays valid here because this test still holds a handle to it.
+    Expect(!TakenOver<int>(root, kName), "A process that was killed no longer owns the setting.");
+    Expect(RestoreAbandoned<int>(root, kName, read, same, restore) && setting == 10, "A killed process's override should be undone.");
+    Expect(!ReadRecord<int>(root, kName), "The record should be gone after the restore.");
+
+    record.owner = OwnerFromProcess(GetCurrentProcess());
+    ++record.owner.creationTime;
+    Expect(WriteRecordData(root, kName, &record, sizeof(record)), "The stale record should be written.");
+    Expect(!IsRunning(record.owner), "A reused process ID must not count as the owner.");
+    setting = 7;
+    Expect(!RestoreAbandoned<int>(root, kName, read, same, restore) && setting == 7,
+           "A value the user changed after the kill must be kept.");
+    Expect(!ReadRecord<int>(root, kName), "A record that no longer applies should be removed.");
+}
+
+void PrepareStretchedModeForHookTest(int modeWidth, int modeHeight, int stretchWidth, int stretchHeight) {
+    Config config;
+    ModeConfig mode;
+    mode.id = "Stretched";
+    mode.width = mode.manualWidth = modeWidth;
+    mode.height = mode.manualHeight = modeHeight;
+    mode.stretch.enabled = true;
+    mode.stretch.x = 0;
+    mode.stretch.y = 0;
+    mode.stretch.width = stretchWidth;
+    mode.stretch.height = stretchHeight;
+    config.modes.push_back(mode);
+    config.defaultMode = mode.id;
+    g_config = config;
+    PublishConfigSnapshot();
+    PublishCurrentModeForTests(mode.id);
+    // An earlier test in the same process may have left a mode switch animating.
+    g_viewportTransitionSnapshots[g_viewportTransitionSnapshotIndex.load(std::memory_order_acquire)].active = false;
+}
+
+void RunHookGameTextureMatchesRenderSizeTest(TestRunMode runMode = TestRunMode::Automated) {
+    (void)runMode;
+    DummyWindow window(kWindowWidth, kWindowHeight);
+    if (!window.hasModernGL()) { std::cout << "SKIP (no GL 3.3+)" << std::endl; return; }
+    PrepareStretchedModeForHookTest(320, 200, 640, 400);
+
+    // The hook ignores callers inside a module, as the game's calls come from JIT code. Call it from generated code too.
+    //   sub rsp,40 / mov rax,imm64 / call rax / add rsp,40 / ret
+    unsigned char code[] = { 0x48, 0x83, 0xEC, 0x28, 0x48, 0xB8, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xD0, 0x48, 0x83, 0xC4, 0x28, 0xC3 };
+    const auto target = reinterpret_cast<uintptr_t>(&hkglBindTexture);
+    std::memcpy(code + 6, &target, sizeof(target));
+    void* stub = VirtualAlloc(nullptr, sizeof(code), MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+    Expect(stub != nullptr, "Failed to allocate the calling stub.");
+    std::memcpy(stub, code, sizeof(code));
+    const auto bindFromGame = reinterpret_cast<void(APIENTRY*)(GLenum, GLuint)>(stub);
+
+    GLuint textures[2] = {};
+    glGenTextures(2, textures);
+    const DWORD previousSwapThread = g_lastSwapBuffersThreadId.exchange(GetCurrentThreadId());
+    const GLuint previousTracked = g_lastTrackedGameTextureBindId.exchange(UINT_MAX);
+    ScopeExit cleanup([&] {
+        g_lastSwapBuffersThreadId.store(previousSwapThread);
+        g_lastTrackedGameTextureBindId.store(previousTracked);
+        glDeleteTextures(2, textures);
+        VirtualFree(stub, 0, MEM_RELEASE);
+    });
+
+    const auto bind = [&](GLuint texture, int width, int height) {
+        glBindTexture(GL_TEXTURE_2D, texture);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+        bindFromGame(GL_TEXTURE_2D, texture);
+    };
+    bind(textures[0], 320, 200);
+    Expect(g_lastTrackedGameTextureBindId.load() == textures[0], "A texture with the mode's render size should be tracked.");
+    bind(textures[1], 640, 400);
+    Expect(g_lastTrackedGameTextureBindId.load() == textures[0], "A texture with the on-screen size should not be tracked.");
+}
+
+std::array<GLint, 8> g_capturedBlit{};
+
+void APIENTRY CaptureBlit(GLint srcX0, GLint srcY0, GLint srcX1, GLint srcY1, GLint dstX0, GLint dstY0, GLint dstX1, GLint dstY1, GLbitfield,
+                          GLenum) {
+    g_capturedBlit = { srcX0, srcY0, srcX1, srcY1, dstX0, dstY0, dstX1, dstY1 };
+}
+
+void RunHookPresentBlitWithoutDirectStateAccessTest(TestRunMode runMode = TestRunMode::Automated) {
+    (void)runMode;
+    DummyWindow window(kWindowWidth, kWindowHeight);
+    if (!window.hasModernGL()) { std::cout << "SKIP (no GL 3.3+)" << std::endl; return; }
+
+    RECT client{};
+    GetClientRect(window.hwnd(), &client);
+    UpdateCachedWindowMetricsFromSize(client.right, client.bottom);
+    PrepareStretchedModeForHookTest(320, 200, 640, 400);
+
+    GLuint texture = 0;
+    GLuint framebuffer = 0;
+    glGenTextures(1, &texture);
+    glBindTexture(GL_TEXTURE_2D, texture);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 320, 200, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+    glGenFramebuffers(1, &framebuffer);
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, framebuffer);
+    glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, texture, 0);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
+
+    const GameVersion previousVersion = g_gameVersion;
+    const auto previousBlit = oglBlitFramebuffer;
+    oglBlitFramebuffer = &CaptureBlit;
+    ScopeExit cleanup([&] {
+        g_gameVersion = previousVersion;
+        oglBlitFramebuffer = previousBlit;
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
+        glDeleteFramebuffers(1, &framebuffer);
+        glDeleteTextures(1, &texture);
+    });
+
+    const auto present = [&](const GameVersion& version) {
+        g_gameVersion = version;
+        g_capturedBlit = {};
+        hkglBlitFramebuffer(0, 0, 320, 200, 0, 0, 320, 200, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+        return g_capturedBlit;
+    };
+    const std::array<GLint, 8> unchanged = { 0, 0, 320, 200, 0, 0, 320, 200 };
+    const std::array<GLint, 8> placed = { 0, 0, 320, 200, 0, client.bottom - 400, 640, client.bottom };
+    Expect(present(GameVersion(1, 21, 1)) == unchanged, "Minecraft before 1.21.2 does not present with a blit.");
+    for (const GameVersion& version : { GameVersion(1, 21, 4), GameVersion(1, 21, 5), GameVersion(1, 21, 11), GameVersion(26, 1, 0) }) {
+        Expect(present(version) == placed, "The presented frame should be placed where the mode is shown.");
+    }
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
+    Expect(present(GameVersion(1, 21, 5)) == unchanged, "A blit from the window itself is not the game's frame.");
+}
+
+void RunHookBlankCursorTest(TestRunMode runMode = TestRunMode::Automated) {
+    (void)runMode;
+    const auto isBlank = [](int size, BYTE maskByte, uint32_t color) {
+        BITMAPINFO format{};
+        format.bmiHeader.biSize = sizeof(format.bmiHeader);
+        format.bmiHeader.biWidth = size;
+        format.bmiHeader.biHeight = -size;
+        format.bmiHeader.biPlanes = 1;
+        format.bmiHeader.biBitCount = 32;
+        void* bits = nullptr;
+        HBITMAP colorBitmap = CreateDIBSection(nullptr, &format, DIB_RGB_COLORS, &bits, nullptr, 0);
+        Expect(colorBitmap != nullptr, "Failed to create the cursor's color bitmap.");
+        std::fill_n(static_cast<uint32_t*>(bits), size * size, color);
+        const std::vector<BYTE> maskBits(static_cast<size_t>(size) * size / 8, maskByte);
+        HBITMAP maskBitmap = CreateBitmap(size, size, 1, 1, maskBits.data());
+        ICONINFO info{ FALSE, 0, 0, maskBitmap, colorBitmap };
+        HCURSOR cursor = static_cast<HCURSOR>(CreateIconIndirect(&info));
+        DeleteObject(maskBitmap);
+        DeleteObject(colorBitmap);
+        Expect(cursor != nullptr, "Failed to create the test cursor.");
+        const bool blank = IsBlankCursor(cursor);
+        DestroyCursor(cursor);
+        return blank;
+    };
+
+    // The sizes Windows uses at 100%, 150% and 200% display scaling.
+    for (const int size : { 32, 48, 64 }) {
+        Expect(isBlank(size, 0xFF, 0), "A transparent cursor should be blank at " + std::to_string(size) + " pixels.");
+        Expect(!isBlank(size, 0xFF, 0xFF000000), "A black cursor drawn through its alpha channel is not blank.");
+        Expect(!isBlank(size, 0x00, 0), "A cursor with an opaque mask is not blank.");
+    }
+
+    const std::vector<BYTE> andMask(32 * 32 / 8, 0xFF);
+    std::vector<BYTE> xorMask(32 * 32 / 8, 0);
+    HCURSOR monochrome = CreateCursor(nullptr, 0, 0, 32, 32, andMask.data(), xorMask.data());
+    Expect(IsBlankCursor(monochrome), "A transparent black and white cursor should be blank.");
+    DestroyCursor(monochrome);
+    xorMask[40] = 0xFF;
+    HCURSOR inverting = CreateCursor(nullptr, 0, 0, 32, 32, andMask.data(), xorMask.data());
+    Expect(!IsBlankCursor(inverting), "A cursor that inverts the screen is not blank.");
+    DestroyCursor(inverting);
+    Expect(!IsBlankCursor(LoadCursorW(nullptr, IDC_ARROW)), "The arrow is not blank.");
+}
+
+void RunHookRawMouseScalingTest(TestRunMode runMode = TestRunMode::Automated) {
+    (void)runMode;
+    for (const float sensitivity : { 0.1f, 0.25f, 0.3f, 0.5f, 0.6f, 1.6f, 2.0f, -0.3f, -0.5f, -1.6f }) {
+        for (const LONG delta : { 1L, 5L, -1L, -5L }) {
+            float remainder = 0.0f;
+            double moved = 0.0;
+            for (int i = 0; i < 1000; ++i) moved += ScaleRawMouseDelta(delta, sensitivity, remainder, true);
+            Expect(std::fabs(moved - 1000.0 * delta * sensitivity) <= 1.01,
+                   "Steady movement of " + std::to_string(delta) + " at sensitivity " + std::to_string(sensitivity) + " moved " +
+                       std::to_string(moved) + ".");
+        }
+    }
+
+    float remainder = 0.0f;
+    Expect(ScaleRawMouseDelta(1, 0.6f, remainder, true) == 0, "A partial count should wait for more movement.");
+    Expect(ScaleRawMouseDelta(-2, 0.6f, remainder, true) == -1, "A leftover must not delay movement in the opposite direction.");
+
+    for (const bool exact : { true, false }) {
+        for (const float sensitivity : { 10.0f, -10.0f }) {
+            remainder = 0.0f;
+            const LONG result = ScaleRawMouseDelta(LONG_MAX, sensitivity, remainder, exact);
+            Expect(result == (sensitivity > 0.0f ? LONG_MAX : LONG_MIN) && remainder == 0.0f,
+                   "A result that does not fit should stop at the limit and leave nothing for the next event.");
+        }
+    }
+}
+
+// What GetRawInputDataHook_Impl did to one axis before the exact scaling, copied from the last version without it.
+static LONG ScaleRawMouseDeltaLikeOldVersions(LONG raw, float sensitivity, float& accum) {
+    if (raw != 0 && accum != 0.0f && ((raw > 0) != (accum > 0.0f))) { accum = 0.0f; }
+    accum += raw * sensitivity;
+    float rounded = std::round(accum);
+    if (rounded > static_cast<float>(LONG_MAX)) rounded = static_cast<float>(LONG_MAX);
+    if (rounded < static_cast<float>(LONG_MIN)) rounded = static_cast<float>(LONG_MIN);
+    const LONG output = static_cast<LONG>(rounded);
+    accum -= static_cast<float>(output);
+    return output;
+}
+
+void RunHookRawMouseScalingKeepsOldRoundingTest(TestRunMode runMode = TestRunMode::Automated) {
+    (void)runMode;
+    // Slow and fast movement, standstill and direction changes.
+    const std::vector<LONG> pattern = { 1, 1, 1, 1, 2, 3, 1, 0, 1, -1, -1, -2, 1, -1, 5, 17, -40, -3, 0, 0, -1, 2, 2, 2, 150, -150, 1, 1 };
+    bool differs = false;
+    for (const float sensitivity : { 0.001f, 0.1f, 0.3f, 0.5f, 0.6f, 0.999f, 1.0f, 1.5f, 1.6f, 2.0f, 10.0f, -0.3f, -0.5f, -0.6f, -1.0f, -1.5f }) {
+        float remainder = 0.0f;
+        float oldRemainder = 0.0f;
+        float exactRemainder = 0.0f;
+        for (int round = 0; round < 50; ++round) {
+            for (const LONG delta : pattern) {
+                const LONG expected = ScaleRawMouseDeltaLikeOldVersions(delta, sensitivity, oldRemainder);
+                const LONG actual = ScaleRawMouseDelta(delta, sensitivity, remainder, false);
+                Expect(actual == expected && remainder == oldRemainder,
+                       "Sensitivity " + std::to_string(sensitivity) + " saved by an older version moved " + std::to_string(actual) +
+                           " instead of " + std::to_string(expected) + " for " + std::to_string(delta) + ".");
+                differs |= ScaleRawMouseDelta(delta, sensitivity, exactRemainder, true) != expected;
+            }
+        }
+    }
+    Expect(differs, "The exact scaling should not round like older versions.");
+}
+
+void RunHookLayerChildProcessStaysInertTest(TestRunMode runMode = TestRunMode::Automated) {
+    (void)runMode;
+    Expect(!ShouldStayInertInProcess(L"", 100, L"other.exe", false), "Without the layer variable the DLL was injected on purpose.");
+    Expect(!ShouldStayInertInProcess(L"100", 100, L"game.exe", false), "The process that turned on the layer should keep Toolscreen.");
+    Expect(ShouldStayInertInProcess(L"100", 200, L"obs64.exe", false), "A program started from the game should not run Toolscreen.");
+    Expect(!ShouldStayInertInProcess(L"100", 200, L"javaw.exe", false), "A game started from the game should run Toolscreen.");
+    Expect(!ShouldStayInertInProcess(L"100", 200, L"Java.exe", false), "A game started from the game should run Toolscreen.");
+    Expect(!ShouldStayInertInProcess(L"100", 200, L"launcher.exe", true), "A program with a Java VM should run Toolscreen.");
+}
+
+void RunHookGameWindowTrackingTest(TestRunMode runMode = TestRunMode::Automated) {
+    (void)runMode;
+    wchar_t self[MAX_PATH]{};
+    GetModuleFileNameW(nullptr, self, MAX_PATH);
+    HMODULE glfw = LoadLibraryW((std::filesystem::path(self).parent_path() / L"toolscreen_fake_glfw.dll").c_str());
+    Expect(glfw != nullptr, "Failed to load the stand-in GLFW.");
+
+    const HWND previousSubclassed = g_subclassedHwnd.exchange(nullptr);
+    const HWND previousGameWindow = g_minecraftHwnd.exchange(nullptr);
+    oglfwCreateWindow = reinterpret_cast<decltype(oglfwCreateWindow)>(GetProcAddress(glfw, "glfwCreateWindow"));
+    glfwGetWin32WindowProc = reinterpret_cast<decltype(glfwGetWin32WindowProc)>(GetProcAddress(glfw, "glfwGetWin32Window"));
+    oglfwDestroyWindow = [](void* window) { DestroyWindow(static_cast<HWND>(window)); };
+    std::vector<void*> windows;
+    const auto create = [&] {
+        void* window = hkglfwCreateWindow(100, 100, "", nullptr, nullptr);
+        Expect(window != nullptr, "The stand-in GLFW should create a window.");
+        windows.push_back(window);
+        return static_cast<HWND>(window);
+    };
+    const auto destroy = [&](HWND window) {
+        std::erase(windows, static_cast<void*>(window));
+        hkglfwDestroyWindow(window);
+    };
+    ScopeExit cleanup([&] {
+        while (!windows.empty()) destroy(static_cast<HWND>(windows.back()));
+        oglfwCreateWindow = nullptr;
+        glfwGetWin32WindowProc = nullptr;
+        oglfwDestroyWindow = nullptr;
+        g_subclassedHwnd.store(previousSubclassed);
+        g_minecraftHwnd.store(previousGameWindow);
+        FreeLibrary(glfw);
+    });
+
+    const HWND loadingWindow = create();
+    const HWND gameWindow = create();
+    Expect(g_minecraftHwnd.load() == gameWindow, "Before anything is rendered, the newest window is the game's.");
+    destroy(loadingWindow);
+    Expect(g_minecraftHwnd.load() == gameWindow, "Closing a loading window should not change the game window.");
+
+    g_subclassedHwnd.store(gameWindow); // as after the first rendered frame
+    const HWND workerWindow = create();
+    Expect(g_minecraftHwnd.load() == gameWindow, "A mod's extra window must not replace the rendered game window.");
+    destroy(workerWindow);
+    Expect(g_minecraftHwnd.load() == gameWindow, "Closing a mod's extra window should not change the game window.");
+
+    const HWND replacement = create();
+    destroy(gameWindow);
+    Expect(g_minecraftHwnd.load() == replacement, "A replacement window should be tracked once the old one is gone.");
+    destroy(replacement);
+    const HWND recreated = create();
+    Expect(g_minecraftHwnd.load() == recreated, "A window recreated after the old one was closed should be tracked.");
+}
+
+static WNDPROC s_chainedTestNextProc = nullptr;
+static int s_chainedTestCalls = 0;
+
+void RunHookChainedWindowProcedureTest(TestRunMode runMode = TestRunMode::Automated) {
+    DummyWindow window(kWindowWidth, kWindowHeight, runMode == TestRunMode::Visual);
+    ResetGlobalTestState(PrepareCaseDirectory("hook_chained_window_procedure"));
+    const HWND hwnd = window.hwnd();
+    const LONG_PTR originalProc = GetWindowLongPtrW(hwnd, GWLP_WNDPROC);
+    const HWND previousSubclassed = g_subclassedHwnd.exchange(nullptr);
+    const WNDPROC previousOriginal = g_originalWndProc;
+    g_originalWndProc = nullptr;
+    ScopeExit cleanup([&] {
+        SetWindowLongPtrW(hwnd, GWLP_WNDPROC, originalProc);
+        g_originalWndProc = previousOriginal;
+        g_subclassedHwnd.store(previousSubclassed);
+    });
+    const auto currentProc = [&] { return reinterpret_cast<WNDPROC>(GetWindowLongPtrW(hwnd, GWLP_WNDPROC)); };
+    const auto install = [&](WNDPROC proc) {
+        return reinterpret_cast<WNDPROC>(SetWindowLongPtrW(hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(proc)));
+    };
+
+    Expect(SubclassGameWindow(hwnd) && currentProc() == &SubclassedWndProc, "Expected the window to be subclassed.");
+    const WNDPROC forwarding = [](HWND target, UINT message, WPARAM wParam, LPARAM lParam) -> LRESULT {
+        ++s_chainedTestCalls;
+        return CallWindowProcW(s_chainedTestNextProc, target, message, wParam, lParam);
+    };
+    s_chainedTestNextProc = install(forwarding);
+    Expect(SubclassGameWindow(hwnd) && SubclassGameWindow(hwnd) && currentProc() == forwarding,
+           "Expected a procedure that still calls Toolscreen's to stay in front.");
+    s_chainedTestCalls = 0;
+    SendMessageW(hwnd, WM_NULL, 0, 0);
+    Expect(s_chainedTestCalls == 1, "Expected each message to pass through the chain once.");
+
+    (void)install([](HWND target, UINT message, WPARAM wParam, LPARAM lParam) -> LRESULT {
+        return DefWindowProcW(target, message, wParam, lParam);
+    });
+    Expect(SubclassGameWindow(hwnd) && currentProc() == &SubclassedWndProc,
+           "Expected Toolscreen to install itself again after its procedure was replaced.");
+}
+
+void RunHookConfinedCursorAreaTest(TestRunMode runMode = TestRunMode::Automated) {
+    DummyWindow window(kWindowWidth, kWindowHeight, runMode == TestRunMode::Visual);
+    const auto positionChanged = [&](UINT flags) {
+        WINDOWPOS position{};
+        position.flags = flags;
+        return IsConfinedCursorAreaChange(window.hwnd(), WM_WINDOWPOSCHANGED, reinterpret_cast<LPARAM>(&position));
+    };
+    Expect(positionChanged(SWP_NOMOVE) && positionChanged(SWP_NOSIZE), "Expected a resize or move to update the confined area.");
+    Expect(positionChanged(SWP_NOMOVE | SWP_NOSIZE | SWP_FRAMECHANGED), "Expected removed borders to update the confined area.");
+    Expect(!positionChanged(SWP_NOMOVE | SWP_NOSIZE), "Expected a mere activation not to update the confined area.");
+
+    Expect(!IsConfinedCursorAreaChange(window.hwnd(), WM_ENTERSIZEMOVE, 0) && !positionChanged(SWP_NOSIZE),
+           "Expected the confined area to wait while the window is dragged.");
+    Expect(IsConfinedCursorAreaChange(window.hwnd(), WM_EXITSIZEMOVE, 0), "Expected the end of the drag to update the confined area.");
+    Expect(positionChanged(SWP_NOSIZE), "Expected moves after the drag to update the confined area.");
+}
+
+static std::vector<std::array<int32_t, 2>> s_sdlTestPixelSizes;
+
+void RunHookSdlDisplayChangeResendsModeSizeTest(TestRunMode runMode = TestRunMode::Automated) {
+    DummyWindow window(kWindowWidth, kWindowHeight, runMode == TestRunMode::Visual);
+    PrepareRebindRuntimeCase("hook_sdl_display_change_resends_mode_size", {});
+    PublishTestHotkeys({}, "Thin");
+    ScopedSubclassedInputCapture capture(window.hwnd());
+    s_sdlTestPixelSizes.clear();
+    SetSdlGameWindowForTest(window.hwnd(), [](void* event) {
+        constexpr uint32_t kPixelSizeChanged = 0x207;
+        uint32_t type = 0;
+        std::array<int32_t, 2> size{};
+        std::memcpy(&type, event, sizeof(type));
+        std::memcpy(size.data(), static_cast<const uint8_t*>(event) + 20, sizeof(size));
+        if (type == kPixelSizeChanged) { s_sdlTestPixelSizes.push_back(size); }
+        return true;
+    });
+    ScopeExit cleanup([] { SetSdlGameWindowForTest(nullptr, nullptr); });
+
+    RECT client{};
+    GetClientRect(window.hwnd(), &client);
+    const auto resize = [&] { SendMessageW(window.hwnd(), WM_SIZE, SIZE_RESTORED, MAKELPARAM(client.right, client.bottom)); };
+    const auto takeSizes = [] { return std::exchange(s_sdlTestPixelSizes, {}); };
+    const std::vector<std::array<int32_t, 2>> modeSizeOnce = { { 400, 300 } };
+
+    resize();
+    Expect(takeSizes() == modeSizeOnce, "Expected a resize to send the game the mode size.");
+    resize();
+    Expect(takeSizes().empty(), "Expected the same size not to be sent again.");
+
+    SendMessageW(window.hwnd(), WM_DISPLAYCHANGE, 32, MAKELPARAM(1920, 1080));
+    Expect(takeSizes().empty(), "Expected the size to wait until SDL has queued its own display event.");
+    MSG message{};
+    while (PeekMessageW(&message, window.hwnd(), WM_TOOLSCREEN_SDL_DISPLAY_CHANGED, WM_TOOLSCREEN_SDL_DISPLAY_CHANGED, PM_REMOVE)) {
+        DispatchMessageW(&message);
+    }
+    Expect(takeSizes() == modeSizeOnce, "Expected a display change to send the mode size again.");
+
+    SendMessageW(window.hwnd(), WM_SIZE, SIZE_MINIMIZED, 0);
+    resize();
+    Expect(takeSizes() == modeSizeOnce, "Expected restoring a minimized window to send the mode size again.");
+}
+
+// Minecraft centers the mouse in the mode's size. A point outside the window makes SDL3 drop the mouse at the next click.
+void RunHookSdlGrabbedMouseStaysInWindowTest(TestRunMode runMode = TestRunMode::Automated) {
+    DummyWindow window(kWindowWidth, kWindowHeight, runMode == TestRunMode::Visual);
+    PrepareRebindRuntimeCase("hook_sdl_grabbed_mouse_stays_in_window", {});
+    PublishTestHotkeys({}, "Thin");
+    const HWND hwnd = window.hwnd();
+    SetSdlGameWindowForTest(hwnd, [](void*) { return true; });
+    ScopeExit cleanup([previousWindow = g_lastSdlCursorWindow.load(), previousGrabbed = g_nativeCursorGrabbed.load(),
+                       previousHwnd = g_minecraftHwnd.load()] {
+        SetSdlGameWindowForTest(nullptr, nullptr);
+        g_lastSdlCursorWindow.store(previousWindow);
+        g_nativeCursorGrabbed.store(previousGrabbed);
+        g_minecraftHwnd.store(previousHwnd);
+    });
+    g_minecraftHwnd.store(hwnd);
+    g_nativeCursorGrabbed.store(false);
+    RECT client{};
+    GetClientRect(hwnd, &client);
+    using Point = std::pair<float, float>;
+    const auto isWindowCenter = [&] {
+        return std::abs(g_sdlMouseForTest.first - client.right / 2.0f) <= 1.0f && std::abs(g_sdlMouseForTest.second - client.bottom / 2.0f) <= 1.0f;
+    };
+    const auto warp = [&](const Point& point) { hkSdlWarpMouseInWindow(hwnd, point.first, point.second); };
+    const auto check = [&](const Point& gamePoint, const std::string& when) {
+        Expect(isWindowCenter(), "Expected SDL's mouse in the center of the window " + when + ", got " +
+                                     std::to_string(g_sdlMouseForTest.first) + "," + std::to_string(g_sdlMouseForTest.second) + ".");
+        Expect(g_sdlMouseEventForTest == gamePoint, "Expected the game to get its own point " + when + ".");
+    };
+
+    for (const auto& [width, height] : { std::pair{ 384, 16384 }, std::pair{ 400, 300 }, std::pair{ 8000, 200 } }) {
+        for (ModeConfig& mode : g_config.modes) {
+            if (mode.id == "Thin") { mode.width = width; mode.height = height; }
+        }
+        PublishConfigSnapshot();
+        (void)SwitchToMode("Fullscreen", "test", true); // The size of a mode is read when it starts.
+        (void)SwitchToMode("Thin", "test", true);
+        const Point center{ width / 2.0f, height / 2.0f };
+        const std::string size = " in a " + std::to_string(width) + "x" + std::to_string(height) + " mode";
+        warp(center);
+        check(center, "before the grab" + size);
+        (void)hkSdlSetWindowRelativeMouseMode(hwnd, true);
+        check(center, "after the grab" + size);
+        warp(center);
+        (void)hkSdlSetWindowRelativeMouseMode(hwnd, true);
+        check(center, "after a resize while grabbed" + size);
+        warp(center);
+        (void)hkSdlSetWindowRelativeMouseMode(hwnd, false);
+        check(center, "after the release" + size);
+
+        POINT origin{};
+        ClientToScreen(hwnd, &origin);
+        Point global;
+        (void)hkSdlGetGlobalMouseState(&global.first, &global.second);
+        const Point asked{ global.first - origin.x, global.second - origin.y };
+        Expect(std::abs(asked.first - center.first) <= width / 100 + 2 && std::abs(asked.second - center.second) <= height / 100 + 2,
+               "Expected the game to find the cursor in the center" + size + ", got " + std::to_string(asked.first) + "," +
+                   std::to_string(asked.second) + ".");
+    }
+}
+
+// The part of Minecraft 26.3's Window that goes fullscreen and back. width and height follow the resize events.
+struct FakeSdlMinecraftWindow {
+    HWND hwnd = nullptr;
+    int width = 0, height = 0;
+    int windowedWidth = 0, windowedHeight = 0;
+    RECT windowedRect{};
+
+    std::array<int, 2> ClientSize() const {
+        RECT client{};
+        GetClientRect(hwnd, &client);
+        return { client.right, client.bottom };
+    }
+    RECT Monitor() const {
+        RECT monitor{};
+        Expect(GetMonitorRectForWindow(hwnd, monitor), "Expected the test window to be on a monitor.");
+        return monitor;
+    }
+    void SetStyle(DWORD style) { SetWindowLongPtrW(hwnd, GWL_STYLE, static_cast<LONG_PTR>(style)); }
+
+    void RememberWindowedSize() {
+        windowedWidth = (std::max)(width, 320);
+        windowedHeight = (std::max)(height, 240);
+        GetWindowRect(hwnd, &windowedRect);
+    }
+    void ApplyBorderless() {
+        const RECT monitor = Monitor();
+        (void)hkSdlSetWindowFullscreenMode(hwnd, nullptr);
+        SetStyle(WS_POPUP);
+        (void)hkSdlSetWindowSize(hwnd, monitor.right - monitor.left + 1, monitor.bottom - monitor.top);
+        SetWindowPos(hwnd, nullptr, monitor.left, monitor.top, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+    void ApplyExclusive() {
+        const RECT monitor = Monitor();
+        const int mode = 0;
+        (void)hkSdlSetWindowFullscreenMode(hwnd, &mode);
+        SetStyle(WS_POPUP);
+        SetWindowPos(hwnd, nullptr, monitor.left, monitor.top, monitor.right - monitor.left, monitor.bottom - monitor.top,
+                     SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+    // SDL restores the border first. Leaving exclusive fullscreen, it also restores the size it knows.
+    void ApplyWindowed(bool wasExclusive) {
+        SetStyle(WS_OVERLAPPEDWINDOW);
+        if (wasExclusive) {
+            SetWindowPos(hwnd, nullptr, windowedRect.left, windowedRect.top, windowedRect.right - windowedRect.left,
+                         windowedRect.bottom - windowedRect.top, SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+        }
+        (void)hkSdlSetWindowSize(hwnd, windowedWidth, windowedHeight);
+        SetWindowPos(hwnd, nullptr, windowedRect.left, windowedRect.top, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+};
+static FakeSdlMinecraftWindow s_fakeSdlMinecraft;
+
+void RunHookSdlFullscreenExitRestoresSizeTest(TestRunMode runMode = TestRunMode::Automated) {
+    DummyWindow window(kWindowWidth, kWindowHeight, runMode == TestRunMode::Visual);
+    PrepareRebindRuntimeCase("hook_sdl_fullscreen_exit_restores_size", {});
+    PublishTestHotkeys({}, "Fullscreen");
+    g_config.restoreWindowedModeOnFullscreenExit = true;
+    ModeConfig& fullscreen = g_config.modes.front();
+    fullscreen.useRelativeSize = true;
+    fullscreen.relativeWidth = 1.0f;
+    fullscreen.relativeHeight = 1.0f;
+    PublishConfigSnapshot();
+
+    const HWND hwnd = window.hwnd();
+    const WNDPROC previousProc = reinterpret_cast<WNDPROC>(GetWindowLongPtrW(hwnd, GWLP_WNDPROC));
+    const WNDPROC previousOriginal = g_originalWndProc;
+    g_originalWndProc = &DefWindowProcW;
+    const HWND previousSubclassed = ::g_subclassedHwnd.exchange(hwnd);
+    SetWindowLongPtrW(hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(&SubclassedWndProc));
+    s_fakeSdlMinecraft = {};
+    s_fakeSdlMinecraft.hwnd = hwnd;
+    SetSdlGameWindowForTest(hwnd, [](void* event) {
+        constexpr uint32_t kResized = 0x206;
+        uint32_t type = 0;
+        std::array<int32_t, 2> size{};
+        std::memcpy(&type, event, sizeof(type));
+        std::memcpy(size.data(), static_cast<const uint8_t*>(event) + 20, sizeof(size));
+        if (type == kResized) {
+            s_fakeSdlMinecraft.width = size[0];
+            s_fakeSdlMinecraft.height = size[1];
+        }
+        return true;
+    });
+    ScopeExit cleanup([&] {
+        SetSdlGameWindowForTest(nullptr, nullptr);
+        SetWindowLongPtrW(hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(previousProc));
+        ::g_subclassedHwnd.store(previousSubclassed);
+        g_originalWndProc = previousOriginal;
+    });
+
+    FakeSdlMinecraftWindow& game = s_fakeSdlMinecraft;
+    using Size = std::array<int, 2>;
+    const auto text = [](const Size& size) { return std::to_string(size[0]) + "x" + std::to_string(size[1]); };
+    const auto useMode = [&](const std::string& mode) {
+        if (GetPublishedCurrentModeId() != mode) { (void)SwitchToMode(mode, "test", true); }
+        const Size client = game.ClientSize();
+        SendMessageW(hwnd, WM_SIZE, SIZE_RESTORED, MAKELPARAM(client[0], client[1]));
+    };
+    const auto expectSize = [&](const Size& expected, const std::string& label) {
+        Expect(game.ClientSize() == expected, label + ": expected a " + text(expected) + " client, got " + text(game.ClientSize()) + ".");
+    };
+    // A size that is neither half the monitor nor a mode size, so nothing else can end up there.
+    SetWindowPos(hwnd, nullptr, 60, 50, 917, 641, SWP_NOZORDER | SWP_NOACTIVATE);
+    const Size windowed = game.ClientSize();
+    const Size thin = { 400, 300 };
+
+    for (const bool exclusive : { false, true }) {
+        const std::string kind = exclusive ? "Exclusive" : "Borderless";
+        for (const char* mode : { "Thin", "Fullscreen" }) {
+            useMode(mode);
+            const Size expectedGame = std::string_view(mode) == "Thin" ? thin : windowed;
+            Expect(Size{ game.width, game.height } == expectedGame, "Expected the game to run at the size of its mode.");
+            game.RememberWindowedSize();
+            exclusive ? game.ApplyExclusive() : game.ApplyBorderless();
+            Expect(game.ClientSize() != windowed, "Expected the test window to go fullscreen.");
+            // The size at the time of the switch counts, whatever mode is active when the game leaves.
+            useMode("Wide");
+            // The logic thread may refresh the cached size between SDL's steps.
+            (void)GetCachedWindowWidth();
+            game.ApplyWindowed(exclusive);
+            expectSize(windowed, kind + " fullscreen entered from " + mode);
+            RECT outer{};
+            GetWindowRect(hwnd, &outer);
+            Expect(outer.left == 60 && outer.top == 50, kind + " fullscreen entered from " + mode + " should keep the window's position.");
+        }
+    }
+
+    g_config.modes.front().relativeWidth = 0.5f;
+    g_config.modes.front().relativeHeight = 0.5f;
+    PublishConfigSnapshot();
+    useMode("Fullscreen");
+    for (int cycle = 0; cycle < 2; ++cycle) {
+        Expect(game.width == static_cast<int>(std::lround(windowed[0] * 0.5f)), "Expected the game to run at half the window's size.");
+        game.RememberWindowedSize();
+        game.ApplyBorderless();
+        game.ApplyWindowed(false);
+        expectSize(windowed, "Half internal resolution, cycle " + std::to_string(cycle));
+    }
+
+    useMode("Thin");
+    game.RememberWindowedSize();
+    game.ApplyBorderless();
+    SetWindowPos(hwnd, nullptr, 0, 0, 700, 500, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+    game.ApplyExclusive();
+    game.ApplyWindowed(true);
+    expectSize(windowed, "Borderless changed to exclusive fullscreen");
+
+    useMode("Thin");
+    game.RememberWindowedSize();
+    game.ApplyExclusive();
+    game.windowedWidth = 640;
+    game.windowedHeight = 480;
+    game.ApplyWindowed(true);
+    expectSize({ 640, 480 }, "A size the game chose itself");
+
+    SetWindowPos(hwnd, nullptr, 60, 50, 917, 641, SWP_NOZORDER | SWP_NOACTIVATE);
+    g_config.restoreWindowedModeOnFullscreenExit = false;
+    PublishConfigSnapshot();
+    useMode("Thin");
+    game.RememberWindowedSize();
+    game.ApplyBorderless();
+    game.ApplyWindowed(false);
+    expectSize(thin, "With the setting off");
+}

@@ -27,8 +27,14 @@ param(
     # Renderer for 26.x clients (passed as --graphicsBackend). Versions before 26 always use OpenGL.
     [ValidateSet("opengl", "vulkan")]
     [string]$GraphicsBackend = "vulkan",
+    # Versions before 26 only: run the game on this LWJGL version instead of its own, e.g. 3.3.3.
+    [string]$LwjglVersion = "",
+    # Versions before 26 only: make the game load this GLFW file instead of LWJGL's own, e.g. C:\libs\glfw3.dll.
+    [string]$GlfwLibrary = "",
     # Comma-separated substrings; only tests whose name contains one of them run.
     [string]$Filter = "",
+    # Comma-separated test names that must pass; a skipped or missing one counts as a failure.
+    [string]$RequiredTests = "",
     [int]$LaunchTimeoutSeconds = 900,
     [int]$TestTimeoutSeconds = 300,
     # After the tests, close the game normally (instead of killing it) and require it to exit, which runs
@@ -101,9 +107,21 @@ function Stop-LeftoverGames {
 # ---- Inputs ----------------------------------------------------------------------------------------
 
 $isModernVersion = -not $MinecraftVersion.StartsWith("1.")
+# Loom before 1.20 fails on the LWJGL version "3.4.3-mojang" that 26.4 ships, and Loom 1.20 needs a newer Gradle.
+$needsNewLoom = $isModernVersion -and [version]($MinecraftVersion -replace '-.*$', '') -ge [version]"26.4"
+$loomVersion = if ($needsNewLoom) { "1.20.2" } else { "1.18.2" }
+$loaderVersion = if ($needsNewLoom) { "0.20.1" } else { "0.19.5" }
 $ExpectedBackend = if ($isModernVersion) { $GraphicsBackend } else { "opengl" }
 $gradleArgs = "--no-daemon --console=plain runClient"
 if ($isModernVersion) { $gradleArgs += " -PgraphicsBackend=$GraphicsBackend" }
+if ($LwjglVersion) {
+    if ($isModernVersion) { throw "-LwjglVersion is only supported on clients before 26." }
+    $gradleArgs += " -PlwjglVersion=$LwjglVersion"
+}
+if ($GlfwLibrary) {
+    if ($isModernVersion) { throw "-GlfwLibrary is only supported on clients before 26." }
+    $gradleArgs += " `"-PglfwLibrary=$((Resolve-Path $GlfwLibrary).Path)`""
+}
 if ($QuickPlayWorld) {
     if (-not $isModernVersion) { throw "-QuickPlayWorld is only supported on 26.x clients." }
     if (-not (Test-Path (Join-Path $RunDir "saves\$QuickPlayWorld\level.dat"))) {
@@ -162,7 +180,13 @@ Copy-Item -Force (Join-Path $templateRepo "gradlew"), (Join-Path $templateRepo "
 $buildTemplate = if ($isModernVersion) { "build.gradle" } else { "build.remap.gradle" }
 Copy-Item -Force (Join-Path $TemplateDir $buildTemplate) (Join-Path $ProjectDir "build.gradle")
 Copy-Item -Force (Join-Path $TemplateDir "settings.gradle") $ProjectDir
-(Get-Content -Raw (Join-Path $TemplateDir "gradle.properties")).Replace("@MINECRAFT_VERSION@", $MinecraftVersion) |
+if ($needsNewLoom) {
+    $wrapperProperties = Join-Path $ProjectDir "gradle\wrapper\gradle-wrapper.properties"
+    (Get-Content -Raw $wrapperProperties) -replace 'gradle-[\d.]+-bin\.zip', 'gradle-9.9.4-bin.zip' |
+        Set-Content -NoNewline -Encoding ascii $wrapperProperties
+}
+(Get-Content -Raw (Join-Path $TemplateDir "gradle.properties")).Replace("@MINECRAFT_VERSION@", $MinecraftVersion).
+    Replace("@LOOM_VERSION@", $loomVersion).Replace("@LOADER_VERSION@", $loaderVersion) |
     Set-Content -NoNewline -Encoding ascii (Join-Path $ProjectDir "gradle.properties")
 
 Stop-LeftoverGames
@@ -256,8 +280,10 @@ try {
         $crashReports = @(Get-ChildItem -Path $RunDir -Filter "hs_err_pid*.log" -ErrorAction SilentlyContinue)
         # Detach records its completion in the results file without the log lock, which a terminated thread may hold.
         $detachCompleted = [bool](Select-String -Path $ResultsPath -Pattern '"event":"detached"' -SimpleMatch -Quiet)
+        $aborted = [bool](Select-String -Path (Join-Path $ToolscreenDir "logs\latest.log") -Pattern "ABORT() CALLED" -SimpleMatch -Quiet -ErrorAction SilentlyContinue)
         $problem = if (-not $exited) { "The game did not exit within $ExitTimeoutSeconds s after a normal close." }
                    elseif ($crashReports.Count -gt 0) { "The JVM wrote a fatal error report on exit: $($crashReports[0].FullName)" }
+                   elseif ($aborted) { "Toolscreen called abort() on exit." }
                    else { "" }
         # Not a failure: if ExitProcess killed a thread while it held a critical section the detaching thread then
         # needs (the process heap, a CRT stream), Windows ends the process at once by design.
@@ -282,6 +308,7 @@ finally {
 # ---- Report ------------------------------------------------------------------------------------------
 
 $failed = 0
+$passedTests = @()
 if (Test-Path $ResultsPath) {
     foreach ($line in Get-Content $ResultsPath) {
         $entry = $line | ConvertFrom-Json
@@ -291,6 +318,7 @@ if (Test-Path $ResultsPath) {
                 $suffix = if ($entry.message) { " - $($entry.message)" } else { "" }
                 Write-Host ("{0,-5} {1} ({2} ms){3}" -f $entry.status.ToUpperInvariant(), $entry.name, $entry.durationMs, $suffix) -ForegroundColor $color
                 if ($entry.status -eq "fail") { $failed++ }
+                if ($entry.status -eq "pass") { $passedTests += $entry.name }
             }
             "done" { Write-Host "Passed $($entry.passed), failed $($entry.failed), skipped $($entry.skipped)" }
             "error" { Write-Host "Runner error: $($entry.message)" -ForegroundColor Red; $failed++ }
@@ -298,6 +326,12 @@ if (Test-Path $ResultsPath) {
     }
 } else {
     Write-Host "No results were written." -ForegroundColor Red
+}
+foreach ($name in ($RequiredTests -split "," | ForEach-Object { $_.Trim() } | Where-Object { $_ })) {
+    if ($passedTests -notcontains $name) {
+        Write-Host "Required test $name did not pass." -ForegroundColor Red
+        $failed++
+    }
 }
 Write-Host "Toolscreen log: $(Join-Path $ToolscreenDir 'logs\latest.log')"
 

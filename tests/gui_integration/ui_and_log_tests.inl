@@ -126,6 +126,11 @@ void RunSettingsSearchSubcategoryFilteringTest(TestRunMode runMode = TestRunMode
                                      "Expected the appearance title bar color section to remain visible for a matching appearance subsection query.");
     ExpectGuiInteractionRectPresence("config.section.appearance.sliders_scrollbars", false,
                                      "Expected unrelated appearance sections to be hidden for a title bar subsection query.");
+
+    Expect(!g_config.images.empty(), "Expected the default config to have an image.");
+    g_scrollToImageName = g_config.images.front().name;
+    for (int frame = 0; frame < 3; ++frame) { RenderInteractiveSettingsFrame(window); }
+    ExpectGuiInteractionRectPresence("images.reset", true, "Expected going to an image to end the search that hides it.");
 }
 
 void RunSettingsSearchSpecificOptionsTest(TestRunMode runMode = TestRunMode::Automated) {
@@ -159,6 +164,40 @@ void RunSettingsSearchSpecificOptionsTest(TestRunMode runMode = TestRunMode::Aut
                                      "Expected unrelated appearance sections to be hidden for the slider grab active option query.");
 }
 
+void RunSettingsFontPickerFollowsConfigTest(TestRunMode runMode = TestRunMode::Automated) {
+    DummyWindow window(kWindowWidth, kWindowHeight, runMode == TestRunMode::Visual);
+    if (!window.hasModernGL()) { std::cout << "SKIP (no GL 3.3+)" << std::endl; return; }
+    PrepareDefaultConfigForGui("settings_font_picker_follows_config", false);
+
+    bool editingCustom = false;
+    std::string customPath;
+    auto render = [&]() {
+        RenderSettingsFrame(window, tr("tabs.other").c_str());
+        GetGuiTestMainFontPickerState(editingCustom, customPath);
+    };
+    const std::string listedPath = g_config.fontPath;
+    render();
+    Expect(!editingCustom, "A font from the list should not open the custom path box.");
+    RequestGuiTestMainFontPickerCustom();
+    render();
+    Expect(editingCustom, "The custom path box should stay open while the font does not change.");
+
+    // What a profile switch does.
+    const std::filesystem::path fonts = std::filesystem::path(g_toolscreenPath) / "fonts";
+    for (const char* name : { "first.ttf", "second.ttf" }) {
+        std::filesystem::copy_file(fonts / "OpenSans-Regular.ttf", std::filesystem::path(g_toolscreenPath) / name);
+    }
+    g_config.fontPath = Narrow((std::filesystem::path(g_toolscreenPath) / "first.ttf").wstring());
+    render();
+    Expect(editingCustom && customPath == g_config.fontPath, "A font outside the list should show its path.");
+    g_config.fontPath = Narrow((std::filesystem::path(g_toolscreenPath) / "second.ttf").wstring());
+    render();
+    Expect(editingCustom && customPath == g_config.fontPath, "The box should not keep the path of the previous profile.");
+    g_config.fontPath = listedPath;
+    render();
+    Expect(!editingCustom && customPath.empty(), "Going back to a listed font should close the custom path box.");
+}
+
 void RunSettingsSearchResetOnCloseTest(TestRunMode runMode = TestRunMode::Automated) {
     DummyWindow window(kWindowWidth, kWindowHeight, runMode == TestRunMode::Visual);
     if (!window.hasModernGL()) { std::cout << "SKIP (no GL 3.3+)" << std::endl; return; }
@@ -185,6 +224,41 @@ void RunSettingsSearchResetOnCloseTest(TestRunMode runMode = TestRunMode::Automa
     RenderSettingsFrame(window, tr("tabs.appearance").c_str());
     ExpectGuiInteractionRectPresence("config.section.appearance.sliders_scrollbars", true,
                                      "Expected reopening the settings GUI after closing it to clear the config search filter.");
+}
+
+void RunSettingsCloseReleasesHeldKeysTest(TestRunMode runMode = TestRunMode::Automated) {
+    DummyWindow window(kWindowWidth, kWindowHeight, runMode == TestRunMode::Visual);
+    ResetGlobalTestState(PrepareCaseDirectory("settings_close_releases_held_keys"));
+    g_wasCursorVisible.store(true);
+
+    ImGuiContext* const previousContext = ImGui::GetCurrentContext();
+    ImGuiContext* const context = ImGui::CreateContext();
+    ImGui::SetCurrentContext(context);
+    ImGui::GetIO().BackendFlags |= ImGuiBackendFlags_RendererHasTextures;
+    ImGui::GetIO().DisplaySize = ImVec2(800.0f, 600.0f);
+    ImGui::GetIO().IniFilename = nullptr;
+    const auto isHeldNextFrame = [] {
+        ImGuiInputQueue_DrainToImGui();
+        ImGui::NewFrame();
+        const bool held = ImGui::IsKeyDown(ImGuiKey_A);
+        ImGui::EndFrame();
+        return held;
+    };
+
+    // The release goes to the game once the settings are closed.
+    (void)ImGuiInputQueue_EnqueueWin32Message(window.hwnd(), WM_KEYDOWN, 'A', 0x001E0001);
+    const bool heldWhileOpen = isHeldNextFrame();
+    g_imguiWantCaptureKeyboard.store(true);
+    g_imguiWantTextInput.store(true);
+    CloseSettingsGuiWindow();
+    const bool captureCleared = !g_imguiWantCaptureKeyboard.load() && !g_imguiWantTextInput.load();
+    const bool heldAfterReopening = isHeldNextFrame();
+    ImGui::DestroyContext(context);
+    ImGui::SetCurrentContext(previousContext);
+
+    Expect(heldWhileOpen, "Expected a key pressed in the settings to be held there.");
+    Expect(captureCleared, "Expected closed settings not to claim the keyboard.");
+    Expect(!heldAfterReopening, "Expected reopened settings not to remember the held key.");
 }
 
 void RunProfilerUnspecifiedBreakdownTest(TestRunMode runMode = TestRunMode::Automated) {
@@ -368,6 +442,7 @@ void RunSettingsKeyRepeatSystemRepeatHidesLocalControlsTest(TestRunMode runMode 
     const bool savedOriginalFilterKeysCaptured = g_originalFilterKeysCaptured.load(std::memory_order_acquire);
 
     g_originalFilterKeys = FILTERKEYS{ sizeof(FILTERKEYS) };
+    g_originalFilterKeys.dwFlags = FKF_FILTERKEYSON;
     g_originalFilterKeys.iDelayMSec = 275;
     g_originalFilterKeys.iRepeatMSec = 33;
     g_originalFilterKeysCaptured.store(true, std::memory_order_release);
@@ -388,6 +463,18 @@ void RunSettingsKeyRepeatSystemRepeatHidesLocalControlsTest(TestRunMode runMode 
         "Expected the system key repeat start delay slider to label Auto as System default.");
     Expect(GetKeyRepeatDelaySliderFormat(-1, ConfigDefaults::CONFIG_KEY_REPEAT_AUTO_DELAY_MS, true) == "System default",
         "Expected the system key repeat delay slider to label Auto as System default.");
+
+    g_originalFilterKeys.dwFlags = FKF_AVAILABLE;
+    g_originalFilterKeys.iDelayMSec = 1234;
+    g_originalFilterKeys.iRepeatMSec = 567;
+    Expect(GetEffectiveKeyRepeatTimings(startDelayMs, repeatDelayMs), "Expected key repeat timings to resolve while FilterKeys is off.");
+    Expect(startDelayMs != 1234 && repeatDelayMs != 567,
+        "Expected the unused timings of a turned-off FilterKeys not to be taken for the system default.");
+
+    g_config.keyRepeatLegacyAuto = true;
+    Expect(GetEffectiveKeyRepeatTimings(startDelayMs, repeatDelayMs), "Expected key repeat timings to resolve for an older config.");
+    Expect(startDelayMs == 1234 && repeatDelayMs == 567, "Expected a config of an older version to keep the timings that version used.");
+    g_config.keyRepeatLegacyAuto = false;
 
     g_config.keyRepeatDelay = 240;
     Expect(GetEffectiveKeyRepeatTimings(startDelayMs, repeatDelayMs), "Expected key repeat timings to resolve for a 1ms delay value.");
@@ -877,6 +964,46 @@ void RunProfileNameValidationTest(TestRunMode runMode = TestRunMode::Automated) 
     Expect(IsValidProfileName("PvP-Config"), "Name with hyphen should be valid.");
 }
 
+void RunProfileKeepsOldBehaviorTest(TestRunMode runMode = TestRunMode::Automated) {
+    (void)runMode;
+    ResetProfileTestState("profile_keeps_old_behavior");
+    ConfigFromToml(toml::parse(OlderVersionConfigToml()), g_config);
+    g_config.keyRepeatStartDelay = -1; // Switching profiles would apply this to Windows.
+    const std::set<std::string>& old = kOlderVersionConfigOldSettings;
+
+    Expect(CreateNewProfile("Created"), "CreateNewProfile should succeed.");
+    Expect(DuplicateProfile(kDefaultProfileName, "Copied"), "DuplicateProfile should succeed.");
+    ProfileSectionSelection noInputs;
+    noInputs.inputsMouse = noInputs.settings = false;
+    const float color[3] = { 0.5f, 0.5f, 0.5f };
+    SwitchProfile("Copied");
+    ExpectSettingsWithOldBehavior(g_config, old, "A copied profile");
+    // From now on this profile shares the sensitivity and the FPS limit with the others that do.
+    Expect(UpdateProfileMetadata("Copied", "Copied", color, noInputs), "UpdateProfileMetadata should succeed.");
+
+    SwitchProfile("Created");
+    ExpectSettingsWithOldBehavior(g_config, old, "A created profile");
+    g_config.mouseSensitivityExact = true;
+    g_config.fpsLimitOnVulkan = true;
+    g_config.modes[1].modeSensitivityExact = true;
+    std::set<std::string> created = old;
+    for (const std::string& name : { std::string("mouseSensitivity"), std::string("fpsLimit"), "mode " + g_config.modes[1].id }) {
+        created.erase(name);
+    }
+    ExpectSettingsWithOldBehavior(g_config, created, "Settings changed in the created profile");
+
+    SwitchProfile(kDefaultProfileName);
+    ExpectSettingsWithOldBehavior(g_config, old, "The default profile");
+    SwitchProfile("Created");
+    SaveAndReloadCurrentConfig();
+    ExpectSettingsWithOldBehavior(g_config, created, "The created profile after a restart");
+    SwitchProfile(kDefaultProfileName);
+    SwitchProfile("Copied");
+    ExpectSettingsWithOldBehavior(g_config, old, "A copied profile with shared inputs");
+    SaveAndReloadCurrentConfig();
+    ExpectSettingsWithOldBehavior(g_config, old, "The copied profile after a restart");
+}
+
 void RunProfileCreateDuplicateDeleteTest(TestRunMode runMode = TestRunMode::Automated) {
     (void)runMode;
     ResetProfileTestState("profile_create_dup_delete");
@@ -1173,6 +1300,19 @@ void RunProfileCaseInsensitiveCollisionTest(TestRunMode runMode = TestRunMode::A
     Expect(CreateNewProfile("Alpha"), "CreateNewProfile should allow a new unique profile.");
     Expect(!DuplicateProfile(kDefaultProfileName, "alpha"), "DuplicateProfile should reject case-insensitive destination collisions.");
     Expect(!RenameProfile(kDefaultProfileName, "ALPHA"), "RenameProfile should reject case-insensitive collisions with another profile.");
+
+    // Windows also ignores the case of accented letters, so these two names share one file.
+    const std::string upper = "\xC3\x89t\xC3\xA9";
+    const std::string lower = "\xC3\xA9t\xC3\xA9";
+    Expect(CreateNewProfile(upper), "CreateNewProfile should allow accented names.");
+    Expect(!CreateNewProfile(lower), "CreateNewProfile should reject an accented name that differs only by case.");
+    Expect(!RenameProfile("Alpha", lower), "RenameProfile should not replace a profile whose accented name differs only by case.");
+    SwitchProfile(upper);
+    Expect(RenameProfile(upper, lower), "A profile should be able to change the case of its own accented name.");
+    g_config.fpsLimit = 71;
+    SaveAndReloadCurrentConfig();
+    Expect(g_profilesConfig.profiles.size() == 3 && g_profilesConfig.activeProfile == lower, "The renamed profile should stay active.");
+    Expect(g_config.fpsLimit == 71, "The renamed profile should keep saving.");
 }
 
 void RunProfileRecoverMissingMetadataTest(TestRunMode runMode = TestRunMode::Automated) {
@@ -1286,6 +1426,513 @@ void RunProfileBackupFollowsRenameAndDeleteTest(TestRunMode runMode = TestRunMod
 
     DeleteProfile("After");
     Expect(!std::filesystem::exists(profilesDir / "After.toml.bak"), "Deleting a profile should remove its .bak.");
+
+    Expect(CreateNewProfile("Active"), "CreateNewProfile should create the profile to rename while it is active.");
+    SwitchProfile("Active");
+    for (const int fps : { 11, 12 }) {
+        g_config.fpsLimit = fps;
+        g_configIsDirty = true;
+        SaveConfigImmediate();
+    }
+    g_config.fpsLimit = 13;
+    ProfileSectionSelection sections;
+    sections.browserOverlays = false;
+    const float color[3] = { 0.25f, 0.5f, 0.75f };
+    Expect(UpdateProfileMetadata("Active", "Renamed", color, sections), "Renaming with other sections should succeed.");
+    Expect(LoadProfileConfigForTests("Renamed").fpsLimit == 13, "The renamed profile should hold the current settings.");
+    Config backup;
+    Expect(LoadConfigFromTomlFile((profilesDir / "Renamed.toml.bak").wstring(), backup), "The renamed profile's .bak should load.");
+    Expect(backup.fpsLimit == 12, "The .bak should be the version from before the rename, not an older one.");
+}
+
+HANDLE LockFileForTests(const std::filesystem::path& path) {
+    const HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    Expect(file != INVALID_HANDLE_VALUE, "The test should be able to lock " + path.string() + ".");
+    return file;
+}
+
+void RunProfileUnloadedFileKeptTest(TestRunMode runMode = TestRunMode::Automated) {
+    (void)runMode;
+    ResetProfileTestState("profile_unloaded_file_kept");
+    const std::filesystem::path profilesDir = GetProfilesDirectoryForTests();
+    const std::string typo = "fpsLimit = 77\nfontPath = \n";
+    auto breakProfile = [&](const std::string& name) {
+        std::filesystem::remove(profilesDir / (name + ".toml.bak"));
+        WriteRawBytesToDisk(profilesDir / (name + ".toml"), typo);
+        ClearConfigRecoveryNotices();
+        ReloadConfigFromDisk();
+        ExpectConfigLoadSucceeded("profile_unloaded_file_kept reload");
+        const std::vector<ConfigRecoveryNotice> notices = GetConfigRecoveryNotices();
+        Expect(notices.size() == 1 && notices[0].restoredFrom.empty() && notices[0].movedAsideAs.empty(),
+               "A profile that could not be loaded should be reported.");
+        Expect(ReadRawBytesFromDisk(profilesDir / (name + ".toml")) == typo, "Loading should leave the broken profile in place.");
+    };
+    auto expectCopies = [&](const std::string& name, size_t count) {
+        const std::vector<std::string> copies = FileNamesWithPrefix(profilesDir, name + ".toml.corrupt-");
+        Expect(copies.size() == count, "Expected " + std::to_string(count) + " copies of the broken profile " + name + ".");
+        for (const std::string& copy : copies) {
+            Expect(ReadRawBytesFromDisk(profilesDir / copy) == typo, "The copy should hold the original text.");
+        }
+    };
+    auto save = [](int fps) {
+        g_config.fpsLimit = fps;
+        g_configIsDirty = true;
+        SaveConfigImmediate();
+    };
+
+    breakProfile("Default");
+    const HANDLE locked = LockFileForTests(profilesDir / "Default.toml");
+    save(81);
+    CloseHandle(locked);
+    Expect(g_configIsDirty.load() && ReadRawBytesFromDisk(profilesDir / "Default.toml") == typo,
+           "Without a copy the broken profile should not be replaced.");
+    save(82);
+    save(83);
+    expectCopies("Default", 1);
+    ReloadConfigFromDisk();
+    Expect(g_config.fpsLimit == 83, "Edits made without the profile should be saved.");
+
+    // Switching away without an edit leaves the file for the user to fix.
+    Expect(CreateNewProfile("Other"), "CreateNewProfile should create the second profile.");
+    breakProfile("Default");
+    g_configIsDirty = false;
+    SwitchProfile("Other");
+    Expect(ReadRawBytesFromDisk(profilesDir / "Default.toml") == typo, "Switching without an edit should not replace the broken profile.");
+    expectCopies("Default", 1);
+
+    breakProfile("Other");
+    Expect(RenameProfile("Other", "Renamed"), "A profile that could not be loaded should still be renamable.");
+    save(84);
+    expectCopies("Renamed", 1);
+    Expect(LoadProfileConfigForTests("Renamed").fpsLimit == 84, "The renamed profile should be saved.");
+    ClearConfigRecoveryNotices();
+}
+
+void RunProfileDirectoryCannotBeCreatedTest(TestRunMode runMode = TestRunMode::Automated) {
+    (void)runMode;
+    ResetProfileTestState("profile_directory_cannot_be_created");
+    const std::filesystem::path profilesDir = GetProfilesDirectoryForTests();
+    std::filesystem::remove_all(profilesDir);
+    WriteRawBytesToDisk(profilesDir, "not a folder");
+
+    for (const int fps : { 71, 72 }) {
+        // The second round also has no profiles.toml.
+        if (fps == 72) { std::filesystem::remove(GetProfilesMetadataPathForTests()); }
+        g_profilesConfig = ProfilesConfig();
+        ReloadConfigFromDisk();
+        ExpectConfigLoadSucceeded("profile_directory_cannot_be_created");
+        g_config.fpsLimit = fps;
+        SaveAndReloadCurrentConfig();
+        ExpectConfigLoadSucceeded("profile_directory_cannot_be_created reload");
+        Expect(g_config.fpsLimit == fps, "Without a profiles folder the settings should be kept in config.toml.");
+        Expect(!CreateNewProfile("Other"), "Creating a profile without a profiles folder should fail.");
+    }
+
+    std::filesystem::remove(profilesDir);
+    ReloadConfigFromDisk();
+    Expect(g_config.fpsLimit == 72 && g_profilesConfig.profiles.size() == 1, "The settings should move to a profile once the folder works.");
+}
+
+void RunProfileSeedFromOldConfigMigratesOnceTest(TestRunMode runMode = TestRunMode::Automated) {
+    (void)runMode;
+    const std::filesystem::path root = PrepareCaseDirectory("profile_seed_from_old_config_migrates_once");
+    ResetGlobalTestState(root);
+    g_profilesConfig = ProfilesConfig();
+    std::filesystem::create_directories(root / "profiles");
+    WriteRawConfigTomlToDisk("configVersion = 4\ndefaultMode = \"Fullscreen\"\n[[windowOverlay]]\nname = \"Old\"\ncrop_top = 10\n");
+
+    for (int load = 0; load < 2; ++load) {
+        ReloadConfigFromDisk();
+        ExpectConfigLoadSucceeded("profile_seed_from_old_config_migrates_once");
+        Expect(FindWindowOverlayOrThrow("Old").crop_top == 20, "The old crop should be converted exactly once.");
+    }
+}
+
+void RunProfileActiveFileRemovedTest(TestRunMode runMode = TestRunMode::Automated) {
+    (void)runMode;
+    ResetProfileTestState("profile_active_file_removed");
+    Expect(CreateNewProfile("Second") && CreateNewProfile("Third"), "CreateNewProfile should create the other profiles.");
+
+    SwitchProfile("Second");
+    std::filesystem::remove(GetProfilesDirectoryForTests() / "Second.toml");
+    std::filesystem::remove(GetProfilesDirectoryForTests() / "Second.toml.bak");
+    ReloadConfigFromDisk();
+    Expect(g_profilesConfig.activeProfile == kDefaultProfileName, "Default should take over when the active profile's file is gone.");
+    g_config.fpsLimit = 71;
+    SaveAndReloadCurrentConfig();
+    Expect(g_config.fpsLimit == 71, "Edits should be saved after another profile took over.");
+    ExpectProfilesMetadataMatchesDisk({ kDefaultProfileName, "Third" }, "profile_active_file_removed");
+
+    SwitchProfile("Third");
+    std::erase_if(g_profilesConfig.profiles, [](const ProfileMetadata& pm) { return pm.name == "Third"; });
+    SaveProfilesConfig();
+    ReloadConfigFromDisk();
+    Expect(g_profilesConfig.activeProfile == "Third", "A profile with a file should stay active when profiles.toml does not list it.");
+}
+
+void RunProfileSaveFailureKeepsDirtyTest(TestRunMode runMode = TestRunMode::Automated) {
+    (void)runMode;
+    ResetProfileTestState("profile_save_failure_keeps_dirty");
+    g_config.fpsLimit = 71;
+    g_configIsDirty = true;
+    const HANDLE locked = LockFileForTests(GetProfilesDirectoryForTests() / "Default.toml");
+    SaveConfigImmediate();
+    CloseHandle(locked);
+    Expect(g_configIsDirty.load(), "A profile that could not be written should be saved again later.");
+    SaveConfigImmediate();
+    Expect(!g_configIsDirty.load() && LoadProfileConfigForTests(kDefaultProfileName).fpsLimit == 71, "The next save should write the profile.");
+}
+
+void RunProfileExitSaveIgnoresHeldLockTest(TestRunMode runMode = TestRunMode::Automated) {
+    (void)runMode;
+    ResetProfileTestState("profile_exit_save_ignores_held_lock");
+    std::atomic<bool> held{ false };
+    std::atomic<bool> release{ false };
+    std::thread holder([&]() {
+        const auto lock = LockProfilesForTest();
+        held = true;
+        // The time limit makes a save that waits for the lock fail instead of hanging.
+        for (int i = 0; i < 300 && !release; ++i) { std::this_thread::sleep_for(std::chrono::milliseconds(10)); }
+        held = false;
+    });
+    while (!held) { std::this_thread::yield(); }
+
+    g_config.fpsLimit = 71;
+    g_configIsDirty = true;
+    SaveConfigImmediate(true);
+    const bool savedWhileHeld = held.load();
+    release = true;
+    holder.join();
+    Expect(savedWhileHeld, "The exit save should not wait for a lock whose thread is gone.");
+    Expect(LoadProfileConfigForTests(kDefaultProfileName).fpsLimit == 71, "The exit save should still write the profile.");
+}
+
+void RunProfileSwitchWaitsForBackgroundSaveTest(TestRunMode runMode = TestRunMode::Automated) {
+    (void)runMode;
+    ResetProfileTestState("profile_switch_waits_for_background_save");
+    Expect(CreateNewProfile("Other"), "CreateNewProfile should create the second profile.");
+
+    std::atomic<bool> saveFinished{ false };
+    SetConfigSavingForTest(true);
+    std::thread save([&]() {
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        saveFinished = true;
+        // A failed background save marks the config as changed again.
+        g_configIsDirty = true;
+        SetConfigSavingForTest(false);
+    });
+    g_configIsDirty = false;
+    SwitchProfile("Other");
+    const bool waited = saveFinished.load();
+    save.join();
+    Expect(waited && g_profilesConfig.activeProfile == "Other", "Switching should wait for a running save.");
+    Expect(g_configIsDirty.load(), "Switching should not drop the retry of a failed save.");
+
+    g_config.fpsLimit = 71;
+    SetConfigSavingForTest(true);
+    SwitchProfile(kDefaultProfileName);
+    SetConfigSavingForTest(false);
+    Expect(g_profilesConfig.activeProfile == "Other" && g_config.fpsLimit == 71 && g_configIsDirty.load(),
+           "A switch that cannot wait any longer should leave the profile and its edits alone.");
+}
+
+void RunProfileSwitchAppliesRuntimeStateTest(TestRunMode runMode = TestRunMode::Automated) {
+    DummyWindow window(kWindowWidth, kWindowHeight, runMode == TestRunMode::Visual);
+    ResetProfileTestState("profile_switch_applies_runtime_state");
+    g_showGui = false;
+    g_config.keyRebinds.rebinds = { MakeEnabledRebind(VK_LCONTROL, 'Z') };
+    g_config.keyRebinds.enabled = true;
+    g_config.eyezoom.textFontSize = 37;
+    Expect(CreateNewProfile("Rebinds"), "CreateNewProfile should create the second profile.");
+    g_config.keyRebinds.enabled = false;
+    g_config.eyezoom.textFontSize = 21;
+    SetOverlayTextFontSize(21);
+    PublishConfigSnapshot();
+    g_tempSensitivityOverride.active = true;
+
+    ScopedRebindMessageCapture capture(window.hwnd());
+    auto pressControl = [&]() {
+        return HandleKeyRebinding(window.hwnd(), WM_KEYDOWN, VK_CONTROL, BuildTestKeyboardMessageLParam(VK_LCONTROL, true)).consumed;
+    };
+    auto countKeyUps = [&](WPARAM vk) {
+        return std::count_if(capture.messages.begin(), capture.messages.end(),
+                             [&](const CapturedWindowMessage& message) { return message.message == WM_KEYUP && message.wParam == vk; });
+    };
+
+    Expect(!pressControl(), "The key should reach the game while rebinds are off.");
+    SwitchProfile("Rebinds");
+    Expect(countKeyUps(VK_CONTROL) == 1, "Switching to a profile with rebinds should release the held source key.");
+    Expect(GetOverlayTextFontSize() == 37.0f, "Switching profiles should apply the EyeZoom text size.");
+    Expect(!g_tempSensitivityOverride.active, "Switching profiles should end the old profile's temporary sensitivity.");
+
+    Expect(pressControl(), "The key should be rebound in the new profile.");
+    capture.Clear();
+    SwitchProfile(kDefaultProfileName);
+    Expect(countKeyUps('Z') == 1, "Switching to a profile without rebinds should release the held output key.");
+}
+
+ProfileSectionSelection MakeMirrorsOnlySections() {
+    ProfileSectionSelection sections;
+    sections.modes = false;
+    sections.images = false;
+    sections.windowOverlays = false;
+    sections.browserOverlays = false;
+    sections.ninjabrainOverlay = false;
+    sections.hotkeys = false;
+    sections.inputsMouse = false;
+    sections.captureWindow = false;
+    sections.settings = false;
+    sections.appearance = false;
+    return sections;
+}
+
+const ProfileMetadata& FindProfileMetadataOrThrow(const std::string& name) {
+    for (const auto& pm : g_profilesConfig.profiles) {
+        if (pm.name == name) { return pm; }
+    }
+    throw std::runtime_error("Missing profile metadata for '" + name + "'.");
+}
+
+// Leaves Default active and "Partial" owning only its mirrors, with a shared fpsLimit of 123.
+void CreateMirrorsOnlyProfileForTests() {
+    g_config.fpsLimit = 123;
+    const float color[3] = { 0.25f, 0.5f, 0.75f };
+    Expect(CreateNewProfile("Partial"), "CreateNewProfile should create the partial profile.");
+    ProfileSectionSelection noSettings;
+    noSettings.settings = false;
+    Expect(UpdateProfileMetadata(kDefaultProfileName, kDefaultProfileName, color, noSettings),
+           "Default should be able to share its settings section.");
+    SwitchProfile("Partial");
+    Expect(UpdateProfileMetadata("Partial", "Partial", color, MakeMirrorsOnlySections()),
+           "UpdateProfileMetadata should narrow the partial profile.");
+    SwitchProfile(kDefaultProfileName);
+    g_configIsDirty = true;
+    SaveConfigImmediate();
+}
+
+void ExpectPartialProfileKeepsSharedSettings(const std::string& context) {
+    Expect(FindProfileMetadataOrThrow("Partial").sections == MakeMirrorsOnlySections(),
+           context + ": the partial profile should keep its section selection.");
+    SwitchProfile("Partial");
+    Expect(g_config.fpsLimit == 123, context + ": shared settings should not be replaced by the profile file's defaults.");
+    Expect(!g_config.modes.empty(), context + ": shared modes should not be replaced by the profile file's empty list.");
+}
+
+void RunProfileSectionsSurviveDroppedMetadataTest(TestRunMode runMode = TestRunMode::Automated) {
+    (void)runMode;
+    ResetProfileTestState("profile_sections_survive_dropped_metadata");
+    CreateMirrorsOnlyProfileForTests();
+
+    // Another instance rewrote profiles.toml without the partial profile.
+    std::erase_if(g_profilesConfig.profiles, [](const ProfileMetadata& pm) { return pm.name == "Partial"; });
+    SaveProfilesConfig();
+
+    ReloadConfigFromDisk();
+    ExpectConfigLoadSucceeded("profile_sections_survive_dropped_metadata reload");
+    ExpectPartialProfileKeepsSharedSettings("dropped metadata");
+}
+
+void RunProfileSectionsRecordedForOlderFilesTest(TestRunMode runMode = TestRunMode::Automated) {
+    (void)runMode;
+    ResetProfileTestState("profile_sections_recorded_for_older_files");
+    CreateMirrorsOnlyProfileForTests();
+
+    // Older versions wrote the profile file without its section list.
+    const std::filesystem::path profilePath = GetProfilesDirectoryForTests() / "Partial.toml";
+    Expect(SaveConfigToTomlFile(LoadProfileConfigForTests("Partial"), profilePath.wstring()),
+           "Rewriting the profile in the older format should succeed.");
+    ReloadConfigFromDisk();
+
+    std::erase_if(g_profilesConfig.profiles, [](const ProfileMetadata& pm) { return pm.name == "Partial"; });
+    SaveProfilesConfig();
+    ReloadConfigFromDisk();
+    ExpectPartialProfileKeepsSharedSettings("older profile file");
+}
+
+void RunProfileLockedMetadataKeptTest(TestRunMode runMode = TestRunMode::Automated) {
+    (void)runMode;
+    ResetProfileTestState("profile_locked_metadata_kept");
+    CreateMirrorsOnlyProfileForTests();
+    SwitchProfile("Partial");
+
+    auto readMetadata = []() {
+        std::ifstream in(GetProfilesMetadataPathForTests(), std::ios::binary);
+        return std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    };
+    const std::string before = readMetadata();
+
+    auto reloadWithLockedMetadata = [&]() {
+        // Readers are refused, but the file can still be replaced, so only Toolscreen's own check protects it.
+        const HANDLE locked = CreateFileW(GetProfilesMetadataPathForTests().c_str(), GENERIC_READ, FILE_SHARE_DELETE, nullptr,
+                                          OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        Expect(locked != INVALID_HANDLE_VALUE, "The test should be able to lock profiles.toml.");
+        ReloadConfigFromDisk();
+        CloseHandle(locked);
+        ExpectConfigLoadSucceeded("profile_locked_metadata_kept reload");
+    };
+    reloadWithLockedMetadata();
+
+    Expect(readMetadata() == before, "A profiles.toml that could not be read should not be overwritten.");
+    ExpectPartialProfileKeepsSharedSettings("locked metadata");
+    Expect(FindProfileMetadataOrThrow("Partial").color[2] == 0.75f,
+           "The next profile operation should pick up the colors from the now readable profiles.toml.");
+
+    // The first launch after an update: Default shares its settings, but only profiles.toml says so.
+    SwitchProfile(kDefaultProfileName);
+    ProfileSectionSelection noSettings;
+    noSettings.settings = false;
+    const std::filesystem::path defaultPath = GetProfilesDirectoryForTests() / (std::string(kDefaultProfileName) + ".toml");
+    auto launchOlderDefaultWithLockedMetadata = [&]() {
+        Expect(SaveConfigToTomlFile(LoadProfileConfigForTests(kDefaultProfileName), defaultPath.wstring()),
+               "Rewriting the profile in the older format should succeed.");
+        reloadWithLockedMetadata();
+        g_config.imageOverlaysHotkey = { VK_F8 };
+        g_configIsDirty = true;
+        SaveConfigImmediate();
+    };
+    auto expectDefaultSharesSettings = [&](const std::string& context) {
+        ReloadConfigFromDisk();
+        ExpectConfigLoadSucceeded(context);
+        Expect(FindProfileMetadataOrThrow(kDefaultProfileName).sections == noSettings,
+               context + ": a guessed section list should not replace the one in profiles.toml.");
+        Expect(g_config.fpsLimit == 123, context + ": Default should use the shared settings again.");
+        Expect(g_config.imageOverlaysHotkey == std::vector<DWORD>({ VK_F8 }), context + ": the edit should have been saved.");
+    };
+
+    launchOlderDefaultWithLockedMetadata();
+    expectDefaultSharesSettings("save after a locked launch");
+
+    launchOlderDefaultWithLockedMetadata();
+    const float color[3] = { 0.5f, 0.5f, 0.5f };
+    const ProfileSectionSelection shownSections = FindProfileMetadataOrThrow(kDefaultProfileName).sections;
+    Expect(UpdateProfileMetadata(kDefaultProfileName, kDefaultProfileName, color, shownSections),
+           "Changing the color of the active profile should succeed.");
+    expectDefaultSharesSettings("color change after a locked launch");
+
+    launchOlderDefaultWithLockedMetadata();
+    Expect(DuplicateProfile(kDefaultProfileName, "Copy"), "Duplicating the active profile should succeed.");
+    Expect(FindProfileMetadataOrThrow("Copy").sections == noSettings, "A copy should own the sections profiles.toml lists.");
+    ExpectPartialProfileKeepsSharedSettings("switch after a locked launch");
+    SwitchProfile(kDefaultProfileName);
+    expectDefaultSharesSettings("switch after a locked launch");
+}
+
+void RunProfileOtherInstanceMetadataMergedTest(TestRunMode runMode = TestRunMode::Automated) {
+    (void)runMode;
+    ResetProfileTestState("profile_other_instance_metadata_merged");
+    Expect(CreateNewProfile("Second"), "CreateNewProfile should create the second profile.");
+    Expect(CreateNewProfile("Removed"), "CreateNewProfile should create the profile to remove.");
+    const ProfilesConfig staleInstance = g_profilesConfig;
+
+    const float color[3] = { 0.25f, 0.5f, 0.75f };
+    Expect(CreateNewProfile("FromOther"), "The other instance should create its profile.");
+    Expect(UpdateProfileMetadata("FromOther", "FromOther", color, ProfileSectionSelection{}), "The other instance should set a color.");
+    DeleteProfile("Removed");
+
+    g_profilesConfig = staleInstance;
+    SwitchProfile("Second");
+
+    ExpectProfilesMetadataMatchesDisk({ kDefaultProfileName, "Second", "FromOther" }, "profile-other-instance-metadata-merged");
+    Expect(FindProfileMetadataOrThrow("FromOther").color[2] == color[2], "The other instance's profile should keep its color.");
+    Expect(g_profilesConfig.activeProfile == "Second", "The switch itself should still be saved.");
+}
+
+void RunProfileSwitchKeepsSharedHotkeyTargetsTest(TestRunMode runMode = TestRunMode::Automated) {
+    DummyWindow window(kWindowWidth, kWindowHeight, runMode == TestRunMode::Visual);
+    ResetProfileTestState("profile_switch_keeps_shared_hotkey_targets");
+
+    ModeConfig foo;
+    foo.id = "Foo";
+    foo.width = foo.manualWidth = 640;
+    foo.height = foo.manualHeight = 480;
+    g_config.modes.push_back(foo);
+    HotkeyConfig fooHotkey;
+    fooHotkey.keys = { VK_F9 };
+    fooHotkey.mainMode = "Foo";
+    fooHotkey.secondaryMode = "Foo";
+    fooHotkey.altSecondaryModes = { { { VK_F10 }, "Foo" } };
+    fooHotkey.triggerOnHold = true;
+    fooHotkey.debounce = 0;
+    g_config.hotkeys = { fooHotkey };
+
+    const float color[3] = { kDefaultProfileColor[0], kDefaultProfileColor[1], kDefaultProfileColor[2] };
+    ProfileSectionSelection sharedHotkeys;
+    sharedHotkeys.hotkeys = false;
+    ProfileSectionSelection sharedModesAndHotkeys = sharedHotkeys;
+    sharedModesAndHotkeys.modes = false;
+    Expect(UpdateProfileMetadata(kDefaultProfileName, kDefaultProfileName, color, sharedHotkeys), "Default should share its hotkeys.");
+
+    auto expectFooKept = [](const std::string& context) {
+        Expect(g_config.hotkeys.size() == 1 && g_config.hotkeys[0].mainMode == "Foo" && g_config.hotkeys[0].secondaryMode == "Foo" &&
+                   g_config.hotkeys[0].altSecondaryModes.size() == 1,
+               context + ": the shared hotkey should keep its targets.");
+    };
+
+    Expect(CreateNewProfile("NoFoo"), "CreateNewProfile should create the profile without the mode.");
+    SwitchProfile("NoFoo");
+    Expect(UpdateProfileMetadata("NoFoo", "NoFoo", color, sharedHotkeys), "NoFoo should share its hotkeys.");
+    std::erase_if(g_config.modes, [](const ModeConfig& mode) { return mode.id == "Foo"; });
+    SwitchProfile(kDefaultProfileName);
+    SwitchProfile("NoFoo");
+    expectFooKept("switch away");
+
+    const auto snapshot = GetConfigSnapshot();
+    Expect(snapshot && snapshot->hotkeys.size() == 1 && snapshot->hotkeys[0].secondaryMode.empty() &&
+               snapshot->hotkeys[0].altSecondaryModes.empty(),
+           "Readers should not see a hotkey target the active profile does not have.");
+    const std::string modeBefore = GetPublishedCurrentModeId();
+    Expect(!SwitchToMode("Foo", "test") && GetPublishedCurrentModeId() == modeBefore,
+           "Switching to a mode the active profile does not have should do nothing.");
+
+    InputPlayer input(window.hwnd());
+    auto holdFooHotkeyInThin = [&](const std::string& context, const char* modeWhileHeld, const char* modeAfterwards) {
+        g_showGui.store(false, std::memory_order_release);
+        Expect(SwitchToMode("Thin", "test", true), context + ": Thin should be available.");
+        input.Down(VK_F9);
+        Expect(GetPublishedCurrentModeId() == modeWhileHeld, context + ": holding the shared hotkey should give " + modeWhileHeld + ".");
+        input.Up(VK_F9);
+        Expect(GetPublishedCurrentModeId() == modeAfterwards, context + ": releasing it should give " + modeAfterwards + ".");
+    };
+    holdFooHotkeyInThin("missing mode", "Thin", "Thin");
+
+    g_configIsDirty = true;
+    SaveConfigImmediate();
+    ReloadConfigFromDisk();
+    ExpectConfigLoadSucceeded("profile_switch_keeps_shared_hotkey_targets reload");
+    expectFooKept("launch");
+    Expect(!g_configIsDirty.load(), "Launching without the mode should not queue a save.");
+
+    // The same loss happened when the active profile shares its modes as well.
+    Expect(UpdateProfileMetadata("NoFoo", "NoFoo", color, sharedModesAndHotkeys), "NoFoo should share its modes too.");
+    SwitchProfile(kDefaultProfileName);
+    SwitchProfile("NoFoo");
+    expectFooKept("shared modes");
+
+    SwitchProfile(kDefaultProfileName);
+    expectFooKept("switch back");
+    Expect(GetHotkeySecondaryMode(0) == "Foo", "The hotkey should work again after switching back.");
+    holdFooHotkeyInThin("switch back", "Foo", "Fullscreen");
+}
+
+void RunProfileSwitchRequestsGameResizeTest(TestRunMode runMode = TestRunMode::Automated) {
+    (void)runMode;
+    DummyWindow window(kWindowWidth, kWindowHeight, false);
+    ResetProfileTestState("profile_switch_requests_game_resize");
+
+    Expect(CreateNewProfile("Smaller"), "CreateNewProfile should create the second profile.");
+    Expect(SaveProfileSnapshot("Smaller", MakeSingleModeProfileSnapshot("Fullscreen", 1111, 777)),
+           "Saving the profile with another Fullscreen size should succeed.");
+    PublishCurrentModeForTests("Fullscreen");
+    RememberRequestedWindowClientResize(321, 654);
+
+    SwitchProfile("Smaller");
+
+    int requestedW = 0;
+    int requestedH = 0;
+    int previousW = 0;
+    int previousH = 0;
+    Expect(GetRecentRequestedWindowClientResizes(requestedW, requestedH, previousW, previousH) && requestedW == 1111 && requestedH == 777,
+           "Switching profiles should ask the game to render at the new mode's size.");
 }
 
 void RunProfileAsyncSaveSkipDeletedProfileTest(TestRunMode runMode = TestRunMode::Automated) {
@@ -1402,6 +2049,38 @@ void RunProfileSwitchNinjabrainAsyncRestartTest(TestRunMode runMode = TestRunMod
     StopNinjabrainClientAsync();
     std::this_thread::sleep_for(std::chrono::milliseconds(6500));
     StopNinjabrainClient();
+}
+
+void RunNinjabrainOfflineKeepsDataStaleTest(TestRunMode runMode = TestRunMode::Automated) {
+    (void)runMode;
+    ResetProfileTestState("ninjabrain_offline_keeps_data_stale");
+
+    g_config.ninjabrainOverlay.enabled = true;
+    g_config.ninjabrainOverlay.apiBaseUrl = "http://127.0.0.1:60000";
+    PublishGuiConfigSnapshot();
+    StartNinjabrainClient();
+
+    NinjabrainData oldData;
+    oldData.validPrediction = true;
+    oldData.resultType = "TRIANGULATION";
+    oldData.lastUpdateTime = std::chrono::steady_clock::now() - std::chrono::seconds(30);
+    PublishNinjabrainData(oldData);
+
+    // The failed connection clears the old result.
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
+    while (GetNinjabrainDataSnapshot()->validPrediction && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    const auto snapshot = GetNinjabrainDataSnapshot();
+
+    g_config.ninjabrainOverlay.enabled = false;
+    PublishGuiConfigSnapshot();
+    StopNinjabrainClient();
+    PublishNinjabrainData(NinjabrainData{});
+
+    Expect(!snapshot->validPrediction, "A failed Ninjabrain connection should clear the old result.");
+    Expect(snapshot->lastUpdateTime == oldData.lastUpdateTime,
+           "A failed Ninjabrain connection should not count as new data for hide-if-stale.");
 }
 
 void RunProfileSwitchInvalidDefaultModeFallbackTest(TestRunMode runMode = TestRunMode::Automated) {
@@ -1894,6 +2573,139 @@ void RunLogArchiveCollisionHandlingTest(TestRunMode runMode = TestRunMode::Autom
            "Expected a new active claim to still reuse latest.log after archiving stale files.");
 }
 
+// Reads the gzip files that CompressFileToGzip writes: one block with fixed Huffman codes.
+std::string ReadFixedHuffmanGzip(const std::filesystem::path& path) {
+    const std::string file = ReadTextFileUtf8(path);
+    Expect(file.size() > 18, "Expected a gzip file.");
+    size_t bitPosition = 10 * 8;
+    const auto readBit = [&]() {
+        Expect(bitPosition / 8 < file.size(), "The gzip data ended early.");
+        const int bit = (static_cast<unsigned char>(file[bitPosition / 8]) >> (bitPosition % 8)) & 1;
+        bitPosition++;
+        return bit;
+    };
+    const auto readBits = [&](int count) {
+        int value = 0;
+        for (int i = 0; i < count; ++i) value |= readBit() << i;
+        return value;
+    };
+    const auto readCode = [&](int count, int value = 0) {
+        for (int i = 0; i < count; ++i) value = (value << 1) | readBit();
+        return value;
+    };
+    Expect(readBits(3) == 3, "Expected a single block with fixed Huffman codes.");
+
+    std::string text;
+    while (true) {
+        int symbol = readCode(7);
+        if (symbol < 24) {
+            symbol += 256;
+        } else {
+            symbol = readCode(1, symbol);
+            if (symbol < 0xC0) symbol -= 0x30;
+            else if (symbol < 0xC8) symbol += 280 - 0xC0;
+            else symbol = readCode(1, symbol) - 0x190 + 144;
+        }
+        if (symbol == 256) break;
+        if (symbol < 256) {
+            text.push_back(static_cast<char>(symbol));
+            continue;
+        }
+        int length = symbol - 254;
+        if (symbol == 285) {
+            length = 258;
+        } else if (symbol >= 265) {
+            const int extraBits = (symbol - 261) / 4;
+            length = ((4 + (symbol - 261) % 4) << extraBits) + 3;
+            length += readBits(extraBits);
+        }
+        int distance = readCode(5);
+        if (distance >= 4) {
+            const int extraBits = distance / 2 - 1;
+            distance = (2 + distance % 2) << extraBits;
+            distance += readBits(extraBits);
+        }
+        distance++;
+        Expect(static_cast<size_t>(distance) <= text.size(), "A match points before the start of the text.");
+        for (int i = 0; i < length; ++i) text.push_back(text[text.size() - distance]);
+    }
+    return text;
+}
+
+void RunLogCompressionRoundtripTest(TestRunMode runMode = TestRunMode::Automated) {
+    (void)runMode;
+    const std::filesystem::path root = PrepareCaseDirectory("log_compression_roundtrip");
+    std::string log;
+    unsigned random = 1;
+    for (int line = 0; log.size() < 4 * 1024 * 1024; ++line) {
+        random = random * 1103515245u + 12345u;
+        log += "[12:34:" + std::to_string(line % 60) + "] [HOTKEY] key " + std::to_string(random >> 16) + " state " +
+               std::to_string(line) + " mode Fullscreen\n";
+    }
+    log += std::string(1000, 'a') + std::string("\x00\xFF\x90", 3);
+
+    for (const std::string& text : { log, std::string("ab"), std::string("abcabcabc"), std::string(70000, 'x') }) {
+        WriteTextFileUtf8(root / "test.log", text);
+        const auto start = std::chrono::steady_clock::now();
+        Expect(CompressFileToGzip((root / "test.log").wstring(), (root / "test.log.gz").wstring()), "The log should be compressed.");
+        const auto elapsed = std::chrono::steady_clock::now() - start;
+        Expect(ReadFixedHuffmanGzip(root / "test.log.gz") == text, "The compressed log should contain the same text.");
+        Expect(elapsed < std::chrono::seconds(3), "Compressing a log should not take seconds.");
+    }
+    WriteTextFileUtf8(root / "test.log", log);
+    CompressFileToGzip((root / "test.log").wstring(), (root / "test.log.gz").wstring());
+    Expect(std::filesystem::file_size(root / "test.log.gz") * 3 < log.size(), "The compressed log should be much smaller.");
+}
+
+void RunLogConcurrentFlushKeepsLinesTest(TestRunMode runMode = TestRunMode::Automated) {
+    (void)runMode;
+    const std::filesystem::path root = PrepareCaseDirectory("log_concurrent_flush_keeps_lines");
+    ResetGlobalTestState(root);
+    FlushLogs();
+    {
+        std::lock_guard<std::mutex> lock(g_logFileMutex);
+        logFile.close();
+        logFile.clear();
+        logFile.open(root / "flush.log", std::ios::binary | std::ios::trunc);
+    }
+    // Drop what earlier code logged before this file was open.
+    FlushLogs();
+
+    constexpr int kLines = 6000;
+    std::atomic<bool> stop{ false };
+    std::vector<std::thread> flushers;
+    for (int i = 0; i < 4; ++i) {
+        flushers.emplace_back([&]() {
+            while (!stop.load()) { FlushLogs(); }
+        });
+    }
+    for (int i = 0; i < kLines; ++i) { Log("line <" + std::to_string(i) + ">"); }
+    stop.store(true);
+    for (std::thread& flusher : flushers) { flusher.join(); }
+    FlushLogs();
+    {
+        std::lock_guard<std::mutex> lock(g_logFileMutex);
+        logFile.close();
+    }
+
+    const std::string text = ReadTextFileUtf8(root / "flush.log");
+    int expected = 0;
+    for (size_t position = text.find("line <"); position != std::string::npos; position = text.find("line <", position + 1)) {
+        const int line = std::stoi(text.substr(position + 6));
+        Expect(line == expected, "Expected log line " + std::to_string(expected) + " but found line " + std::to_string(line) + ".");
+        expected++;
+    }
+    Expect(expected == kLines, "Every log line should be written, but only " + std::to_string(expected) + " were.");
+}
+
+void RunLogWindowsErrorTextTest(TestRunMode runMode = TestRunMode::Automated) {
+    (void)runMode;
+    const std::string text = WindowsErrorText(ERROR_FILE_NOT_FOUND);
+    Expect(!text.empty() && text.find_first_of("\r\n") == std::string::npos, "Expected the Windows message on one line.");
+    Expect(WideToUtf8(Utf8ToWide(text)) == text, "Expected the Windows message as UTF-8.");
+    Expect(WindowsErrorText(0xDEADBEEF).empty(), "Unknown errors have no message.");
+}
+
 void RunLogReleasedSlotReuseTest(TestRunMode runMode = TestRunMode::Automated) {
     (void)runMode;
     ProcessQueuedArchivedLogCompressions();
@@ -1928,6 +2740,67 @@ void RunLogReleasedSlotReuseTest(TestRunMode runMode = TestRunMode::Automated) {
            "Expected the other active instance to retain its owner file.");
     Expect(!ContainsFileName(fileNames, "latest-2.log.owner"),
            "Expected slot reuse to avoid allocating a higher-numbered latest log unnecessarily.");
+}
+
+void RunImageLoadOutdatedDecodeDroppedTest(TestRunMode runMode = TestRunMode::Automated) {
+    (void)runMode;
+    const std::filesystem::path root = PrepareCaseDirectory("image_load_outdated_decode_dropped");
+    ResetGlobalTestState(root);
+    WriteSolidBmpFixtureToDisk(root, "old.bmp", 8, 8, 255, 0, 0);
+    WriteSolidBmpFixtureToDisk(root, "new.bmp", 16, 16, 0, 255, 0);
+    const std::string oldBytes = ReadRawBytesFromDisk(root / "old.bmp");
+    constexpr auto kType = DecodedImageData::UserImage;
+
+    // A pipe gives a decode that waits until the test sends the picture.
+    const std::string pipePath = "\\\\.\\pipe\\toolscreen-test-" + std::to_string(GetCurrentProcessId()) + ".bmp";
+    auto startSlowLoad = [&]() {
+        const HANDLE pipe = CreateNamedPipeW(Utf8ToWide(pipePath).c_str(), PIPE_ACCESS_OUTBOUND, PIPE_TYPE_BYTE | PIPE_WAIT, 1, 65536, 0, 0, nullptr);
+        Expect(pipe != INVALID_HANDLE_VALUE, "The test should be able to create its pipe.");
+        LoadImageAsync(kType, "picture", pipePath, g_toolscreenPath);
+        Expect(ConnectNamedPipe(pipe, nullptr) || GetLastError() == ERROR_PIPE_CONNECTED, "The slow load should open the pipe.");
+        return pipe;
+    };
+    auto finishSlowLoad = [&](HANDLE pipe) {
+        DWORD written = 0;
+        Expect(WriteFile(pipe, oldBytes.data(), static_cast<DWORD>(oldBytes.size()), &written, nullptr) == TRUE, "Sending the picture should work.");
+        FlushFileBuffers(pipe);
+        CloseHandle(pipe);
+    };
+    auto queuedWidths = []() {
+        std::lock_guard<std::mutex> lock(g_decodedImagesMutex);
+        std::vector<int> widths;
+        for (const auto& decoded : g_decodedImagesQueue) { widths.push_back(decoded.width); }
+        return widths;
+    };
+    auto waitForWidths = [&](const std::vector<int>& expected) {
+        for (int i = 0; i < 200 && queuedWidths() != expected; ++i) { std::this_thread::sleep_for(std::chrono::milliseconds(10)); }
+        return queuedWidths() == expected;
+    };
+    auto staysAt = [&](const std::vector<int>& expected) {
+        for (int i = 0; i < 50 && queuedWidths() == expected; ++i) { std::this_thread::sleep_for(std::chrono::milliseconds(10)); }
+        return queuedWidths() == expected;
+    };
+
+    HANDLE pipe = startSlowLoad();
+    LoadImageAsync(kType, "picture", "new.bmp", g_toolscreenPath);
+    Expect(waitForWidths({ 16 }), "The newer picture should be decoded first.");
+    finishSlowLoad(pipe);
+    Expect(staysAt({ 16 }), "A slow older decode should not replace the newer picture.");
+
+    pipe = startSlowLoad();
+    CancelImageLoad(kType, "picture");
+    finishSlowLoad(pipe);
+    Expect(staysAt({}), "Removing an image should drop its queued and running loads.");
+
+    pipe = startSlowLoad();
+    CancelAllImageLoads();
+    finishSlowLoad(pipe);
+    Expect(staysAt({}), "Cancelling all loads should drop the running one.");
+
+    pipe = startSlowLoad();
+    finishSlowLoad(pipe);
+    Expect(waitForWidths({ 8 }), "A load started after a cancel should be delivered.");
+    CancelAllImageLoads();
 }
 
 void RunProfilerExitedThreadLifetimeTest(TestRunMode runMode = TestRunMode::Automated) {
@@ -1983,6 +2856,47 @@ void RunNinjabrainExtremePredictionPayloadTest(TestRunMode runMode = TestRunMode
            "Expected huge angles to normalize to a finite value without an unbounded loop.");
 }
 
+void RunNinjabrainKeepsNewestThrowsTest(TestRunMode runMode = TestRunMode::Automated) {
+    (void)runMode;
+    const auto payload = [](int throwCount) {
+        std::string throws;
+        for (int i = 1; i <= throwCount; ++i) {
+            throws += std::string(i > 1 ? "," : "") + R"({"angle":)" + std::to_string(i) + R"(.0,"angleWithoutCorrection":)" +
+                      std::to_string(i) + R"(.0,"correction":0.1,"type":"NORMAL"})";
+        }
+        return R"({"resultType":"TRIANGULATION","eyeThrows":[)" + throws + R"(],"predictions":[]})";
+    };
+
+    NinjabrainData data;
+    ApplyNinjabrainStrongholdEvent(payload(static_cast<int>(kNinjabrainThrowLimit) + 2), data, {});
+    Expect(data.eyeCount == static_cast<int>(kNinjabrainThrowLimit), "Expected as many throws as fit.");
+    ExpectFloatNear(static_cast<float>(data.lastAngle), static_cast<float>(kNinjabrainThrowLimit + 2), "Expected the angle of the newest throw.");
+    ExpectFloatNear(static_cast<float>(data.throws[0].angle), 3.0f, "Expected the oldest throws to be left out.");
+
+    // A throw past the limit is a new throw, so the adjustments of the one before it no longer count.
+    data.correctionIncrements151 = 3;
+    ApplyNinjabrainStrongholdEvent(payload(static_cast<int>(kNinjabrainThrowLimit) + 3), data, {});
+    Expect(data.correctionIncrements151 == 0, "Expected a new throw to start without adjustments.");
+}
+
+void RunNinjabrainInvalidAddressReportsOfflineTest(TestRunMode runMode = TestRunMode::Automated) {
+    (void)runMode;
+    ResetGlobalTestState(PrepareCaseDirectory("ninjabrain_invalid_address_reports_offline"));
+    for (const char* address : { "https://127.0.0.1:60000", "http://127.0.0.1:99999", "ftp://x" }) {
+        std::atomic<int> disconnects{ 0 };
+        NinjabrainApiSessionCallbacks callbacks;
+        callbacks.onStrongholdDisconnect = [&](const std::string&) { ++disconnects; };
+        {
+            NinjabrainApiSession session(address, callbacks);
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+            while (disconnects.load() == 0 && std::chrono::steady_clock::now() < deadline) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            }
+        }
+        Expect(disconnects.load() > 0, std::string("Expected an address that cannot work to be reported as offline: ") + address);
+    }
+}
+
 void RunValidateImageFileNonAsciiPathTest(TestRunMode runMode = TestRunMode::Automated) {
     (void)runMode;
 
@@ -2008,4 +2922,1160 @@ void RunValidateImageFileNonAsciiPathTest(TestRunMode runMode = TestRunMode::Aut
 
     const std::string result = ValidateImageFile(WideToUtf8(imagePath.wstring()), L"");
     Expect(result.empty(), "Expected ValidateImageFile to accept a PNG under a non-ASCII directory, got: " + result);
+}
+
+void RunValidateImageFileMissingShareTest(TestRunMode runMode = TestRunMode::Automated) {
+    (void)runMode;
+    const std::string result = ValidateImageFile("\\\\localhost\\toolscreen_missing_share\\image.png", L"");
+    Expect(result == "File does not exist", "Expected a path on a missing share to be reported as missing, got: " + result);
+}
+
+void RunUploadRedactsBrowserOverlaysTest(TestRunMode runMode = TestRunMode::Automated) {
+    (void)runMode;
+
+    const std::pair<const char*, const char*> urls[] = {
+        { "https://alerts.example.com/box/abc123?key=abc123#abc123", "https://alerts.example.com/<redacted>" },
+        { "https://user:abc123@alerts.example.com:8080?key=abc123", "https://alerts.example.com:8080/<redacted>" },
+        { "https://example.com", "https://example.com" },
+        { "file:///C:/widgets/abc123.html", "file:///<redacted>" },
+        { "alerts.example.com/abc123", "<redacted>" },
+        { "data:text/html,abc123", "<redacted>" },
+        { "", "" },
+    };
+
+    Config config;
+    for (const auto& [url, expected] : urls) {
+        BrowserOverlayConfig overlay;
+        overlay.url = url;
+        config.browserOverlays.push_back(overlay);
+    }
+    config.browserOverlays.front().customCss = "body { background: url(https://example.com/abc123); }";
+
+    RedactBrowserOverlaySecrets(config);
+
+    for (size_t i = 0; i < std::size(urls); ++i) {
+        Expect(config.browserOverlays[i].url == urls[i].second,
+               std::string("Unexpected redaction of ") + urls[i].first + ": " + config.browserOverlays[i].url);
+    }
+    std::string toml;
+    Expect(SerializeConfigToTomlString(config, toml), "Expected the redacted config to serialize.");
+    Expect(toml.find("abc123") == std::string::npos, "Expected no part of a browser overlay secret in the uploaded config.");
+
+    const std::string response = RedactMclogsResponse(R"({"success":true,"url":"https://mclo.gs/x","token":"abc123"})");
+    Expect(response.find("abc123") == std::string::npos && response.find("https://mclo.gs/x") != std::string::npos,
+           "Expected the logged upload answer to keep the link and drop the delete token, got: " + response);
+    Expect(RedactMclogsResponse(R"({"token":"abc123)").find("abc123") == std::string::npos,
+           "Expected no token from an upload answer that was cut off.");
+    Expect(RedactMclogsResponse("Bad gateway") == "Bad gateway", "Expected other answers to be logged as they are.");
+}
+
+void RunUploadTrimsLogMiddleTest(TestRunMode runMode = TestRunMode::Automated) {
+    (void)runMode;
+    std::string log;
+    for (int i = 1; i <= 1000; ++i) { log += "line " + std::to_string(i) + "\n"; }
+    Expect(TrimLogMiddle(log, 1001, log.size()) == log, "Expected a log within the limits to stay whole.");
+
+    for (const auto& [maxLines, maxBytes] : { std::pair<size_t, size_t>{ 100, log.size() }, std::pair<size_t, size_t>{ 1000, 2000 } }) {
+        const std::string trimmed = TrimLogMiddle(log, maxLines, maxBytes);
+        Expect(static_cast<size_t>(std::count(trimmed.begin(), trimmed.end(), '\n')) <= maxLines && trimmed.size() <= maxBytes,
+               "Expected the trimmed log to fit the limits.");
+        Expect(trimmed.starts_with("line 1\n") && trimmed.ends_with("\nline 1000\n"), "Expected both ends of the log to be kept.");
+        Expect(trimmed.find("line 950\n") != std::string::npos && trimmed.find("line 500\n") == std::string::npos &&
+                   trimmed.find(" lines removed ...]\n") != std::string::npos,
+               "Expected lines to be removed from the middle.");
+    }
+    Expect(TrimLogMiddle(std::string(5000, 'x'), 10, 1000).size() <= 1000, "Expected one very long line to fit the limits.");
+}
+
+void RunBrowserOverlayHelpersTest(TestRunMode runMode = TestRunMode::Automated) {
+    (void)runMode;
+    const std::pair<const char*, const char*> urls[] = {
+        { "twitch.tv/name", "https://twitch.tv/name" },
+        { "example.com", "https://example.com" },
+        { "127.0.0.1:8080/chat", "http://127.0.0.1:8080/chat" },
+        { "localhost/chat", "http://localhost/chat" },
+        { "https://example.com", "" },
+        { "about:blank", "" },
+        { "C:\\overlay.html", "" },
+        { "C:/overlay.html", "" },
+        { "h", "" },
+        { "", "" },
+    };
+    for (const auto& [url, expected] : urls) {
+        const std::string actual = GetBrowserOverlayRetryUrl(url);
+        Expect(actual == expected, std::string("Wrong address to retry for \"") + url + "\": " + actual);
+    }
+
+    Expect(ShouldReloadBrowserOverlay(true, 0, 0) && ShouldReloadBrowserOverlay(true, 60000, 10),
+           "A requested reload should not wait for the reload interval.");
+    Expect(!ShouldReloadBrowserOverlay(false, 0, 1000000), "Without a reload interval nothing should reload by itself.");
+    Expect(!ShouldReloadBrowserOverlay(false, 60000, 59999) && ShouldReloadBrowserOverlay(false, 60000, 60000),
+           "The reload interval should reload the page when it has passed.");
+
+    // Every overlay always has a new frame, as when the pages change faster than frames can be decoded.
+    std::map<std::string, int> pending{ { "a", 0 }, { "b", 0 }, { "c", 0 } };
+    std::string served, order;
+    for (int i = 0; i < 6; ++i) {
+        const auto next = NextBrowserOverlayInTurn(pending, served);
+        served = next->first;
+        order += served;
+    }
+    Expect(order == "abcabc", "Every browser overlay should get its turn, got: " + order);
+    pending.erase("c");
+    Expect(NextBrowserOverlayInTurn(pending, "c")->first == "a", "A removed overlay should not end the turns.");
+}
+
+void RunCustomCursorNamesTest(TestRunMode runMode = TestRunMode::Automated) {
+    (void)runMode;
+    const std::filesystem::path root = PrepareCaseDirectory("custom_cursor_names");
+    ResetGlobalTestState(root);
+    // The game's folder comes first in the search for the Toolscreen folder.
+    const std::filesystem::path cursorsPath = root / "toolscreen" / "cursors";
+    std::filesystem::create_directories(cursorsPath);
+    const std::vector<std::wstring> names = { L"Caf\u00E9", L"\u8981\u585E", L"zz plain" };
+    for (const std::wstring& name : names) { WriteTestCursorFile(cursorsPath / (name + L".CUR")); }
+    const std::filesystem::path previousDirectory = std::filesystem::current_path();
+    std::filesystem::current_path(root);
+    CursorTextures::RefreshCursorDefinitions();
+    const std::vector<std::string> available = CursorTextures::GetAvailableCursorNames();
+
+    std::vector<std::string> missing;
+    for (const std::wstring& name : names) {
+        std::wstring path;
+        UINT loadType = 0;
+        const std::string utf8 = Narrow(name);
+        if (std::find(available.begin(), available.end(), utf8) == available.end() ||
+            !CursorTextures::GetCursorPathByName(utf8, path, loadType) || !std::filesystem::exists(path)) {
+            missing.push_back(utf8);
+        }
+    }
+
+    // The name also has to survive in the config.
+    Config config;
+    config.cursors.title.cursorName = Narrow(names[1]);
+    toml::table table;
+    ConfigToToml(config, table);
+    std::ostringstream text;
+    text << table;
+    Config loaded;
+    ConfigFromToml(toml::parse(text.str()), loaded);
+
+    std::filesystem::current_path(previousDirectory);
+    CursorTextures::RefreshCursorDefinitions();
+    Expect(missing.empty(), "Expected every cursor file to be available by its name, missing: " + (missing.empty() ? "" : missing[0]));
+    Expect(loaded.cursors.title.cursorName == Narrow(names[1]), "Expected a cursor name in another language to be kept in the config.");
+}
+
+void RunCustomThemeKeepsPresetColorsTest(TestRunMode runMode = TestRunMode::Automated) {
+    DummyWindow window(kWindowWidth, kWindowHeight, runMode == TestRunMode::Visual);
+    if (!window.hasModernGL()) { std::cout << "SKIP (no GL 3.3+)" << std::endl; return; }
+    PrepareDefaultConfigForGui("settings_custom_theme_keeps_preset_colors", false);
+    RenderSettingsFrame(window, trc("tabs.appearance"));
+
+    g_config.appearance.theme = "Light";
+    g_config.appearance.customColors = { { "Text", { 1.0f, 0.0f, 0.0f, 1.0f } } };
+    ApplyAppearanceConfig();
+    const ImGuiStyle preset = ImGui::GetStyle();
+
+    // The same steps as editing one color in the tab.
+    const Color edited{ 0.25f, 0.5f, 0.75f, 1.0f };
+    SwitchToCustomTheme();
+    g_config.appearance.customColors["Button"] = edited;
+    SaveAndReloadCurrentConfig();
+    ExpectConfigLoadSucceeded("settings_custom_theme_keeps_preset_colors reload");
+    Expect(g_config.appearance.theme == "Custom", "Expected a color edit to select the custom theme.");
+
+    ImGui::GetStyle() = ImGuiStyle();
+    ApplyAppearanceConfig();
+    for (const ImGuiCol index : { ImGuiCol_WindowBg, ImGuiCol_Text, ImGuiCol_FrameBg, ImGuiCol_Tab, ImGuiCol_TabDimmed, ImGuiCol_TextLink,
+                                  ImGuiCol_TableBorderStrong, ImGuiCol_InputTextCursor }) {
+        const ImVec4& expected = preset.Colors[index];
+        const ImVec4& actual = ImGui::GetStyle().Colors[index];
+        Expect(std::fabs(expected.x - actual.x) < 0.01f && std::fabs(expected.y - actual.y) < 0.01f && std::fabs(expected.z - actual.z) < 0.01f,
+               std::string("Expected editing one color to keep the preset's ") + ImGui::GetStyleColorName(index) + ".");
+    }
+    Expect(std::fabs(ImGui::GetStyle().Colors[ImGuiCol_Button].x - edited.r) < 0.01f, "Expected the edited color to be kept.");
+
+    // A new font size reads the theme file again, which can happen before the edit was written to it.
+    SaveTheme();
+    g_config.appearance.customColors["Button"] = { 0.75f, 0.5f, 0.25f, 1.0f };
+    RequestDeferredThemeSave();
+    ConfigureImGuiFontsAndStyleForCurrentContext(1.0f);
+    Expect(std::fabs(g_config.appearance.customColors["Button"].r - 0.75f) < 0.01f, "Expected a font change to keep a new color.");
+}
+
+void RunImageAppearsLaterTest(TestRunMode runMode = TestRunMode::Automated) {
+    (void)runMode;
+    const std::filesystem::path root = PrepareCaseDirectory("image_appears_later");
+    ResetGlobalTestState(root);
+    WriteTextFileUtf8(root / "present.png", "image");
+    std::vector<ImageConfig> images(2);
+    images[0].name = "Present";
+    images[0].path = "present.png";
+    images[1].name = "Later";
+    images[1].path = "later.png";
+    const auto check = [&]() {
+        std::string names;
+        for (const ImageConfig& image : FindImagesToReload(images)) { names += image.name + ";"; }
+        return names;
+    };
+
+    g_allImagesLoaded.store(true);
+    Expect(check() == "", "Images that exist at startup are already loaded.");
+    WriteTextFileUtf8(root / "later.png", "image");
+    g_allImagesLoaded.store(false);
+    Expect(check() == "", "Loading all images also loads a file that appears before it.");
+    g_allImagesLoaded.store(true);
+    Expect(check() == "Later;", "An image should be loaded when its file appears.");
+    Expect(check() == "", "An unchanged image should not be loaded again.");
+    SetLocalFileLastWriteTime(root / "present.png", 2024, 1, 2, 3, 4, 5);
+    Expect(check() == "Present;", "A changed image should be loaded again.");
+    g_allImagesLoaded.store(false);
+}
+
+void RunTranslationFallbackTest(TestRunMode runMode = TestRunMode::Automated) {
+    (void)runMode;
+    ResetGlobalTestState(PrepareCaseDirectory("translation_fallback"));
+    const std::vector<const char*> keys = { "button.close", "settings.delay_rendering_until_finished", "font.preset.open_sans" };
+    std::vector<const char*> englishTexts;
+    std::vector<std::string> englishCopies;
+    for (const char* key : keys) {
+        englishTexts.push_back(trc(key));
+        englishCopies.push_back(englishTexts.back());
+    }
+
+    Expect(LoadTranslationOrEnglish("zh_CN"), "Expected the Chinese translation to load.");
+    Expect(tr(keys[1]) != englishCopies[1], "Expected a translated text.");
+    for (size_t i = 0; i < keys.size(); ++i) {
+        Expect(englishCopies[i] == englishTexts[i], "Texts of the current frame should stay valid after switching the language.");
+    }
+    Expect(!LoadTranslationOrEnglish("xx_XX"), "Expected an unknown language to be reported.");
+    for (size_t i = 0; i < keys.size(); ++i) {
+        Expect(tr(keys[i]) == englishCopies[i], "An unknown language should fall back to English.");
+    }
+}
+
+void RunMinecraftVersionIdsTest(TestRunMode runMode = TestRunMode::Automated) {
+    (void)runMode;
+    const auto parse = [](const std::string& id) {
+        const GameVersion version = ParseMinecraftVersionId(id);
+        if (!version.valid) return std::string("unknown");
+        return std::to_string(version.major) + "." + std::to_string(version.minor) + "." + std::to_string(version.patch) +
+               (version.prerelease ? " pre" : "");
+    };
+    const std::vector<std::pair<std::string, std::string>> cases = {
+        { "1.16.1", "1.16.1" },
+        { "1.21.4-pre1", "1.21.4 pre" },
+        { "26.4-snapshot-2", "26.4.0 pre" },
+        { "17w06a", "unknown" },
+        { "17w43a", "1.13.0 pre" },
+        { "20w14infinite", "1.16.0 pre" },
+        { "24w14a", "1.20.5 pre" },
+        { "25w14craftmine", "1.21.5 pre" },
+        { "25w46a", "1.21.11 pre" },
+        { "fabric-loader-0.16.14-1.21.4", "1.21.4" },
+        { "fabric-loader-0.16.14-24w14a", "1.20.5 pre" },
+        { "quilt-loader-0.20.0-beta.9-1.19.2", "1.19.2" },
+        { "latest", "unknown" },
+    };
+    for (const auto& [id, expected] : cases) {
+        Expect(parse(id) == expected, "Expected " + id + " to be " + expected + ", but it was " + parse(id) + ".");
+    }
+
+    const std::filesystem::path root = PrepareCaseDirectory("minecraft_version_ids");
+    WriteTextFileUtf8(root / "mmc-pack.json", R"({"components":[{"cachedName":"Minecraft","version":"24w14a"}]})");
+    Expect(IsResolutionChangeSupported(ParseMinecraftVersionFromMMCPack((root / "mmc-pack.json").wstring())),
+           "Modes should work in a snapshot instance.");
+}
+
+void RunNewItemNameSkipsUsedNamesTest(TestRunMode runMode = TestRunMode::Automated) {
+    (void)runMode;
+    ResetGlobalTestState(PrepareCaseDirectory("settings_new_item_name_skips_used_names"));
+
+    g_config.mirrors.clear();
+    Expect(MakeUniqueItemName("New Mirror", g_config.mirrors.size(), &HasDuplicateMirrorName) == "New Mirror 1",
+           "Expected the first mirror to be number 1.");
+
+    // Mirrors 1 to 3 were added and the first one was deleted.
+    g_config.mirrors.resize(2);
+    g_config.mirrors[0].name = "New Mirror 2";
+    g_config.mirrors[1].name = "New Mirror 3";
+    Expect(MakeUniqueItemName("New Mirror", g_config.mirrors.size(), &HasDuplicateMirrorName) == "New Mirror 4",
+           "Expected a new mirror to skip a name that is still in use.");
+}
+
+void RunModeFileKeepsNewestModeTest(TestRunMode runMode = TestRunMode::Automated) {
+    (void)runMode;
+    const std::filesystem::path root = PrepareCaseDirectory("mode_file_keeps_newest_mode");
+    ResetGlobalTestState(root);
+    for (int round = 0; round < 30; ++round) {
+        const std::string newest = "newest" + std::to_string(round);
+        for (const char* mode : { "A", "B", "C", "D" }) { WriteCurrentModeToFile(mode); }
+        WriteCurrentModeToFile(newest);
+        std::string text;
+        for (int wait = 0; wait < 100 && text != newest; ++wait) {
+            Sleep(5);
+            text = ReadTextFileUtf8(root / "mode.txt");
+        }
+        Sleep(10);
+        Expect(ReadTextFileUtf8(root / "mode.txt") == newest, "The mode file should keep the newest mode.");
+    }
+}
+
+void RunModeSwitchPostsSizeAfterPublishTest(TestRunMode runMode = TestRunMode::Automated) {
+    (void)runMode;
+    DummyWindow window(kWindowWidth, kWindowHeight, false);
+    ResetGlobalTestState(PrepareCaseDirectory("mode_switch_posts_size_after_publish"));
+    ModeConfig thin;
+    thin.id = "Thin";
+    thin.width = 300;
+    thin.height = 700;
+    ModeConfig wide = thin;
+    wide.id = "Wide";
+    wide.width = 900;
+    wide.height = 200;
+    g_config.modes = { thin, wide };
+    g_config.defaultMode = "Wide";
+    PublishConfigSnapshot();
+    PublishCurrentModeForTests("Wide");
+
+    const auto takeResize = [&]() -> LPARAM {
+        MSG message{};
+        LPARAM size = 0;
+        while (PeekMessageW(&message, window.hwnd(), WM_SIZE, WM_SIZE, PM_REMOVE)) { size = message.lParam; }
+        return size;
+    };
+    takeResize();
+    // The window thread uses the published mode for this message, so it must not arrive before the mode is published.
+    StartModeTransition("Wide", "Thin", 900, 200, 0, 0, 300, 700, 0, 0, thin);
+    Expect(takeResize() == 0, "Preparing the transition should not resize the game yet.");
+    Expect(SwitchToMode("Thin", "test", true), "Expected the switch to work.");
+    Expect(takeResize() == MAKELPARAM(300, 700), "The switch should resize the game to the new mode.");
+    Expect(GetPublishedCurrentModeId() == "Thin", "The switch should publish the new mode.");
+
+    // Marks the hidden window as minimised without showing it. GLFW keeps its fullscreen window topmost.
+    SetWindowLongPtrW(window.hwnd(), GWL_STYLE, GetWindowLongPtrW(window.hwnd(), GWL_STYLE) | WS_MINIMIZE);
+    Expect(SwitchToMode("Wide", "test", true), "Expected the switch to work while minimised.");
+    Expect(takeResize() == MAKELPARAM(900, 200), "A minimised window should be resized at once.");
+    SetWindowPos(window.hwnd(), HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    takeResize();
+    Expect(SwitchToMode("Thin", "test", true), "Expected the switch to work while minimised in fullscreen.");
+    Expect(takeResize() == 0, "A minimised fullscreen window should be left alone.");
+}
+
+void RunModeTransitionSnapshotLockTest(TestRunMode runMode = TestRunMode::Automated) {
+    (void)runMode;
+    ResetGlobalTestState(PrepareCaseDirectory("mode_transition_snapshot_lock"));
+    const auto waitsForLock = [](auto lock, const std::function<void()>& run) {
+        std::atomic<bool> done{ false };
+        std::thread thread([&]() {
+            run();
+            done.store(true);
+        });
+        Sleep(100);
+        const bool waited = !done.load();
+        lock.unlock();
+        thread.join();
+        return waited;
+    };
+    ModeConfig mode;
+    mode.id = "A mode with a long name that needs its own memory";
+    mode.width = 300;
+    mode.height = 700;
+    Expect(waitsForLock(std::shared_lock(g_viewportTransitionSnapshotLock),
+                        [&]() { StartModeTransition("Fullscreen", mode.id, 10, 10, 0, 0, 300, 700, 5, 6, mode); }),
+           "A new transition should not be published while another thread reads the last one.");
+
+    std::string modeId;
+    Expect(waitsForLock(std::unique_lock(g_viewportTransitionSnapshotLock), [&]() { GetViewportTransitionTargetModeId(modeId); }) &&
+               waitsForLock(std::unique_lock(g_viewportTransitionSnapshotLock), []() { GetViewportTransitionGeometry(); }) &&
+               waitsForLock(std::unique_lock(g_viewportTransitionSnapshotLock), []() { GetModeTransitionState(); }),
+           "Readers should wait while a transition is published.");
+    const ViewportTransitionGeometry geometry = GetViewportTransitionGeometry();
+    Expect(modeId == mode.id && geometry.active && geometry.toWidth == 300 && geometry.toHeight == 700 && geometry.toX == 5 &&
+               geometry.toY == 6,
+           "Readers should get the published transition.");
+
+    std::lock_guard<std::mutex> lock(g_modeTransitionMutex);
+    g_modeTransition = {};
+    g_viewportTransitionSnapshots[0] = {};
+    g_viewportTransitionSnapshots[1] = {};
+}
+
+void RunModeBorderlessFollowsWindowTest(TestRunMode runMode = TestRunMode::Automated) {
+    (void)runMode;
+    // Fully transparent, because restoring a minimised window shows it.
+    HWND hwnd = CreateWindowExW(WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE, L"STATIC", L"", WS_OVERLAPPEDWINDOW, 50, 50, 300, 200,
+                                nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+    Expect(hwnd != nullptr, "Failed to create the borderless test window.");
+    SetLayeredWindowAttributes(hwnd, 0, 0, LWA_ALPHA);
+    MONITORINFO monitor{ sizeof(monitor) };
+    GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &monitor);
+    const auto isBorderless = [&]() {
+        RECT rect{};
+        GetWindowRect(hwnd, &rect);
+        return !IsIconic(hwnd) && (GetWindowLongPtrW(hwnd, GWL_STYLE) & WS_CAPTION) == 0 && EqualRect(&rect, &monitor.rcMonitor);
+    };
+
+    ToggleBorderlessWindowedFullscreen(hwnd);
+    Expect(isBorderless(), "The first toggle should make the window borderless.");
+    ToggleBorderlessWindowedFullscreen(hwnd);
+    Expect(!isBorderless(), "The second toggle should restore the window.");
+    ToggleBorderlessWindowedFullscreen(hwnd);
+    Expect(isBorderless(), "The third toggle should make the window borderless again.");
+
+    // What the game does when it leaves its own fullscreen.
+    SetWindowLongPtrW(hwnd, GWL_STYLE, WS_OVERLAPPEDWINDOW);
+    SetWindowPos(hwnd, nullptr, 50, 50, 300, 200, SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+    ToggleBorderlessWindowedFullscreen(hwnd);
+    Expect(isBorderless(), "A toggle should make a window with a border borderless.");
+    ToggleBorderlessWindowedFullscreen(hwnd);
+
+    ShowWindow(hwnd, SW_SHOWMINNOACTIVE);
+    Expect(IsIconic(hwnd) != FALSE, "Expected the test window to be minimised.");
+    ToggleBorderlessWindowedFullscreen(hwnd);
+    Expect(isBorderless(), "A minimised window should be restored and made borderless.");
+    DestroyWindow(hwnd);
+}
+
+void RunModeRenameUpdatesReferencesTest(TestRunMode runMode = TestRunMode::Automated) {
+    (void)runMode;
+    ResetProfileTestState("mode_rename_updates_references");
+
+    ModeConfig mode;
+    mode.id = "Old Name";
+    mode.width = 400;
+    mode.height = 300;
+    g_config.modes.push_back(mode);
+    const size_t modeIndex = g_config.modes.size() - 1;
+
+    HotkeyConfig asSecondary;
+    asSecondary.keys = { 'H' };
+    asSecondary.mainMode = "Fullscreen";
+    asSecondary.secondaryMode = "old name";
+    asSecondary.altSecondaryModes.push_back({ { 'J' }, "Old Name" });
+    HotkeyConfig asMain;
+    asMain.keys = { 'K' };
+    asMain.mainMode = "Old Name";
+    asMain.secondaryMode = "Thin";
+    g_config.hotkeys = { asSecondary, asMain };
+    g_config.defaultMode = "Old Name";
+    g_config.ninjabrainOverlay.allowedModes = { "Fullscreen", "Old Name" };
+    PublishConfigSnapshot();
+    ResetAllHotkeySecondaryModes();
+    {
+        std::lock_guard<std::mutex> lock(g_modeIdMutex);
+        g_currentModeId = "Old Name";
+        PublishCurrentModeIdBuffer(g_currentModeId);
+    }
+
+    RenameMode(modeIndex, "New Name");
+
+    Expect(g_config.modes[modeIndex].id == "New Name", "Expected the mode to be renamed.");
+    Expect(!RemoveInvalidHotkeyModeReferences(g_config), "Expected no hotkey to point at the old name.");
+    Expect(g_config.hotkeys.size() == 2 && g_config.hotkeys[0].mainMode == "Fullscreen" && g_config.hotkeys[0].secondaryMode == "New Name" &&
+               g_config.hotkeys[0].altSecondaryModes.size() == 1 && g_config.hotkeys[0].altSecondaryModes[0].mode == "New Name",
+           "Expected secondary and alternate modes to follow the rename.");
+    Expect(g_config.hotkeys[1].mainMode == "New Name" && g_config.hotkeys[1].secondaryMode == "Thin",
+           "Expected main modes to follow the rename.");
+    Expect(g_config.defaultMode == "New Name", "Expected the default mode to follow the rename.");
+    Expect(g_config.ninjabrainOverlay.allowedModes == std::vector<std::string>({ "Fullscreen", "New Name" }),
+           "Expected the Ninjabrain overlay modes to follow the rename.");
+    Expect(GetHotkeySecondaryMode(0) == "New Name" && GetHotkeySecondaryMode(1) == "Thin",
+           "Expected the running hotkey state to follow the rename.");
+    Expect(GetPublishedCurrentModeId() == "New Name", "Expected the active mode to follow the rename.");
+    const auto snapshot = GetConfigSnapshot();
+    Expect(snapshot && GetModeFromSnapshot(*snapshot, GetPublishedCurrentModeId()) != nullptr,
+           "Expected other threads to find the active mode in the published config.");
+
+    // References lead to the first of two names that differ only by case, so renaming the second must not move them.
+    ModeConfig second = g_config.modes[modeIndex];
+    second.id = "new name";
+    g_config.modes.push_back(second);
+    PublishConfigSnapshot();
+    RenameMode(modeIndex + 1, "Other");
+    Expect(g_config.defaultMode == "New Name" && g_config.hotkeys[1].mainMode == "New Name" && GetHotkeySecondaryMode(0) == "New Name" &&
+               GetPublishedCurrentModeId() == "New Name",
+           "Expected references to stay with the first of two similar names.");
+}
+
+// Draws a settings tab with all of its sections open.
+void RenderOpenSettingsTab(DummyWindow& window, const std::string& tab, const std::string& subTab) {
+    ScopedTabSelection selection(tab.c_str(), subTab.empty() ? nullptr : subTab.c_str());
+    RequestGuiTestSetConfigSearchQuery(std::string()); // a search left by another test would hide sections
+    Expect(window.BeginFrame(), "GUI integration test window closed unexpectedly.");
+    ImGui::LogToBuffer(20);
+    RenderSettingsGUI();
+    ImGui::LogFinish();
+    window.EndFrame();
+}
+
+// Scrolls to a control, presses the mouse on its middle and drags a little to the right.
+void DragSettingsControl(DummyWindow& window, const std::string& tab, const std::string& subTab, const std::string& id) {
+    ResetGuiTestInteractionRects();
+    for (int frame = 0; frame < 3; ++frame) { RenderOpenSettingsTab(window, tab, subTab); }
+    ImGuiWindow* scrolled = nullptr;
+    for (ImGuiWindow* candidate : ImGui::GetCurrentContext()->Windows) {
+        if (candidate->WasActive && candidate->ScrollMax.y > (scrolled ? scrolled->ScrollMax.y : 0.0f)) { scrolled = candidate; }
+    }
+    if (scrolled) {
+        auto scrollTo = [&](float y) {
+            ImGui::SetScrollY(scrolled, y);
+            RenderOpenSettingsTab(window, tab, subTab);
+            RenderOpenSettingsTab(window, tab, subTab);
+        };
+        // Tables leave out their controls while they are out of view.
+        for (float y = 0.0f; !HasGuiInteractionRect(id.c_str()) && y <= scrolled->ScrollMax.y; y += 200.0f) { scrollTo(y); }
+        const GuiTestInteractionRect found = ExpectGuiInteractionRect(id.c_str(), id);
+        scrollTo(scrolled->Scroll.y + found.minY - scrolled->InnerRect.GetCenter().y);
+    }
+    const GuiTestInteractionRect rect = ExpectGuiInteractionRect(id.c_str(), id);
+
+    ImGuiIO& io = ImGui::GetIO();
+    io.MouseDoubleClickTime = 0.0f; // a double click would open a text field
+    const float x = std::floor((rect.minX + rect.maxX) * 0.5f), y = std::floor((rect.minY + rect.maxY) * 0.5f);
+    io.AddMousePosEvent(x, y);
+    RenderOpenSettingsTab(window, tab, subTab);
+    io.AddMouseButtonEvent(ImGuiMouseButton_Left, true);
+    RenderOpenSettingsTab(window, tab, subTab);
+    io.AddMousePosEvent(x + 6.0f, y);
+    RenderOpenSettingsTab(window, tab, subTab);
+    io.AddMouseButtonEvent(ImGuiMouseButton_Left, false);
+    RenderOpenSettingsTab(window, tab, subTab);
+}
+
+void RunSettingsEditsFixOldDrawingTest(TestRunMode runMode = TestRunMode::Automated) {
+    DummyWindow window(kWindowWidth, kWindowHeight, runMode == TestRunMode::Visual);
+    if (SkipIfNoModernGuiTestGL(window)) { return; }
+    ResetGlobalTestState(PrepareCaseDirectory("settings_edits_fix_old_drawing"));
+    WriteRawConfigTomlToDisk(kOldDrawingConfigToml);
+    LoadConfig();
+    ExpectConfigLoadSucceeded("settings-edits-fix-old-drawing");
+    g_config.basicModeEnabled = false;
+    // The built-in modes have their own copies of the controls.
+    const BackgroundConfig oldGradient = FindModeOrThrow("Old").background;
+    for (auto& mode : g_config.modes) {
+        mode.border.enabled = true;
+        mode.border.width = 6;
+        mode.background = oldGradient;
+        mode.gameTransition = GameTransitionType::Bounce;
+    }
+    SetDrawingSettings(g_config, true);
+    const Config oldConfig = g_config;
+
+    const std::string modes = tr("tabs.modes"), overlays = tr("label.overlays"), mirrors = tr("tabs.mirrors"), images = tr("tabs.images"),
+                      windowOverlays = tr("tabs.window_overlays"), browserOverlays = tr("tabs.browser_overlays"),
+                      inputs = tr("tabs.inputs"), angle = tr("modes.gradient_angle");
+    struct Edit {
+        std::string tab, subTab, control;
+        std::vector<std::string> fixed;
+    };
+    const std::vector<Edit> edits = {
+        { modes, "", "modes.eyezoom.slide_zoom_in", { "eyezoom.slideZoomIn" } },
+        { modes, "", "modes.relative_stretching.CustomMode", { "relative stretching in mode Old" } },
+        { modes, "", "modes.relative_stretching.Fullscreen", { "relative stretching in mode Fullscreen" } },
+        { modes, "", "##BorderWidth", { "the border of mode Fullscreen" } },
+        { modes, "", "##BorderRadius", { "the border of mode Fullscreen", "the border corners of mode Fullscreen" } },
+        { modes, "", "##BorderWidthEyeZoom", { "the border of mode EyeZoom" } },
+        { modes, "", "##BorderRadiusEyeZoom", { "the border of mode EyeZoom", "the border corners of mode EyeZoom" } },
+        { modes, "", "##BorderWidthPreemptive", { "the border of mode Preemptive" } },
+        { modes, "", "##BorderRadiusPreemptive", { "the border of mode Preemptive", "the border corners of mode Preemptive" } },
+        { modes, "", "##BorderWidthThin", { "the border of mode Thin" } },
+        { modes, "", "##BorderRadiusThin", { "the border of mode Thin", "the border corners of mode Thin" } },
+        { modes, "", "##BorderWidthWide", { "the border of mode Wide" } },
+        { modes, "", "##BorderRadiusWide", { "the border of mode Wide", "the border corners of mode Wide" } },
+        { modes, "", "##BorderWidthCustom", { "the border of mode Old" } },
+        { modes, "", "##BorderRadiusCustom", { "the border of mode Old", "the border corners of mode Old" } },
+        { modes, "", "Angle##bgGradAngle", { "the gradient of mode EyeZoom" } },
+        { modes, "", angle + "##bgGradAnglePreemptive", { "the gradient of mode Preemptive" } },
+        { modes, "", angle + "##bgGradAngleThin", { "the gradient of mode Thin" } },
+        { modes, "", angle + "##bgGradAngleWide", { "the gradient of mode Wide" } },
+        { modes, "", angle + "##bgGrad_Old", { "the gradient of mode Old" } },
+        { overlays, mirrors, "##cap_w", { "captures at the frame's edge of mirror Old" } },
+        { overlays, mirrors, "##cap_h", { "captures at the frame's edge of mirror Old" } },
+        { overlays, mirrors, "mirrors.output_color", { "the output color of mirror Old" } },
+        // A border that is being edited has to be visible.
+        { overlays, mirrors, "##dynamicThickness", { "the border of mirror Old", "the output color of mirror Old" } },
+        { overlays, images, "##sens", { "color key 2 of image Old" } },
+        { overlays, images, "##BorderWidthImage", { "the border of image Old" } },
+        { overlays, images, "##BorderRadiusImage", { "the border of image Old", "the border corners of image Old" } },
+        { overlays, windowOverlays, "##overlay_crop_t", { "the capture of window overlay Old" } },
+        { overlays, windowOverlays, "##BorderWidthWindowOverlay", { "the border of window overlay Old" } },
+        { overlays, windowOverlays, "##BorderRadiusWindowOverlay", { "the border of window overlay Old", "the border corners of window overlay Old" } },
+        { overlays, browserOverlays, "##browser_sens", { "color key 2 of browser overlay Old" } },
+        { overlays, browserOverlays, "##BrowserOverlayBorderWidth", { "the border of browser overlay Old" } },
+        { overlays, browserOverlays, "##BrowserOverlayBorderRadius", { "the border of browser overlay Old", "the border corners of browser overlay Old" } },
+        { inputs, tr("inputs.mouse"), "##cursor_trail_lifetime", { "the cursor trail's look" } },
+        { inputs, tr("inputs.mouse"), "##cursor_trail_opacity", { "the cursor trail's look" } },
+        { inputs, tr("inputs.mouse"), "##cursor_trail_sprite_size", { "the cursor trail's look" } },
+        { inputs, tr("inputs.mouse"), "##cursor_trail_spacing", { "cursorTrail.stampSpacingPx" } },
+        { inputs, tr("inputs.keyboard"), "inputs.indicator_position", { "keyRebinds.indicatorPosition" } },
+    };
+    DragSettingsControl(window, inputs, tr("inputs.mouse"), "cursor_trail.advanced");
+    for (const Edit& edit : edits) {
+        g_config = oldConfig;
+        PublishConfigSnapshot();
+        std::map<std::string, bool> expected = GetOldDrawingSettings(g_config);
+        for (const std::string& name : edit.fixed) {
+            Expect(expected.contains(name), "Unknown drawing setting: " + name);
+            expected[name] = false;
+        }
+
+        DragSettingsControl(window, edit.tab, edit.subTab, edit.control);
+        if (edit.control == "inputs.indicator_position") { DragSettingsControl(window, edit.tab, edit.subTab, tr("label.top_right")); }
+
+        for (const auto& [name, isOld] : GetOldDrawingSettings(g_config)) {
+            Expect(isOld == expected[name],
+                   "Editing " + edit.control + (isOld ? " should fix " : " should keep the old behavior of ") + name + ".");
+        }
+    }
+}
+
+void PressSettingsKey(DummyWindow& window, const std::string& tab, const std::string& subTab, ImGuiKey key) {
+    for (const bool down : { true, false }) {
+        ImGui::GetIO().AddKeyEvent(key, down);
+        RenderOpenSettingsTab(window, tab, subTab);
+    }
+}
+
+void RunSettingsMaskedPathResetOnCloseTest(TestRunMode runMode = TestRunMode::Automated) {
+    DummyWindow window(kWindowWidth, kWindowHeight, runMode == TestRunMode::Visual);
+    if (SkipIfNoModernGuiTestGL(window)) { return; }
+    PrepareDefaultConfigForGui("settings_masked_path_reset_on_close", false);
+    g_config.images.resize(1);
+    g_config.images.front().path = "C:/images/old.png";
+
+    const std::string tab = tr("label.overlays"), subTab = tr("tabs.images"), field = "masked_path." + tr("images.path");
+    const auto openField = [&]() {
+        DragSettingsControl(window, tab, subTab, field);
+        for (int frame = 0; frame < 3; ++frame) { RenderOpenSettingsTab(window, tab, subTab); }
+    };
+    openField();
+    ImGui::GetIO().AddInputCharactersUTF8("half typed");
+    RenderOpenSettingsTab(window, tab, subTab);
+    Expect(g_config.images.front().path == "C:/images/old.png", "Expected the path to change only when the edit ends.");
+
+    CloseSettingsGuiWindow();
+    for (int frame = 0; frame < 2; ++frame) {
+        Expect(window.BeginFrame(), "GUI integration test window closed unexpectedly.");
+        ImGui::GetForegroundDrawList()->AddRectFilled({ 0.0f, 0.0f }, { 10.0f, 10.0f }, IM_COL32_WHITE);
+        window.EndFrame();
+    }
+    g_showGui.store(true, std::memory_order_release);
+
+    openField();
+    PressSettingsKey(window, tab, subTab, ImGuiKey_Enter);
+    Expect(g_config.images.front().path == "C:/images/old.png",
+           "Expected closing the settings to drop a half typed path, got " + g_config.images.front().path);
+}
+
+void RunSettingsSpinnerHoldTest(TestRunMode runMode = TestRunMode::Automated) {
+    DummyWindow window(kWindowWidth, kWindowHeight, runMode == TestRunMode::Visual);
+    if (SkipIfNoModernGuiTestGL(window)) { return; }
+    PrepareDefaultConfigForGui("settings_spinner_hold", false);
+    BrowserOverlayConfig overlay;
+    overlay.name = "Test";
+    overlay.x = 0;
+    g_config.browserOverlays = { overlay };
+
+    const std::string tab = tr("label.overlays"), subTab = tr("tabs.browser_overlays");
+    const int& x = g_config.browserOverlays.front().x;
+    DragSettingsControl(window, tab, subTab, "##browser_overlay_x");
+    Expect(x == 1, "Expected a click to add one step, got " + std::to_string(x));
+
+    ImGui::GetIO().AddMouseButtonEvent(ImGuiMouseButton_Left, true);
+    for (int frame = 0; frame < 200 && x < 5; ++frame) {
+        RenderOpenSettingsTab(window, tab, subTab);
+        Sleep(10);
+    }
+    Expect(x >= 5, "Expected holding the button to repeat.");
+    const int held = x;
+    ImGui::GetIO().AddMouseButtonEvent(ImGuiMouseButton_Left, false);
+    RenderOpenSettingsTab(window, tab, subTab);
+    Expect(x == held, "Expected letting go of the button to add nothing.");
+}
+
+void RunSettingsBrowserOverlayRenameTest(TestRunMode runMode = TestRunMode::Automated) {
+    DummyWindow window(kWindowWidth, kWindowHeight, runMode == TestRunMode::Visual);
+    if (SkipIfNoModernGuiTestGL(window)) { return; }
+    PrepareDefaultConfigForGui("settings_browser_overlay_rename", false);
+    BrowserOverlayConfig overlay;
+    overlay.name = "Test";
+    g_config.browserOverlays = { overlay };
+    ModeConfig& mode = g_config.modes.front();
+    AddModeSource(mode, ModeSourceType::BrowserOverlay, "Test");
+
+    const std::string tab = tr("label.overlays"), subTab = tr("tabs.browser_overlays");
+    const std::string& name = g_config.browserOverlays.front().name;
+    DragSettingsControl(window, tab, subTab, "browser_overlay.name");
+    ImGui::GetIO().AddInputCharactersUTF8("abc");
+    for (int frame = 0; frame < 3; ++frame) { RenderOpenSettingsTab(window, tab, subTab); }
+    Expect(name == "Test" && ModeHasSource(mode, ModeSourceType::BrowserOverlay, "Test"), "Expected typing not to rename the overlay yet.");
+    PressSettingsKey(window, tab, subTab, ImGuiKey_Enter);
+    Expect(name.find("abc") != std::string::npos, "Expected Enter to rename the overlay, got " + name);
+    Expect(ModeHasSource(mode, ModeSourceType::BrowserOverlay, name), "Expected the mode to follow the rename.");
+
+    const auto typeName = [&](const char* text) {
+        DragSettingsControl(window, tab, subTab, "browser_overlay.name");
+        ImGui::GetIO().AddInputCharactersUTF8(text);
+        for (int frame = 0; frame < 3; ++frame) { RenderOpenSettingsTab(window, tab, subTab); }
+        Expect(name.find(text) == std::string::npos, "Expected typing not to rename the overlay yet.");
+    };
+    typeName("undone");
+    PressSettingsKey(window, tab, subTab, ImGuiKey_Escape);
+    Expect(name.find("undone") == std::string::npos, "Expected Escape to keep the old name, got " + name);
+
+    typeName("def");
+    {
+        // Only RenderOpenSettingsTab holds the sections open, so this frame collapses them.
+        ScopedTabSelection selection(tab.c_str(), subTab.c_str());
+        Expect(window.BeginFrame(), "GUI integration test window closed unexpectedly.");
+        RenderSettingsGUI();
+        window.EndFrame();
+    }
+    Expect(name.find("def") != std::string::npos, "Expected collapsing the section to keep the new name, got " + name);
+
+    typeName("ghi");
+    CloseSettingsGuiWindow();
+    Expect(name.find("ghi") != std::string::npos, "Expected closing the settings to keep the new name, got " + name);
+    Expect(ModeHasSource(mode, ModeSourceType::BrowserOverlay, name), "Expected the mode to follow every rename.");
+
+    // The list can be replaced during an edit, by a profile switch for example.
+    g_showGui.store(true, std::memory_order_release);
+    typeName("jkl");
+    overlay.name = "Other";
+    g_config.browserOverlays = { overlay };
+    CloseSettingsGuiWindow();
+    Expect(name == "Other", "Expected the edit not to rename another overlay, got " + name);
+}
+
+void RunSettingsModeRenameTest(TestRunMode runMode = TestRunMode::Automated) {
+    DummyWindow window(kWindowWidth, kWindowHeight, runMode == TestRunMode::Visual);
+    if (SkipIfNoModernGuiTestGL(window)) { return; }
+    PrepareDefaultConfigForGui("settings_mode_rename", false);
+    ModeConfig mode;
+    mode.id = "Test";
+    mode.width = 400;
+    mode.height = 300;
+    g_config.modes.push_back(mode);
+    g_config.defaultMode = "Test";
+    PublishConfigSnapshot();
+
+    const std::string tab = tr("tabs.modes");
+    const auto typeName = [&](const char* text) {
+        DragSettingsControl(window, tab, "", "modes.name");
+        ImGui::GetIO().AddInputCharactersUTF8(text);
+        for (int frame = 0; frame < 3; ++frame) { RenderOpenSettingsTab(window, tab, ""); }
+        Expect(g_config.modes.back().id.find(text) == std::string::npos, "Expected typing not to rename the mode yet.");
+    };
+    const auto expectRenamed = [&](const char* text, const std::string& context) {
+        const std::string& id = g_config.modes.back().id;
+        Expect(id.find(text) != std::string::npos, "Expected " + context + " to keep the new name, got " + id);
+        Expect(g_config.defaultMode == id, "Expected the default mode to follow the rename after " + context + ".");
+        const auto snapshot = GetConfigSnapshot();
+        Expect(snapshot && GetModeFromSnapshot(*snapshot, id) != nullptr, "Expected the new name to be published after " + context + ".");
+    };
+    typeName("abc");
+    PressSettingsKey(window, tab, "", ImGuiKey_Enter);
+    expectRenamed("abc", "Enter");
+
+    typeName("undone");
+    PressSettingsKey(window, tab, "", ImGuiKey_Escape);
+    Expect(g_config.modes.back().id.find("undone") == std::string::npos, "Expected Escape to keep the old name.");
+
+    typeName("def");
+    {
+        // Only RenderOpenSettingsTab holds the sections open, so this frame collapses them.
+        ScopedTabSelection selection(tab.c_str(), nullptr);
+        Expect(window.BeginFrame(), "GUI integration test window closed unexpectedly.");
+        RenderSettingsGUI();
+        window.EndFrame();
+    }
+    expectRenamed("def", "collapsing the section");
+
+    typeName("ghi");
+    CloseSettingsGuiWindow();
+    expectRenamed("ghi", "closing the settings");
+}
+
+void RunSettingsHotkeyButtonsTest(TestRunMode runMode = TestRunMode::Automated) {
+    DummyWindow window(kWindowWidth, kWindowHeight, runMode == TestRunMode::Visual);
+    if (SkipIfNoModernGuiTestGL(window)) { return; }
+    PrepareDefaultConfigForGui("settings_hotkey_buttons", false);
+    HotkeyConfig hotkey;
+    hotkey.keys = { 'H' };
+    hotkey.mainMode = "Fullscreen";
+    hotkey.secondaryMode = "Thin";
+    hotkey.altSecondaryModes.push_back({ { 'X' }, "Wide" });
+    g_config.hotkeys = { hotkey };
+    SensitivityHotkeyConfig sensitivityHotkey;
+    sensitivityHotkey.keys = { 'F' };
+    sensitivityHotkey.sensitivity = 0.6f;
+    sensitivityHotkey.sensitivityExact = false;
+    g_config.sensitivityHotkeys = { sensitivityHotkey };
+
+    DragSettingsControl(window, tr("tabs.hotkeys"), "", "hotkeys.sens_separate_xy");
+    const SensitivityHotkeyConfig& edited = g_config.sensitivityHotkeys.front();
+    Expect(edited.separateXY, "Expected the click to separate X and Y.");
+    Expect(edited.sensitivityX == 0.6f && edited.sensitivityY == 0.6f && !edited.sensitivityXExact && !edited.sensitivityYExact,
+           "Expected X and Y to start with the sensitivity that was in use.");
+
+    g_config.hotkeys.front().blockGrabbedMouseButton = false;
+    DragSettingsControl(window, tr("tabs.hotkeys"), "", "hotkeys.block_key_from_game");
+    Expect(g_config.hotkeys.front().blockKeyFromGame && g_config.hotkeys.front().blockGrabbedMouseButton,
+           "Expected a click on the block setting to include a mouse button while the cursor is grabbed.");
+
+    // New keys do the same, unless another mouse button of the hotkey still has the old behaviour.
+    const auto bindAgain = [&](const std::string& button, std::vector<DWORD> keys, std::vector<DWORD> altKeys) {
+        HotkeyConfig& edited = g_config.hotkeys.front();
+        edited.keys = std::move(keys);
+        edited.altSecondaryModes.front().keys = std::move(altKeys);
+        edited.blockGrabbedMouseButton = false;
+        DragSettingsControl(window, tr("tabs.hotkeys"), "", button);
+        Expect(IsHotkeyBindingActive(), "Expected " + button + " to start binding.");
+        DragSettingsControl(window, tr("tabs.hotkeys"), "", "hotkeys.bind_clear");
+        Expect((button == "hotkeys.bind" ? edited.keys : edited.altSecondaryModes.front().keys).empty(), "Expected the keys to change.");
+        return edited.blockGrabbedMouseButton;
+    };
+    Expect(bindAgain("hotkeys.bind", { VK_XBUTTON1 }, { 'X' }) && bindAgain("hotkeys.alt_bind", { 'H' }, { VK_XBUTTON1 }),
+           "Expected new keys to include a mouse button while the cursor is grabbed.");
+    Expect(!bindAgain("hotkeys.bind", { 'H' }, { VK_XBUTTON1 }) && !bindAgain("hotkeys.alt_bind", { VK_XBUTTON1 }, { 'X' }),
+           "Expected new keys to leave another mouse button of the hotkey as it was.");
+    g_config.hotkeys.front().keys = { 'H' };
+    g_config.hotkeys.front().altSecondaryModes.front().keys = { 'X' };
+
+    DragSettingsControl(window, tr("tabs.hotkeys"), "", "hotkeys.alt_bind");
+    Expect(g_config.hotkeys.front().altSecondaryModes.size() == 1, "Expected the key button not to delete the alternative mode.");
+    Expect(IsHotkeyBindingActive(), "Expected the button of a mode bound to X to start binding.");
+}
+
+void RunSettingsResetsUpdateModesTest(TestRunMode runMode = TestRunMode::Automated) {
+    DummyWindow window(kWindowWidth, kWindowHeight, runMode == TestRunMode::Visual);
+    if (SkipIfNoModernGuiTestGL(window)) { return; }
+    PrepareDefaultConfigForGui("settings_resets_update_modes", false);
+
+    Expect(!g_config.images.empty(), "Expected the default config to have an image.");
+    const std::string defaultImage = g_config.images.front().name;
+    ImageConfig image;
+    image.name = "Extra";
+    g_config.images.push_back(image);
+    WindowOverlayConfig windowOverlay;
+    windowOverlay.name = "Extra";
+    g_config.windowOverlays.push_back(windowOverlay);
+    ModeConfig mode;
+    mode.id = "Mine";
+    mode.width = 400;
+    mode.height = 300;
+    AddModeSource(mode, ModeSourceType::Image, defaultImage);
+    AddModeSource(mode, ModeSourceType::Image, "Extra");
+    AddModeSource(mode, ModeSourceType::WindowOverlay, "Extra");
+    g_config.modes.push_back(mode);
+    g_config.defaultMode = "Mine";
+    {
+        std::lock_guard<std::mutex> lock(g_modeIdMutex);
+        g_currentModeId = "Mine";
+        PublishCurrentModeIdBuffer(g_currentModeId);
+    }
+
+    const auto reset = [&](const std::string& tab, const std::string& subTab, const std::string& button) {
+        DragSettingsControl(window, tab, subTab, button);
+        DragSettingsControl(window, tab, subTab, "reset.confirm");
+    };
+    reset(tr("label.overlays"), tr("tabs.images"), "images.reset");
+    Expect(g_config.images.size() == 1 && g_config.images.front().name == defaultImage, "Expected the images to be reset.");
+    Expect(ModeHasSource(FindModeOrThrow("Mine"), ModeSourceType::Image, defaultImage), "Expected a default image to stay in the mode.");
+    Expect(!ModeHasSource(FindModeOrThrow("Mine"), ModeSourceType::Image, "Extra"), "Expected the removed image to leave the mode.");
+    reset(tr("label.overlays"), tr("tabs.window_overlays"), "window_overlays.reset");
+    Expect(!ModeHasSource(FindModeOrThrow("Mine"), ModeSourceType::WindowOverlay, "Extra"),
+           "Expected the removed window overlay to leave the mode.");
+
+    {
+        std::lock_guard<std::mutex> lock(g_pendingModeSwitchMutex);
+        g_pendingModeSwitch = {};
+    }
+    reset(tr("tabs.modes"), "", "modes.reset");
+    Expect(g_config.defaultMode == "Fullscreen", "Expected a removed default mode to be replaced, got " + g_config.defaultMode);
+    std::lock_guard<std::mutex> lock(g_pendingModeSwitchMutex);
+    Expect(g_pendingModeSwitch.pending && g_pendingModeSwitch.modeId == "Fullscreen", "Expected the game to leave the removed mode.");
+}
+
+void RunSettingsNinjabrainModesAndResetTest(TestRunMode runMode = TestRunMode::Automated) {
+    DummyWindow window(kWindowWidth, kWindowHeight, runMode == TestRunMode::Visual);
+    if (SkipIfNoModernGuiTestGL(window)) { return; }
+    PrepareDefaultConfigForGui("settings_ninjabrain_modes_and_reset", false);
+    g_config.ninjabrainOverlay.enabled = true;
+    g_config.ninjabrainOverlay.apiBaseUrl = "http://127.0.0.1:60001";
+    g_config.ninjabrainOverlay.allowedModes = { "Deleted", "Thin" };
+    PublishConfigSnapshot();
+
+    const std::string tab = tr("label.overlays"), subTab = tr("ninjabrain.title");
+    DragSettingsControl(window, tab, subTab, "ninjabrain.allowed_mode.Deleted");
+    Expect(g_config.ninjabrainOverlay.allowedModes == std::vector<std::string>({ "Thin" }), "Expected a deleted mode to be removable.");
+
+    StartNinjabrainClient();
+    // See RunSettingsBasicNinjabrainToggleStartsClientTest.
+    std::this_thread::sleep_for(std::chrono::milliseconds(500));
+    DragSettingsControl(window, tab, subTab, "ninjabrain.reset");
+    DragSettingsControl(window, tab, subTab, "reset.confirm");
+    const NinjabrainApiConnectionState state = GetNinjabrainClientStatus().connectionState;
+    StopNinjabrainClient();
+    Expect(!g_config.ninjabrainOverlay.enabled, "Expected the reset to turn the overlay off.");
+    Expect(state == NinjabrainApiConnectionState::Stopped, "Expected the reset to stop the client.");
+}
+
+// Opens every settings tab.
+void RunSettingsTabsKeepOldDrawingTest(TestRunMode runMode = TestRunMode::Automated) {
+    DummyWindow window(kWindowWidth, kWindowHeight, runMode == TestRunMode::Visual);
+    if (SkipIfNoModernGuiTestGL(window)) { return; }
+    ResetGlobalTestState(PrepareCaseDirectory("settings_tabs_keep_old_drawing"));
+    WriteRawConfigTomlToDisk(kOldDrawingConfigToml);
+    LoadConfig();
+    ExpectConfigLoadSucceeded("settings-tabs-keep-old-drawing");
+    g_config.basicModeEnabled = false;
+
+    const std::pair<std::string, std::string> tabs[] = {
+        { tr("tabs.modes"), std::string() },
+        { tr("label.overlays"), tr("tabs.mirrors") },
+        { tr("label.overlays"), tr("tabs.images") },
+        { tr("label.overlays"), tr("tabs.window_overlays") },
+        { tr("label.overlays"), tr("tabs.browser_overlays") },
+        { tr("tabs.inputs"), tr("inputs.mouse") },
+        { tr("tabs.inputs"), tr("inputs.keyboard") },
+    };
+    for (const auto& [tab, subTab] : tabs) {
+        for (int frame = 0; frame < 3; ++frame) { RenderOpenSettingsTab(window, tab, subTab); }
+        ExpectDrawingSettings(DrawingBehavior::Old, "Opening the settings tab " + tab + " " + subTab);
+    }
+}
+
+void RunProfileKeepsDrawingSettingsTest(TestRunMode runMode = TestRunMode::Automated) {
+    (void)runMode;
+    ResetGlobalTestState(PrepareCaseDirectory("profile_keeps_drawing_settings"));
+    g_profilesConfig = ProfilesConfig();
+    WriteRawConfigTomlToDisk(kOldDrawingConfigToml);
+    LoadConfig();
+    ExpectConfigLoadSucceeded("profile-keeps-drawing-settings");
+    ExpectDrawingSettings(DrawingBehavior::Old, "An old config turned into a profile");
+
+    Expect(CreateNewProfile("Second"), "Expected a new profile.");
+    SwitchProfile("Second");
+    ExpectDrawingSettings(DrawingBehavior::Old, "A new profile made from an old one");
+    Expect(DuplicateProfile("Second", "Third"), "Expected a copied profile.");
+    SwitchProfile("Third");
+    ExpectDrawingSettings(DrawingBehavior::Old, "A copied profile");
+
+    SetDrawingSettings(g_config, false);
+    g_configIsDirty.store(true, std::memory_order_release);
+    SaveConfigImmediate();
+    SwitchProfile("Second");
+    ExpectDrawingSettings(DrawingBehavior::Old, "A profile whose copy was edited");
+    SwitchProfile("Third");
+    ExpectDrawingSettings(DrawingBehavior::Fixed, "An edited profile");
+}
+
+void ClickGeneralTabRect(DummyWindow& window, const char* id, const std::string& label) {
+    RenderSettingsFrame(window, trc("tabs.general"));
+    RenderSettingsFrame(window, trc("tabs.general"));
+    const GuiTestInteractionRect rect = ExpectGuiInteractionRect(id, label);
+    // Mouse messages would not do: Windows sends WM_MOUSELEAVE at once because the real cursor is somewhere else.
+    ImGuiIO& io = ImGui::GetIO();
+    io.AddMousePosEvent((rect.minX + rect.maxX) * 0.5f, (rect.minY + rect.maxY) * 0.5f);
+    RenderSettingsFrame(window, trc("tabs.general"));
+    io.AddMouseButtonEvent(ImGuiMouseButton_Left, true);
+    RenderSettingsFrame(window, trc("tabs.general"));
+    io.AddMouseButtonEvent(ImGuiMouseButton_Left, false);
+    RenderSettingsFrame(window, trc("tabs.general"));
+}
+
+void RunSettingsOldSensitivitiesSwitchOneByOneTest(TestRunMode runMode = TestRunMode::Automated) {
+    DummyWindow window(kWindowWidth, kWindowHeight, runMode == TestRunMode::Visual);
+    if (SkipIfNoModernGuiTestGL(window)) { return; }
+    PrepareDefaultConfigForGui("settings_old_sensitivities_switch_one_by_one", true);
+
+    g_config.mouseSensitivity = 0.6f;
+    g_config.mouseSensitivityExact = false;
+    g_config.fpsLimit = 60;
+    g_config.fpsLimitOnVulkan = false;
+    std::set<std::string> old = { "mouseSensitivity", "fpsLimit" };
+    for (ModeConfig& mode : g_config.modes) {
+        mode.sensitivityOverrideEnabled = true;
+        mode.modeSensitivity = mode.modeSensitivityX = mode.modeSensitivityY = 0.6f;
+        mode.modeSensitivityExact = mode.modeSensitivityXExact = mode.modeSensitivityYExact = false;
+        old.insert({ "mode " + mode.id, "mode " + mode.id + " X", "mode " + mode.id + " Y" });
+    }
+    SensitivityHotkeyConfig sensitivityHotkey;
+    sensitivityHotkey.keys = { 'F' };
+    sensitivityHotkey.sensitivity = 0.6f;
+    sensitivityHotkey.sensitivityExact = false;
+    g_config.sensitivityHotkeys = { sensitivityHotkey };
+    old.insert("sensitivity hotkey " + GetKeyComboString({ 'F' }));
+
+    g_config.basicModeEnabled = false;
+    for (const char* tab : { "tabs.modes", "tabs.hotkeys", "tabs.settings" }) {
+        RenderSettingsFrame(window, trc(tab));
+        RenderSettingsFrame(window, trc(tab));
+    }
+    RenderSettingsFrame(window, trc("tabs.inputs"), trc("inputs.mouse"));
+    RenderSettingsFrame(window, trc("tabs.inputs"), trc("inputs.keyboard"));
+    g_config.basicModeEnabled = true;
+    RenderSettingsFrame(window, trc("tabs.general"));
+    ExpectSettingsWithOldBehavior(g_config, old, "Looking at the settings");
+
+    ClickGeneralTabRect(window, "mouse_sensitivity##globalSensBasic", "global sensitivity");
+    Expect(g_config.mouseSensitivity != 0.6f, "Expected the click to change the global sensitivity.");
+    old.erase("mouseSensitivity");
+    ExpectSettingsWithOldBehavior(g_config, old, "Changing the global sensitivity");
+
+    ClickGeneralTabRect(window, "mouse_sensitivity##eyezoomSensBasic", "EyeZoom sensitivity");
+    Expect(FindModeOrThrow("EyeZoom").modeSensitivity != 0.6f, "Expected the click to change the EyeZoom sensitivity.");
+    old.erase("mode EyeZoom");
+    ExpectSettingsWithOldBehavior(g_config, old, "Changing the EyeZoom sensitivity");
+
+    // A second click in the same place opens the field for typing.
+    for (const auto& [typed, expected] : { std::pair{ "50", 10.0f }, std::pair{ "0", 0.001f }, std::pair{ "-1", 0.001f } }) {
+        ClickGeneralTabRect(window, "mouse_sensitivity##preemptiveSensBasic", "Preemptive sensitivity");
+        ClickGeneralTabRect(window, "mouse_sensitivity##preemptiveSensBasic", "Preemptive sensitivity");
+        ImGuiIO& io = ImGui::GetIO();
+        io.AddInputCharactersUTF8(typed);
+        RenderSettingsFrame(window, trc("tabs.general"));
+        io.AddKeyEvent(ImGuiKey_Enter, true);
+        RenderSettingsFrame(window, trc("tabs.general"));
+        io.AddKeyEvent(ImGuiKey_Enter, false);
+        RenderSettingsFrame(window, trc("tabs.general"));
+        ExpectFloatNear(FindModeOrThrow("Preemptive").modeSensitivity, expected,
+                        std::string("Expected the typed sensitivity ") + typed + " to be limited.");
+        // Keep the next click from counting as part of this double click.
+        Sleep(400);
+    }
+    old.erase("mode Preemptive");
+    ExpectSettingsWithOldBehavior(g_config, old, "Changing the Preemptive sensitivity");
+}
+
+void RunSettingsKeyRepeatDragKeepsOtherAutoTest(TestRunMode runMode = TestRunMode::Automated) {
+    DummyWindow window(kWindowWidth, kWindowHeight, runMode == TestRunMode::Visual);
+    if (SkipIfNoModernGuiTestGL(window)) { return; }
+    PrepareDefaultConfigForGui("settings_key_repeat_drag_keeps_other_auto", true);
+    g_config.basicModeEnabled = false;
+
+    const std::string tab = tr("tabs.inputs");
+    const std::string subTab = tr("inputs.keyboard");
+    const auto renderFrame = [&]() { RenderSettingsFrame(window, tab.c_str(), subTab.c_str()); };
+    // Positions from the left end (0) to the right end (1) of the slider.
+    const auto drag = [&](const std::string& rectId, const std::vector<float>& positions) {
+        // The first frames open the tab and the sub tab.
+        for (int i = 0; i < 5; ++i) { renderFrame(); }
+        const GuiTestInteractionRect rect = ExpectGuiInteractionRect(rectId.c_str(), rectId);
+        ImGuiIO& io = ImGui::GetIO();
+        for (size_t i = 0; i < positions.size(); ++i) {
+            io.AddMousePosEvent(rect.minX + 1.0f + (rect.maxX - rect.minX - 2.0f) * positions[i], (rect.minY + rect.maxY) * 0.5f);
+            renderFrame();
+            if (i == 0) {
+                io.AddMouseButtonEvent(ImGuiMouseButton_Left, true);
+                renderFrame();
+            }
+        }
+        io.AddMouseButtonEvent(ImGuiMouseButton_Left, false);
+        renderFrame();
+        // Keep the next click from counting as part of a double click.
+        Sleep(400);
+    };
+
+    const std::string control = "config.control.inputs.keyboard.";
+    for (const auto& [rectId, moved, other] : { std::tuple{ control + "key_repeat_delay", &g_config.keyRepeatDelay, &g_config.keyRepeatStartDelay },
+                                              std::tuple{ control + "key_repeat_start_delay", &g_config.keyRepeatStartDelay, &g_config.keyRepeatDelay } }) {
+        *moved = 150;
+        *other = -1;
+        g_config.keyRepeatLegacyAuto = true;
+        drag(rectId, { 0.5f, 0.0f });
+        Expect(*moved == -1 && !g_config.keyRepeatLegacyAuto, "Setting " + rectId + " to Auto should use the Windows timing.");
+        drag(rectId, { 0.0f, 0.7f });
+        Expect(*moved > 0 && !g_config.keyRepeatLegacyAuto, "Moving " + rectId + " away from Auto should not bring the old timing back.");
+
+        g_config.keyRepeatLegacyAuto = true;
+        drag(rectId, { 0.5f, 0.0f, 0.3f });
+        Expect(*moved > 0 && g_config.keyRepeatLegacyAuto, "Dragging " + rectId + " across Auto changed the timing of the other slider.");
+        drag(rectId, { 0.0f, 0.3f });
+        Expect(*moved > 0 && g_config.keyRepeatLegacyAuto, "A drag of " + rectId + " that starts with a click on Auto changed the other slider.");
+
+        *moved = -1;
+        *other = 150;
+        drag(rectId, { 0.5f });
+        Expect(*moved > 0 && !g_config.keyRepeatLegacyAuto, "Changing the Auto value of " + rectId + " should end the old timing.");
+    }
+}
+
+void RunSettingsBasicActiveModeResizeTest(TestRunMode runMode = TestRunMode::Automated) {
+    for (const char* activeMode : { "EyeZoom", "Preemptive" }) {
+        DummyWindow window(kWindowWidth, kWindowHeight, runMode == TestRunMode::Visual);
+        if (SkipIfNoModernGuiTestGL(window)) { return; }
+        PrepareDefaultConfigForGui("settings_basic_active_mode_resize", true);
+        {
+            std::lock_guard<std::mutex> lock(g_modeIdMutex);
+            g_currentModeId = activeMode;
+            PublishCurrentModeIdBuffer(g_currentModeId);
+        }
+
+        RememberRequestedWindowClientResize(321, 654);
+
+        const int widthBefore = FindModeOrThrow("EyeZoom").width;
+        ClickGeneralTabRect(window, "general.mode_width.EyeZoom", "EyeZoom width");
+        const int widthAfter = FindModeOrThrow("EyeZoom").width;
+        Expect(widthAfter == widthBefore + 10, "Expected the plus button to widen EyeZoom.");
+        Expect(g_config.eyezoom.windowWidth == widthAfter, "Expected the EyeZoom layout width to follow the mode width.");
+
+        int requestedW = 0;
+        int requestedH = 0;
+        int previousW = 0;
+        int previousH = 0;
+        Expect(GetRecentRequestedWindowClientResizes(requestedW, requestedH, previousW, previousH) && requestedW == widthAfter,
+               std::string("Expected the game to be resized while ") + activeMode + " is active.");
+    }
+
+    DummyWindow window(kWindowWidth, kWindowHeight, runMode == TestRunMode::Visual);
+    if (SkipIfNoModernGuiTestGL(window)) { return; }
+    PrepareDefaultConfigForGui("settings_basic_active_mode_resize", true);
+    {
+        std::lock_guard<std::mutex> lock(g_modeIdMutex);
+        g_currentModeId = "Thin";
+        PublishCurrentModeIdBuffer(g_currentModeId);
+    }
+    // The config is loaded before the game window exists, so an expression height starts out resolved for the monitor.
+    ModeConfig* thin = GetModeMutable("Thin");
+    Expect(thin != nullptr, "Expected the default config to have Thin.");
+    thin->relativeHeight = -1.0f;
+    thin->heightExpr = "roundEven(screenHeight * 0.95)";
+    thin->height = GetCachedWindowHeight() + 500;
+    RememberRequestedWindowClientResize(321, 654);
+
+    ClickGeneralTabRect(window, "general.mode_width.Thin", "Thin width");
+    const auto snapshot = GetConfigSnapshot();
+    const ModeConfig* published = snapshot ? GetModeFromSnapshot(*snapshot, "Thin") : nullptr;
+    Expect(published != nullptr && published->useRelativeSize && published->height < GetCachedWindowHeight(),
+           "Expected the slider to publish a Thin size that fits the window.");
+    int requestedW = 0;
+    int requestedH = 0;
+    int previousW = 0;
+    int previousH = 0;
+    (void)GetRecentRequestedWindowClientResizes(requestedW, requestedH, previousW, previousH);
+    Expect(requestedW == published->width && requestedH == published->height,
+           "Expected the game to be resized to the published Thin size, got " + std::to_string(requestedW) + "x" +
+               std::to_string(requestedH) + " instead of " + std::to_string(published->width) + "x" + std::to_string(published->height) + ".");
+}
+
+void RunSettingsBasicNinjabrainToggleStartsClientTest(TestRunMode runMode = TestRunMode::Automated) {
+    DummyWindow window(kWindowWidth, kWindowHeight, runMode == TestRunMode::Visual);
+    if (SkipIfNoModernGuiTestGL(window)) { return; }
+    PrepareDefaultConfigForGui("settings_basic_ninjabrain_toggle_starts_client", true);
+    g_config.ninjabrainOverlay.enabled = false;
+    g_config.ninjabrainOverlay.apiBaseUrl = "http://127.0.0.1:60001";
+    PublishConfigSnapshot();
+    Expect(GetNinjabrainClientStatus().connectionState == NinjabrainApiConnectionState::Stopped, "Expected the client to start out stopped.");
+
+    ClickGeneralTabRect(window, "general.ninjabrainbot_overlay_api", "Ninjabrain Bot checkbox");
+    Expect(g_config.ninjabrainOverlay.enabled, "Expected the checkbox to enable the overlay.");
+    const NinjabrainApiConnectionState state = GetNinjabrainClientStatus().connectionState;
+    // A stop request that arrives before the stream threads are running gets lost, and the join would then never return.
+    std::this_thread::sleep_for(std::chrono::milliseconds(500));
+    StopNinjabrainClient();
+    Expect(state != NinjabrainApiConnectionState::Stopped, "Expected enabling the overlay on the General tab to start the client.");
 }

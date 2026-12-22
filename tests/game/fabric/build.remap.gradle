@@ -9,6 +9,7 @@ loom {
 		client {
 			// Toolscreen reads the game version from this property when no launcher metadata is available.
 			vmArg "-Dtoolscreen.minecraftVersion=${project.minecraft_version}"
+			if (project.hasProperty("glfwLibrary")) vmArg "-Dorg.lwjgl.glfw.libname=${project.property("glfwLibrary")}"
 		}
 	}
 }
@@ -22,4 +23,13 @@ dependencies {
 java {
 	sourceCompatibility = JavaVersion.VERSION_1_8
 	targetCompatibility = JavaVersion.VERSION_1_8
+}
+
+// Players can swap the LWJGL version in their launcher; -LwjglVersion does the same here.
+if (project.hasProperty("lwjglVersion")) {
+	configurations.configureEach {
+		resolutionStrategy.eachDependency { details ->
+			if (details.requested.group == "org.lwjgl") details.useVersion(project.property("lwjglVersion").toString())
+		}
+	}
 }

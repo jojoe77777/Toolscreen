@@ -38,7 +38,7 @@ You can also run every registered combination (1.16.1, 26.3 OpenGL, 26.3 Vulkan)
 ctest --preset debug -R toolscreen_integration_game --output-on-failure
 ```
 
-Gradle and the game need a JDK 21 or newer, because Loom 1.18 requires it, and 26.x clients need Java 25. The script uses
+Gradle and the game need a JDK 21 or newer, because Loom requires it, and 26.x clients need Java 25. The script uses
 `-JavaHome`, then `TOOLSCREEN_GAME_TEST_JAVA_HOME`, then `JAVA_HOME`. The first run of each version downloads Minecraft.
 The game window opens on your desktop while the tests run.
 
@@ -47,7 +47,10 @@ Useful options:
 | Option | Purpose |
 | --- | --- |
 | `-GraphicsBackend opengl\|vulkan` | Renderer for 26.x clients (passed as `--graphicsBackend`). Older versions always use OpenGL. |
+| `-LwjglVersion 3.3.3` | Versions before 26 only. Runs the game on this LWJGL version, like a launcher override. |
+| `-GlfwLibrary <file>` | Versions before 26 only. Makes the game load this GLFW file, like Prism's custom GLFW setting. Use a name other than `glfw.dll` to check that Toolscreen still finds it. |
 | `-Filter mode.,input.` | Run only tests whose name contains one of the comma-separated substrings. |
+| `-RequiredTests config.load_error_screen` | Comma-separated test names that must pass. A skipped or missing one fails the run. |
 | `-ConfigFixture <file or folder>` | Seed the toolscreen folder before launch. A file becomes `config.toml` (e.g. `tests/game/fixtures/broken_config.toml` for the error screen); a folder is copied in whole (e.g. `tests/game/fixtures/corrupt_config_with_backup` for the automatic restore). |
 | `-QuickPlayWorld <name>` | 26.x only. Loads straight into a world in `out/game-tests/<version>/run/saves` and holds the tests until it has loaded. Create the world once by hand: run with `-KeepGameOpen -Filter none` and use Singleplayer → Create New World. |
 | `-WindowMode borderless\|fullscreen` | Runs the tests at monitor size, through Toolscreen's borderless toggle or the game's F11 fullscreen. |
