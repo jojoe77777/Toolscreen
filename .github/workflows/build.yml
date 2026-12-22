@@ -95,17 +95,8 @@ jobs:
               restore-keys: |
                 windows-${{ matrix.arch }}-vcpkg-binary-v2-
 
-          - name: Restore prebuilt liblogger cache
-            id: prebuilt_liblogger_cache
-            uses: actions/cache@v4
-            with:
-              path: out/prebuilt-liblogger
-              key: windows-${{ matrix.arch }}-prebuilt-liblogger-v2-${{ hashFiles('liblogger/LibLoggerVersion.cmake', 'scripts/fetch_signed_liblogger.ps1') }}
-              restore-keys: |
-                windows-${{ matrix.arch }}-prebuilt-liblogger-v2-
-
+      # Do not cache this. The signed release is replaced in place, so no key based on the sources can tell when it changed.
       - name: Fetch latest signed liblogger artifacts
-        if: ${{ steps.prebuilt_liblogger_cache.outputs.cache-hit != 'true' }}
         shell: pwsh
         env:
           GITHUB_TOKEN: ${{ github.token }}

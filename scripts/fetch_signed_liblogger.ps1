@@ -38,22 +38,27 @@ function Remove-IfExists {
     }
 }
 
-function Download-AssetsDirect {
+# Replaces the existing files only after every download succeeded.
+function Save-Assets {
     param(
-        [string]$BaseUrl,
+        [hashtable]$Urls,
         [string]$TargetDirectory,
-        [string[]]$Names,
         [hashtable]$RequestHeaders
     )
 
-    foreach ($assetName in $Names) {
-        $destinationPath = Join-Path $TargetDirectory $assetName
-        Remove-IfExists -Path $destinationPath
-        try {
-            Invoke-WebRequest -Uri "$BaseUrl/$assetName" -Headers $RequestHeaders -OutFile $destinationPath
-        } catch {
-            Remove-IfExists -Path $destinationPath
-            throw
+    $temporarySuffix = ".download-$PID"
+    try {
+        foreach ($assetName in $Urls.Keys) {
+            $temporaryPath = Join-Path $TargetDirectory "$assetName$temporarySuffix"
+            Invoke-WebRequest -Uri $Urls[$assetName] -Headers $RequestHeaders -OutFile $temporaryPath
+        }
+        foreach ($assetName in $Urls.Keys) {
+            $destinationPath = Join-Path $TargetDirectory $assetName
+            Move-Item -Path "$destinationPath$temporarySuffix" -Destination $destinationPath -Force
+        }
+    } finally {
+        foreach ($assetName in $Urls.Keys) {
+            Remove-IfExists -Path (Join-Path $TargetDirectory "$assetName$temporarySuffix")
         }
     }
 }
@@ -63,8 +68,13 @@ $releaseUrl = "https://api.github.com/repos/$Owner/$Repository/releases/tags/$Re
 
 New-Item -ItemType Directory -Force -Path $DestinationDirectory | Out-Null
 
+$assetUrls = @{}
+foreach ($assetName in $assetNames) {
+    $assetUrls[$assetName] = "$releaseDownloadBaseUrl/$assetName"
+}
+
 try {
-    Download-AssetsDirect -BaseUrl $releaseDownloadBaseUrl -TargetDirectory $DestinationDirectory -Names $assetNames -RequestHeaders $headers
+    Save-Assets -Urls $assetUrls -TargetDirectory $DestinationDirectory -RequestHeaders $headers
 } catch {
     try {
         $release = Invoke-RestMethod -Uri $releaseUrl -Headers $headers
@@ -79,10 +89,9 @@ try {
             throw "Release '$ReleaseTag' is missing required asset '$assetName'."
         }
 
-        $destinationPath = Join-Path $DestinationDirectory $assetName
-        Remove-IfExists -Path $destinationPath
-        Invoke-WebRequest -Uri $asset.browser_download_url -Headers $headers -OutFile $destinationPath
+        $assetUrls[$assetName] = $asset.browser_download_url
     }
+    Save-Assets -Urls $assetUrls -TargetDirectory $DestinationDirectory -RequestHeaders $headers
 }
 
 Write-Host "Downloaded signed liblogger assets to $DestinationDirectory"
