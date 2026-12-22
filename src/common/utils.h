@@ -9,6 +9,7 @@
 #include <chrono>
 #include <fstream>
 #include <mutex>
+#include <set>
 #include <shared_mutex>
 #include <sstream>
 #include <string>
@@ -348,8 +349,19 @@ void LogCategory(const char* category, const std::string& message);
 
 std::wstring Utf8ToWide(const std::string& utf8_string);
 std::string WideToUtf8(const std::wstring& wstr);
+// The Windows message for an error code as UTF-8. std::error_code::message() returns ANSI text.
+std::string WindowsErrorText(DWORD error);
+// Empty when the variable is not set. getenv would lose characters outside the ANSI code page.
+std::wstring GetEnvironmentVariableWide(const wchar_t* name);
 std::string SanitizePathForDisplay(const std::string& path);
 std::wstring SanitizePathForDisplay(const std::wstring& path);
+// Hides the values of launcher arguments such as --accessToken and --username in a command line or log text.
+std::string HideAccountArguments(const std::string& text);
+std::wstring HideAccountArguments(const std::wstring& text);
+// Adds the names and UUIDs (32 lower case digits) of the account that a command line or a Minecraft log names.
+void FindPlayer(const std::string& text, std::set<std::string>& names, std::set<std::string>& uuids);
+// Replaces them in a log, and the network addresses of players who joined or left. Names count as whole words only.
+std::string HidePlayer(const std::string& text, const std::set<std::string>& names, const std::set<std::string>& uuids);
 std::string FileNameForDisplay(const std::string& path);
 std::wstring GetToolscreenPath();
 // Flushes queued log lines, giving up if the log file lock is not free within lockTimeoutMs.

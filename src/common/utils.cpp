@@ -31,8 +31,10 @@ extern std::atomic<GLuint> g_cachedGameTextureId;
 #include <iomanip>
 #include <iostream>
 #include <limits>
+#include <map>
 #include <shared_mutex>
 #include <sstream>
+#include <string_view>
 #include <thread>
 #include <unordered_set>
 #include <utility>
@@ -170,15 +172,8 @@ extern "C" void abort() {
     if (lastError != 0) {
         contextSs << "GetLastError: " << lastError << " (0x" << std::hex << lastError << std::dec << ")";
 
-        LPSTR messageBuffer = nullptr;
-        size_t size = FormatMessageA(FORMAT_MESSAGE_ALLOCATE_BUFFER | FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS, NULL,
-                                     lastError, MAKELANGID(LANG_NEUTRAL, SUBLANG_DEFAULT), (LPSTR)&messageBuffer, 0, NULL);
-        if (size > 0 && messageBuffer) {
-            std::string errorMsg(messageBuffer, size);
-            while (!errorMsg.empty() && (errorMsg.back() == '\n' || errorMsg.back() == '\r')) { errorMsg.pop_back(); }
-            contextSs << " - " << errorMsg;
-            LocalFree(messageBuffer);
-        }
+        const std::string errorMsg = WindowsErrorText(lastError);
+        if (!errorMsg.empty()) { contextSs << " - " << errorMsg; }
         contextSs << std::endl;
     }
 
@@ -1244,12 +1239,31 @@ std::wstring Utf8ToWide(const std::string& utf8_string) {
     return wstr_to;
 }
 
+std::wstring GetEnvironmentVariableWide(const wchar_t* name) {
+    std::wstring value;
+    DWORD length = GetEnvironmentVariableW(name, nullptr, 0);
+    while (length > value.size()) {
+        value.resize(length);
+        length = GetEnvironmentVariableW(name, value.data(), static_cast<DWORD>(value.size()));
+    }
+    value.resize(length);
+    return value;
+}
+
 std::string WideToUtf8(const std::wstring& wstr) {
     if (wstr.empty()) return std::string();
     int size_needed = WideCharToMultiByte(CP_UTF8, 0, &wstr[0], (int)wstr.size(), NULL, 0, NULL, NULL);
     std::string strTo(size_needed, 0);
     WideCharToMultiByte(CP_UTF8, 0, &wstr[0], (int)wstr.size(), &strTo[0], size_needed, NULL, NULL);
     return strTo;
+}
+
+std::string WindowsErrorText(DWORD error) {
+    wchar_t text[512];
+    DWORD length = FormatMessageW(FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS, NULL, error, 0, text,
+                                  static_cast<DWORD>(std::size(text)), NULL);
+    while (length > 0 && (text[length - 1] == L'\n' || text[length - 1] == L'\r')) { length--; }
+    return WideToUtf8(std::wstring(text, length));
 }
 
 #include "common/path_sanitize.inl"

@@ -2,12 +2,15 @@
 #include <ShlObj.h>
 #include <Shlwapi.h>
 
+#include <algorithm>
 #include <cstdlib>
 #include <cstring>
 #include <cwctype>
 #include <functional>
 #include <iostream>
+#include <set>
 #include <string>
+#include <string_view>
 #include <vector>
 
 static std::wstring Utf8ToWide(const std::string& utf8_string) {
@@ -28,6 +31,10 @@ static std::string WideToUtf8(const std::wstring& wstr) {
 
 std::string SanitizePathForDisplay(const std::string& path);
 std::wstring SanitizePathForDisplay(const std::wstring& path);
+std::string HideAccountArguments(const std::string& text);
+std::wstring HideAccountArguments(const std::wstring& text);
+void FindPlayer(const std::string& text, std::set<std::string>& names, std::set<std::string>& uuids);
+std::string HidePlayer(const std::string& text, const std::set<std::string>& names, const std::set<std::string>& uuids);
 
 #include "common/path_sanitize.inl"
 
@@ -101,6 +108,107 @@ void FileNameEmptyPassthrough() {
     CheckStrEq(FileNameForDisplay(""), "", "empty filename");
 }
 
+void AccountArgumentsHidden() {
+    CheckStrEq(HideAccountArguments("java --username Steve --version 1.16.1 --accessToken abc.DEF-1_2 --uuid 0123 --gameDir C:\\mc"),
+               "java --username <hidden> --version 1.16.1 --accessToken <hidden> --uuid <hidden> --gameDir C:\\mc",
+               "space separated values");
+    CheckStrEq(HideAccountArguments("--accessToken=abc --version=1.21"), "--accessToken=<hidden> --version=1.21", "equals form");
+    CheckStrEq(HideAccountArguments("--ACCESSTOKEN abc --XUID=5"), "--ACCESSTOKEN <hidden> --XUID=<hidden>", "letter case");
+    CheckStrEq(HideAccountArguments("--accessToken abc"), "--accessToken <hidden>", "value at the end");
+    CheckStrEq(WideToUtf8(HideAccountArguments(std::wstring(L"--accessToken abc --demo"))), "--accessToken <hidden> --demo",
+               "wide overload");
+}
+
+void AccountArgumentsHiddenWhenQuoted() {
+    CheckStrEq(HideAccountArguments("--accessToken \"a b\" --demo"), "--accessToken \"<hidden>\" --demo", "quoted value");
+    CheckStrEq(HideAccountArguments("--accessToken=\"a b\" --demo"), "--accessToken=\"<hidden>\" --demo", "quoted value after equals");
+    CheckStrEq(HideAccountArguments("\"--accessToken\" \"a b\" --demo"), "\"--accessToken\" \"<hidden>\" --demo", "quoted name");
+    CheckStrEq(HideAccountArguments("\"--accessToken=a b\" --demo"), "\"--accessToken=<hidden>\" --demo", "quoted argument");
+    CheckStrEq(HideAccountArguments("--userProperties \"{\\\"t\\\":[\\\"x y\\\"]}\" --demo"), "--userProperties \"<hidden>\" --demo",
+               "escaped quotes inside a value");
+    CheckStrEq(HideAccountArguments("--username \"\" --uuid 0123"), "--username \"\" --uuid <hidden>", "empty quoted value");
+}
+
+void AccountArgumentsHiddenInLogText() {
+    CheckStrEq(HideAccountArguments("args: [--accessToken, abc, --version, 1.8, --uuid, 0123]\r\nnext line\r\n"),
+               "args: [--accessToken, <hidden>, --version, 1.8, --uuid, <hidden>]\r\nnext line\r\n", "Java list form");
+    CheckStrEq(HideAccountArguments("cmd --accessToken abc\nnext line"), "cmd --accessToken <hidden>\nnext line", "stops at line end");
+    CheckStrEq(HideAccountArguments("cmd --accessToken \"abc\nnext line"), "cmd --accessToken \"<hidden>\nnext line", "unclosed quote");
+    CheckStrEq(HideAccountArguments("--username --uuid 0123"), "--username --uuid <hidden>", "missing value");
+}
+
+void OtherTextKeepsAccountWords() {
+    const std::string text = "\xC3\xA9 -- accessToken abc --usernameHint abc --versionType release username=Steve --accessToken";
+    CheckStrEq(HideAccountArguments(text), text, "text without account arguments");
+    CheckStrEq(HideAccountArguments(""), "", "empty text");
+}
+
+const std::string kUuid = "0123abcd-4567-89ef-0123-456789abcdef";
+const std::string kUuidDigits = "0123abcd456789ef0123456789abcdef";
+
+void CheckPlayer(const std::string& text, const std::string& name, const std::string& uuid, const std::string& label) {
+    std::set<std::string> names;
+    std::set<std::string> uuids;
+    FindPlayer(text, names, uuids);
+    std::string foundNames;
+    std::string foundUuids;
+    for (const std::string& found : names) { foundNames += found + ";"; }
+    for (const std::string& found : uuids) { foundUuids += found + ";"; }
+    CheckStrEq(foundNames, name, label + " (name)");
+    CheckStrEq(foundUuids, uuid, label + " (UUID)");
+}
+
+void PlayerFound() {
+    CheckPlayer("java.exe --username Steve_1 --version 1.21 --UUID " + kUuidDigits + " --accessToken abc", "Steve_1;", kUuidDigits + ";",
+                "command line");
+    CheckPlayer("[main/INFO]: args: [--username, Steve_1, --version, 1.8]\n", "Steve_1;", "", "printed arguments");
+    CheckPlayer("--username <hidden> --uuid <hidden>", "", "", "arguments that are hidden already");
+    CheckPlayer("[12:34:56] [Client thread/INFO]: Setting user: Steve_1\r\n[12:35:00] [Client thread/INFO]: [CHAT] <Alex> Setting user: the\r\n"
+                "[12:35:01] [Client thread/INFO]: [CHAT] <Alex> add --username and --version\r\n",
+                "Steve_1;", "", "start of the game");
+    CheckPlayer("[12:34:56] [Client thread/INFO]: (Session ID is token:abc:" + kUuidDigits + ")\r\n", "", kUuidDigits + ";", "session");
+    CheckPlayer("[12:34:56] [Server thread/INFO]: Steve_1[local:E:1a2b3c4d] logged in with entity id 1 at (0.5, 64.0, 0.5)\n"
+                "[12:34:57] [Server thread/INFO]: Alex[/192.168.1.5:54321] logged in with entity id 2 at (0.5, 64.0, 0.5)\n",
+                "Steve_1;", "", "own world");
+    CheckPlayer("[12:34:56] [User Authenticator #1/INFO]: UUID of player Alex is 0123ABCD-4567-89EF-0123-456789ABCDEF\n", "", kUuidDigits + ";",
+                "login");
+    CheckPlayer("--uuid 00000000-0000-0000-0000-000000000000 --username", "", "", "no account");
+}
+
+void PlayerHidden() {
+    const auto hide = [](const std::string& text, const std::string& name) { return HidePlayer(text, { name }, { kUuidDigits }); };
+
+    CheckStrEq(hide("Steve <Steve> Steve's STeve Steve2 _Steve \xC2\xA7" "aSteve\xC2\xA7r \xE6\xAD\xA1Steve\xE5\x8A\xA0\n", "Steve"),
+               "<player> <<player>> <player>'s STeve Steve2 _Steve \xC2\xA7" "a<player>\xC2\xA7r \xE6\xAD\xA1<player>\xE5\x8A\xA0\n", "whole words");
+    CheckStrEq(hide(kUuid + ".dat 0123ABCD456789EF0123456789ABCDEF " + kUuidDigits + "0 1123abcd-4567-89ef-0123-456789abcdef", "Steve"),
+               "<hidden>.dat <hidden> " + kUuidDigits + "0 1123abcd-4567-89ef-0123-456789abcdef", "UUIDs");
+    CheckStrEq(hide("[12:34:56] [Server thread/INFO]: Alex[/192.168.1.5:54321] logged in with entity id 2 at (0.5, 64.0, 0.5)\n", "Steve"),
+               "[12:34:56] [Server thread/INFO]: Alex[<hidden>] logged in with entity id 2 at (0.5, 64.0, 0.5)\n", "address");
+    CheckStrEq(hide("Steve[/[0:0:0:0:0:0:0:1%5]:54321] logged in with entity id 2", "Steve"), "<player>[<hidden>] logged in with entity id 2",
+               "IPv6 address");
+    CheckStrEq(hide("Alex (/127.0.0.1:50000) lost connection: a/b\nConnecting to /127.0.0.1:50000", "Steve"),
+               "Alex (<hidden>) lost connection: a/b\nConnecting to /127.0.0.1:50000", "address of a player who leaves");
+    CheckStrEq(hide("Failed to handle packet for /127.0.0.1:50000", "Steve"), "Failed to handle packet for <hidden>", "address after a network error");
+    CheckStrEq(hide("", "Steve"), "", "empty text");
+}
+
+void PlayerWithOrdinaryNameHidden() {
+    const auto hide = [](const std::string& text, const std::string& name) { return HidePlayer(text, { name }, {}); };
+
+    CheckStrEq(hide("[12:34:56] [Render thread/INFO]: Render joined the game", "Render"),
+               "[12:34:56] [Render thread/INFO]: <player> joined the game", "thread name");
+    CheckStrEq(hide("[12:34:56] [main/INFO] [main]: Loading main\n[23Dec2026 12:34:56.789] [main/INFO] [net.main/]: main\n", "main"),
+               "[12:34:56] [main/INFO] [main]: Loading <player>\n[23Dec2026 12:34:56.789] [main/INFO] [net.main/]: <player>\n", "Forge header");
+    CheckStrEq(hide("net.minecraft.client.main.Main: main\n\tat a.b(main:1)\n", "main"),
+               "net.minecraft.client.main.Main: <player>\n\tat a.b(main:1)\n", "class names");
+    CheckStrEq(hide("[12:34:56] [main/INFO]: [CHAT] [main: x]: main", "main"), "[12:34:56] [main/INFO]: [CHAT] [<player>: x]: <player>",
+               "brackets in the message");
+    for (const std::string name : { "12", "ab", "2026" }) {
+        CheckStrEq(hide("Setting user: " + name + "\n<" + name + "> " + name + "\n" + name + " left the game\n", name),
+                   "Setting user: <player>\n<<player>> " + name + "\n<player> left the game\n", "ambiguous name " + name);
+    }
+}
+
 struct TestCase {
     const char* name;
     std::function<void()> run;
@@ -120,6 +228,13 @@ const std::vector<TestCase>& Registry() {
         {"filename_from_forward_slash_path", &FileNameFromForwardSlashPath},
         {"filename_no_separator_passthrough", &FileNameNoSeparatorPassthrough},
         {"filename_empty_passthrough", &FileNameEmptyPassthrough},
+        {"account_arguments_hidden", &AccountArgumentsHidden},
+        {"account_arguments_hidden_when_quoted", &AccountArgumentsHiddenWhenQuoted},
+        {"account_arguments_hidden_in_log_text", &AccountArgumentsHiddenInLogText},
+        {"other_text_keeps_account_words", &OtherTextKeepsAccountWords},
+        {"player_found", &PlayerFound},
+        {"player_hidden", &PlayerHidden},
+        {"player_with_ordinary_name_hidden", &PlayerWithOrdinaryNameHidden},
     };
     return cases;
 }
