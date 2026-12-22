@@ -4,6 +4,7 @@
 #include "common/i18n.h"
 #include "common/profiler.h"
 #include "common/utils.h"
+#include "config/config_toml.h"
 #include "imgui_cache.h"
 #include "imgui_impl_opengl3.h"
 #include "imgui_impl_win32.h"
@@ -129,12 +130,12 @@ const ImWchar* GetGlyphRangesOrDefault(ImFontAtlas* atlas, const std::vector<ImW
     return atlas->GetGlyphRangesDefault();
 }
 
-void AddMergedLocalizedFallbackFont(ImFontAtlas* atlas, float size, const std::vector<ImWchar>& glyphRanges) {
+void AddMergedLocalizedFallbackFont(ImFontAtlas* atlas, float size, const std::vector<ImWchar>& glyphRanges, int oversample = 2) {
     ImFontConfig mergeCfg{};
     mergeCfg.MergeMode = true;
     mergeCfg.PixelSnapH = true;
-    mergeCfg.OversampleH = 2;
-    mergeCfg.OversampleV = 2;
+    mergeCfg.OversampleH = oversample;
+    mergeCfg.OversampleV = oversample;
 
     const ImWchar* ranges = GetGlyphRangesOrDefault(atlas, glyphRanges);
 
@@ -151,6 +152,13 @@ void AddMergedLocalizedFallbackFont(ImFontAtlas* atlas, float size, const std::v
 
     mergeFonts(kCjkFallbackFontPaths, true);
     mergeFonts(kBroadScriptFallbackFontPaths, false);
+}
+
+// The fallback fonts are large files, so load them for the Ninjabrain font only when the language needs them.
+bool NinjabrainFontNeedsFallback() {
+    ImFont* font = GetNinjabrainFont();
+    const std::wstring sample = Utf8ToWide(tr("ninjabrain.failed_line1"));
+    return font && std::any_of(sample.begin(), sample.end(), [font](wchar_t c) { return !font->IsGlyphInFont(static_cast<ImWchar>(c)); });
 }
 
 }
@@ -252,6 +260,8 @@ static void RebuildImGuiFontAtlas(float scaleFactor, float keyboardPrimarySize, 
     auto nbSnap = GetConfigSnapshot();
     const NinjabrainOverlayConfig defaultNinjabrainOverlay;
     LoadNinjabrainFont(io.Fonts, nbSnap ? nbSnap->ninjabrainOverlay : defaultNinjabrainOverlay, scaleFactor);
+    // The overlay text is large, so skip oversampling to keep the Vulkan atlas, which preloads every glyph, small.
+    if (NinjabrainFontNeedsFallback()) { AddMergedLocalizedFallbackFont(io.Fonts, GetNinjabrainFontSize(), localizedGlyphRanges, 1); }
 
     io.Fonts->Build();
 
@@ -270,6 +280,7 @@ static void ConfigureImGuiFontsAndStyle(float scaleFactor) {
 
     ImGuiStyle defaultStyle;
     ImGui::GetStyle() = defaultStyle;
+    FlushDeferredThemeSave(); // or a colour edited a moment ago would be read back with its old value
     LoadTheme();
     ApplyAppearanceConfig();
     ImGui::GetStyle().ScaleAllSizes(scaleFactor);

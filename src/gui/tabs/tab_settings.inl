@@ -181,6 +181,7 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.other"))) {
         int fpsLimitValue = (g_config.fpsLimit == 0) ? 1001 : g_config.fpsLimit;
         if (ImGui::SliderInt("##fpsLimit", &fpsLimitValue, 30, 1001, fpsLimitValue == 1001 ? trc("label.unlimited") : "%d fps")) {
             g_config.fpsLimit = (fpsLimitValue == 1001) ? 0 : fpsLimitValue;
+            g_config.fpsLimitOnVulkan = true;
             g_configIsDirty = true;
         }
         ImGui::SameLine();
@@ -468,7 +469,9 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.other"))) {
             ImGui::SameLine();
             HelpMarker(trc("settings.tooltip.limit_capture_framerate"));
             ImGui::Spacing();
+            ImGui::BeginDisabled(GetRenderBackend() == RenderBackend::Vulkan);
             if (ImGui::Checkbox(trc("settings.delay_rendering_until_finished"), &g_config.debug.delayRenderingUntilFinished)) { g_configIsDirty = true; }
+            ImGui::EndDisabled();
             ImGui::SameLine();
             HelpMarker(trc("settings.tooltip.delay_rendering_until_finished"));
             ImGui::Spacing();

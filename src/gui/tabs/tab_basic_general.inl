@@ -217,6 +217,14 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.general"))) {
 
     if (SyncPreemptiveFromEyeZoom()) { g_configIsDirty = true; }
 
+    auto ResizeGameIfModeActive = [&](const std::string& editedModeId, const char* resizeSource) {
+        // Preemptive copies the EyeZoom size, so an EyeZoom edit resizes it too.
+        const bool editedModeActive = EqualsIgnoreCase(g_currentModeId, editedModeId) ||
+                                      (EqualsIgnoreCase(editedModeId, "EyeZoom") && EqualsIgnoreCase(g_currentModeId, "Preemptive"));
+        HWND hwnd = g_minecraftHwnd.load();
+        if (editedModeActive && hwnd) { PublishConfigAndResizeActiveMode(hwnd, resizeSource); }
+    };
+
     auto RenderModeTableRow = [&](const std::string& modeId, const char* label, const char* hotkeyLabel, int defaultWidth,
                                   int defaultHeight, int maxWidth, int maxHeight,
                                   EyeZoomInlineKind eyezoomInline = EyeZoomInlineKind::None, bool readOnlyDimensions = false) {
@@ -266,28 +274,26 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.general"))) {
                         modeConfig->stretch.y = 0;
                         modeConfig->stretch.width = safeMaxWidth;
                         modeConfig->stretch.height = safeMaxHeight;
-                        if (g_currentModeId == modeId) {
-                            HWND hwnd = g_minecraftHwnd.load();
-                            if (hwnd) {
-                                RetargetActiveModeTransition(*modeConfig);
-                                PublishGuiConfigSnapshot();
-                                RequestWindowClientResize(hwnd, modeConfig->width, modeConfig->height, "gui:basic_fullscreen_width_slider");
-                            }
-                        }
                     }
                     g_configIsDirty = true;
+                    ResizeGameIfModeActive(modeId, "gui:basic_width_slider");
                 }
             } else {
                 const float spinnerInputWidth = (std::max)(1.0f, widthColumnAvail - (ImGui::GetFrameHeight() * 2.0f) - 6.0f);
-                if (Spinner("##w", &modeConfig->width, 10, 1, maxWidth, spinnerInputWidth, 3)) {
+                if (SpinnerDeferredTextInput("##w", &modeConfig->width, 10, 1, maxWidth, spinnerInputWidth, 3)) {
                     if (EqualsIgnoreCase(modeId, "EyeZoom")) {
                         modeConfig->manualWidth = modeConfig->width;
+                        g_config.eyezoom.windowWidth = modeConfig->width;
                         if (SyncPreemptiveFromEyeZoom()) { g_configIsDirty = true; }
                     }
                     modeConfig->relativeWidth = -1.0f;
                     g_configIsDirty = true;
+                    ResizeGameIfModeActive(modeId, "gui:basic_width_spinner");
                 }
             }
+#ifdef TOOLSCREEN_GUI_INTEGRATION_TESTS
+            RecordGuiTestInteractionRect(("general.mode_width." + modeId).c_str(), ImGui::GetItemRectMin(), ImGui::GetItemRectMax());
+#endif
             ImGui::PopID();
         }
 
@@ -313,26 +319,21 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.general"))) {
                         modeConfig->stretch.y = 0;
                         modeConfig->stretch.width = safeMaxWidth;
                         modeConfig->stretch.height = safeMaxHeight;
-                        if (g_currentModeId == modeId) {
-                            HWND hwnd = g_minecraftHwnd.load();
-                            if (hwnd) {
-                                RetargetActiveModeTransition(*modeConfig);
-                                PublishGuiConfigSnapshot();
-                                RequestWindowClientResize(hwnd, modeConfig->width, modeConfig->height, "gui:basic_fullscreen_height_slider");
-                            }
-                        }
                     }
                     g_configIsDirty = true;
+                    ResizeGameIfModeActive(modeId, "gui:basic_height_slider");
                 }
             } else {
                 const float spinnerInputWidth = (std::max)(1.0f, heightColumnAvail - (ImGui::GetFrameHeight() * 2.0f) - 6.0f);
-                if (Spinner("##h", &modeConfig->height, 10, 1, maxHeight, spinnerInputWidth, 3)) {
+                if (SpinnerDeferredTextInput("##h", &modeConfig->height, 10, 1, maxHeight, spinnerInputWidth, 3)) {
                     if (EqualsIgnoreCase(modeId, "EyeZoom")) {
                         modeConfig->manualHeight = modeConfig->height;
+                        g_config.eyezoom.windowHeight = modeConfig->height;
                         if (SyncPreemptiveFromEyeZoom()) { g_configIsDirty = true; }
                     }
                     modeConfig->relativeHeight = -1.0f;
                     g_configIsDirty = true;
+                    ResizeGameIfModeActive(modeId, "gui:basic_height_spinner");
                 }
             }
             ImGui::PopID();
@@ -348,7 +349,7 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.general"))) {
             ImGui::PushID((std::string("eyezoom_inline_settings_") + modeId).c_str());
 
             if (eyezoomInline == EyeZoomInlineKind::CopiedFromEyeZoom) {
-                ImGui::PushTextWrapPos(ImGui::GetCursorScreenPos().x + ImGui::GetContentRegionAvail().x);
+                ImGui::PushTextWrapPos(0.0f);
                 ImGui::TextDisabled("%s", trc("modes.preemptive.copied_from_eyezoom"));
                 ImGui::PopTextWrapPos();
                 ImGui::PopID();
@@ -432,7 +433,7 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.general"))) {
     ImGui::Text(trc("general.global_sensitivity"));
     ImGui::SameLine();
     ImGui::SetNextItemWidth(200);
-    if (ImGui::SliderFloat("##globalSensBasic", &g_config.mouseSensitivity, 0.001f, 10.0f, "%.3fx")) { g_configIsDirty = true; }
+    MouseSensitivitySlider("##globalSensBasic", g_config.mouseSensitivity, g_config.mouseSensitivityExact);
     ImGui::SameLine();
     HelpMarker(trc("general.sens.tooltip.global_sensitivity"));
 
@@ -443,10 +444,8 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.general"))) {
             ImGui::Text(trc("general.eyezoom_sensitivity"));
             ImGui::SameLine();
             ImGui::SetNextItemWidth(200);
-            if (ImGui::SliderFloat("##eyezoomSensBasic", &eyezoomMode->modeSensitivity, 0.001f, 10.0f, "%.3fx")) {
-                if (eyezoomMode->modeSensitivity < 0.001f) eyezoomMode->modeSensitivity = 0.001f;
+            if (MouseSensitivitySlider("##eyezoomSensBasic", eyezoomMode->modeSensitivity, eyezoomMode->modeSensitivityExact)) {
                 eyezoomMode->sensitivityOverrideEnabled = true;
-                g_configIsDirty = true;
             }
             ImGui::SameLine();
             HelpMarker(trc("general.sens.tooltip.eyezoom_sensitivity"));
@@ -460,10 +459,8 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.general"))) {
             ImGui::Text(trc("general.preemptive_sensitivity"));
             ImGui::SameLine();
             ImGui::SetNextItemWidth(200);
-            if (ImGui::SliderFloat("##preemptiveSensBasic", &preemptiveMode->modeSensitivity, 0.001f, 10.0f, "%.3fx")) {
-                if (preemptiveMode->modeSensitivity < 0.001f) preemptiveMode->modeSensitivity = 0.001f;
+            if (MouseSensitivitySlider("##preemptiveSensBasic", preemptiveMode->modeSensitivity, preemptiveMode->modeSensitivityExact)) {
                 preemptiveMode->sensitivityOverrideEnabled = true;
-                g_configIsDirty = true;
             }
             ImGui::SameLine();
             HelpMarker(trc("general.sens.tooltip.preemptive_sensitivity"));
@@ -543,7 +540,11 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.general"))) {
         if (ImGui::Checkbox(trc("general.ninjabrainbot_overlay_api"), &ninjabrainApiEnabled)) {
             g_config.ninjabrainOverlay.enabled = ninjabrainApiEnabled;
             g_configIsDirty = true;
+            ApplyNinjabrainOverlayEnabledChange();
         }
+#ifdef TOOLSCREEN_GUI_INTEGRATION_TESTS
+        RecordGuiTestInteractionRect("general.ninjabrainbot_overlay_api", ImGui::GetItemRectMin(), ImGui::GetItemRectMax());
+#endif
     }
 
     ImGui::SeparatorText(trc("general.mirrors"));

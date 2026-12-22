@@ -36,7 +36,7 @@ std::atomic<bool> g_supportersLoaded{ false };
 std::atomic<bool> g_supportersFetchEverFailed{ false };
 static std::atomic<bool> g_supportersFetchStarted{ false };
 static std::atomic<bool> g_supportersFetchStopRequested{ false };
-static std::thread g_supportersFetchThread;
+static std::thread& g_supportersFetchThread = *new std::thread; // never destroyed, see g_monitorThread
 static std::mutex g_supportersFetchWaitMutex;
 static std::condition_variable g_supportersFetchWaitCv;
 std::atomic<bool> g_supporterTierTexturesDirty{ false };

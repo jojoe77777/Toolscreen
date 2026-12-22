@@ -37,30 +37,24 @@ if (BeginSelectableSettingsNestedTabItem(trc("tabs.browser_overlays"))) {
 
         ImGui::SameLine();
 
-        std::string oldOverlayName = overlay.name;
         bool nodeOpen = ImGui::TreeNodeEx("##browser_overlay_node", ImGuiTreeNodeFlags_SpanAvailWidth, "%s", overlay.name.c_str());
 
+        const PendingNameEdit& nameEdit = s_browserOverlayNameEdit;
+        // Collapsing the section hides the field before it can report the end of the edit.
+        if (!nodeOpen && nameEdit.index == (int)i) { FinishBrowserOverlayNameEdit(); }
+
         if (nodeOpen) {
-            bool hasDuplicate = HasDuplicateBrowserOverlayName(overlay.name, i);
+            std::string overlayName = (nameEdit.index == (int)i) ? nameEdit.newName : overlay.name;
+            bool hasDuplicate = HasDuplicateBrowserOverlayName(overlayName, i);
             if (hasDuplicate) {
                 ImGui::PushStyleColor(ImGuiCol_FrameBg, ImVec4(0.6f, 0.2f, 0.2f, 1.0f));
                 ImGui::PushStyleColor(ImGuiCol_FrameBgHovered, ImVec4(0.7f, 0.3f, 0.3f, 1.0f));
                 ImGui::PushStyleColor(ImGuiCol_FrameBgActive, ImVec4(0.8f, 0.3f, 0.3f, 1.0f));
             }
 
-            if (ImGui::InputText(trc("browser.overlays_name"), &overlay.name)) {
-                if (!HasDuplicateBrowserOverlayName(overlay.name, i)) {
-                    g_configIsDirty = true;
-                    if (oldOverlayName != overlay.name) {
-                        RemoveBrowserOverlayFromCache(oldOverlayName);
-                        for (auto& mode : g_config.modes) {
-                            RenameModeSource(mode, ModeSourceType::BrowserOverlay, oldOverlayName, overlay.name);
-                        }
-                    }
-                } else {
-                    overlay.name = oldOverlayName;
-                }
-            }
+            ImGui::InputText(trc("browser.overlays_name"), &overlayName);
+            RecordConfigSearchSectionInteractionRect("browser_overlay.name");
+            UpdatePendingNameEdit(s_browserOverlayNameEdit, (int)i, overlay.name, overlayName, FinishBrowserOverlayNameEdit);
 
             if (hasDuplicate) { ImGui::PopStyleColor(3); }
             if (hasDuplicate) {
@@ -269,11 +263,17 @@ if (BeginSelectableSettingsNestedTabItem(trc("tabs.browser_overlays"))) {
                 ImGui::Text("Key %zu:", k + 1);
                 ImGui::SameLine();
                 ImGui::PushItemWidth(150.0f);
-                if (ImGui::ColorEdit3("##browser_color", &ck.color.r, ImGuiColorEditFlags_NoLabel)) g_configIsDirty = true;
+                if (ImGui::ColorEdit3("##browser_color", &ck.color.r, ImGuiColorEditFlags_NoLabel)) {
+                    ck.vulkanEncoded = false;
+                    g_configIsDirty = true;
+                }
                 ImGui::PopItemWidth();
                 ImGui::SameLine();
                 ImGui::PushItemWidth(80.0f);
-                if (ImGui::SliderFloat("##browser_sens", &ck.sensitivity, 0.001f, 1.0f, "%.3f")) g_configIsDirty = true;
+                if (ImGui::SliderFloat("##browser_sens", &ck.sensitivity, 0.001f, 1.0f, "%.3f")) {
+                    ck.vulkanEncoded = false;
+                    g_configIsDirty = true;
+                }
                 ImGui::PopItemWidth();
                 ImGui::SameLine();
                 if (ImGui::Button("X##remove_browser_color_key")) { colorKeyToRemove = static_cast<int>(k); }
@@ -299,6 +299,7 @@ if (BeginSelectableSettingsNestedTabItem(trc("tabs.browser_overlays"))) {
 
             ImGui::SeparatorText(trc("browser.overlays_border"));
             if (ImGui::Checkbox((tr("browser.overlays_enable_border") + "##BrowserOverlay").c_str(), &overlay.border.enabled)) {
+                overlay.border.vulkanOldPlacement = false;
                 g_configIsDirty = true;
             }
 
@@ -312,13 +313,20 @@ if (BeginSelectableSettingsNestedTabItem(trc("tabs.browser_overlays"))) {
 
                 ImGui::Text(trc("images.border_width"));
                 ImGui::SetNextItemWidth(100);
-                if (Spinner("##BrowserOverlayBorderWidth", &overlay.border.width, 1, 1, 50)) { g_configIsDirty = true; }
+                if (Spinner("##BrowserOverlayBorderWidth", &overlay.border.width, 1, 1, 50)) {
+                    overlay.border.vulkanOldPlacement = false;
+                    g_configIsDirty = true;
+                }
                 ImGui::SameLine();
                 ImGui::TextDisabled(trc("label.px"));
 
                 ImGui::Text(trc("images.border_radius"));
                 ImGui::SetNextItemWidth(100);
-                if (Spinner("##BrowserOverlayBorderRadius", &overlay.border.radius, 1, 0, 100)) { g_configIsDirty = true; }
+                if (Spinner("##BrowserOverlayBorderRadius", &overlay.border.radius, 1, 0, 100)) {
+                    overlay.border.vulkanOldPlacement = false;
+                    overlay.border.openGlOldCorners = false;
+                    g_configIsDirty = true;
+                }
                 ImGui::SameLine();
                 ImGui::TextDisabled(trc("label.px"));
             }
@@ -342,7 +350,7 @@ if (BeginSelectableSettingsNestedTabItem(trc("tabs.browser_overlays"))) {
     ImGui::Separator();
     if (ImGui::Button(trc("browser.overlays_add_new_browser_overlay"))) {
         BrowserOverlayConfig newOverlay;
-        newOverlay.name = tr("browser.overlays_new_browser_overlay") + " " + std::to_string(g_config.browserOverlays.size() + 1);
+        newOverlay.name = MakeUniqueItemName(tr("browser.overlays_new_browser_overlay"), g_config.browserOverlays.size(), &HasDuplicateBrowserOverlayName);
         newOverlay.relativeTo = "centerViewport";
         g_config.browserOverlays.push_back(newOverlay);
         g_configIsDirty = true;

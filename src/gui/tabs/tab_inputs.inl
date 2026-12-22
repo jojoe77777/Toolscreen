@@ -52,7 +52,7 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                     RawInputSensitivityNote();
                     ImGui::Text(trc("label.mouse_sensitivity"));
                     ImGui::SetNextItemWidth(600);
-                    if (ImGui::SliderFloat("##mouseSensitivity", &g_config.mouseSensitivity, 0.001f, 10.0f, "%.3fx")) { g_configIsDirty = true; }
+                    MouseSensitivitySlider("##mouseSensitivity", g_config.mouseSensitivity, g_config.mouseSensitivityExact);
                     ImGui::SameLine();
                     HelpMarker(trc("tooltip.mouse_sensitivity"));
 
@@ -316,12 +316,18 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                         ImGui::Text(trc("cursor_trail.lifetime_ms"));
                         ImGui::SetNextItemWidth(sliderW);
                         if (ImGui::SliderInt("##cursor_trail_lifetime", &trail.lifetimeMs, 50, 500, "%d ms",
-                                             ImGuiSliderFlags_AlwaysClamp)) { g_configIsDirty = true; }
+                                             ImGuiSliderFlags_AlwaysClamp)) {
+                            trail.linearFade = false;
+                            g_configIsDirty = true;
+                        }
 
                         ImGui::Text(trc("cursor_trail.opacity"));
                         ImGui::SetNextItemWidth(sliderW);
                         if (ImGui::SliderFloat("##cursor_trail_opacity", &trail.opacity, 0.0f, 1.0f, "%.2f",
-                                               ImGuiSliderFlags_AlwaysClamp)) { g_configIsDirty = true; }
+                                               ImGuiSliderFlags_AlwaysClamp)) {
+                            trail.linearFade = false;
+                            g_configIsDirty = true;
+                        }
 
                         ImGui::Text(trc("cursor_trail.blend_mode"));
                         ImGui::SameLine();
@@ -382,18 +388,26 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                             }
                         }
 
-                        if (ImGui::CollapsingHeader(trc("cursor_trail.advanced"))) {
+                        const bool advancedOpen = ImGui::CollapsingHeader(trc("cursor_trail.advanced"));
+                        RecordConfigSearchSectionInteractionRect("cursor_trail.advanced");
+                        if (advancedOpen) {
                             ImGui::Text(trc("cursor_trail.stamp_spacing"));
                             ImGui::SetNextItemWidth(sliderW);
                             if (ImGui::SliderInt("##cursor_trail_spacing", &trail.stampSpacingPx, 1, 64, "%d px",
-                                                 ImGuiSliderFlags_AlwaysClamp)) { g_configIsDirty = true; }
+                                                 ImGuiSliderFlags_AlwaysClamp)) {
+                                trail.carryStampSpacing = true;
+                                g_configIsDirty = true;
+                            }
                             ImGui::SameLine();
                             HelpMarker(trc("cursor_trail.tooltip.stamp_spacing"));
 
                             ImGui::Text(trc("cursor_trail.sprite_size"));
                             ImGui::SetNextItemWidth(sliderW);
                             if (ImGui::SliderInt("##cursor_trail_sprite_size", &trail.spriteSizePx, 4, 256, "%d px",
-                                                 ImGuiSliderFlags_AlwaysClamp)) { g_configIsDirty = true; }
+                                                 ImGuiSliderFlags_AlwaysClamp)) {
+                                trail.linearFade = false;
+                                g_configIsDirty = true;
+                            }
 
                             ImGui::Text(trc("cursor_trail.tail_size_scale"));
                             ImGui::SetNextItemWidth(sliderW);
@@ -405,6 +419,7 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                             ImGui::Text(trc("cursor_trail.sprite_path"));
                             ImGui::SetNextItemWidth(sliderW);
                             if (RenderMaskedPathInput("##cursor_trail_sprite_path", trail.spritePath)) {
+                                trail.linearFade = false;
                                 g_configIsDirty = true;
                             }
                             ImGui::SameLine();
@@ -413,6 +428,7 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                                     g_minecraftHwnd.load(), g_toolscreenPath, g_toolscreenPath);
                                 if (result.completed && result.success) {
                                     trail.spritePath = result.path;
+                                    trail.linearFade = false;
                                     g_configIsDirty = true;
                                 }
                             }
@@ -420,6 +436,7 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                             if (ImGui::Button((tr("button.clear") + "##cursor_trail_clear").c_str())) {
                                 if (!trail.spritePath.empty()) {
                                     trail.spritePath.clear();
+                                    trail.linearFade = false;
                                     g_configIsDirty = true;
                                 }
                             }
@@ -502,6 +519,13 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                         return (std::min)(value, useSystemKeyRepeat ? 300 : 50);
                     };
 
+                    // Moving a set value must not change what the other slider's Auto means, even if the drag passes Auto.
+                    static bool dragKeepsLegacyAuto = false;
+                    const auto updateLegacyAuto = [](bool changed, int oldValue, int newValue) {
+                        if (ImGui::IsItemActivated()) dragKeepsLegacyAuto = g_config.keyRepeatLegacyAuto && oldValue >= 0;
+                        if (changed) g_config.keyRepeatLegacyAuto = dragKeepsLegacyAuto && newValue >= 0;
+                    };
+
                     ImGui::Text(trc("inputs.key_repeat_start_delay"));
                     ImGui::SetNextItemWidth(600);
                     int startDelayValue = clampKeyRepeatStartDelayValue(g_config.keyRepeatStartDelay);
@@ -509,11 +533,13 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                     int startDelaySliderValue = (startDelayValue < 0) ? kStartDelayAutoSliderValue : startDelayValue;
                     const std::string startDelayFormat =
                         GetKeyRepeatSliderFormat(startDelayValue, ConfigDefaults::CONFIG_KEY_REPEAT_AUTO_START_DELAY_MS, useSystemKeyRepeat);
-                    if (ImGui::SliderIntDoubleClickInput("##keyRepeatStartDelay", &startDelaySliderValue, kStartDelayAutoSliderValue, 300,
-                                                         startDelayFormat.c_str(),
-                                                         ImGuiSliderFlags_AlwaysClamp)) {
-                        startDelayValue = (startDelaySliderValue == kStartDelayAutoSliderValue) ? -1 : startDelaySliderValue;
-                        startDelayValue = clampKeyRepeatStartDelayValue(startDelayValue);
+                    const bool startDelayChanged =
+                        ImGui::SliderIntDoubleClickInput("##keyRepeatStartDelay", &startDelaySliderValue, kStartDelayAutoSliderValue, 300,
+                                                         startDelayFormat.c_str(), ImGuiSliderFlags_AlwaysClamp);
+                    startDelayValue = (startDelaySliderValue == kStartDelayAutoSliderValue) ? -1 : startDelaySliderValue;
+                    startDelayValue = clampKeyRepeatStartDelayValue(startDelayValue);
+                    updateLegacyAuto(startDelayChanged, g_config.keyRepeatStartDelay, startDelayValue);
+                    if (startDelayChanged) {
                         g_config.keyRepeatStartDelay = startDelayValue;
                         g_configIsDirty = true;
                         ApplyKeyRepeatSettings();
@@ -527,10 +553,12 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                     int repeatDelayValue = clampKeyRepeatDelayValue(g_config.keyRepeatDelay);
                     const std::string repeatDelayFormat =
                         GetKeyRepeatDelaySliderFormat(repeatDelayValue, ConfigDefaults::CONFIG_KEY_REPEAT_AUTO_DELAY_MS, useSystemKeyRepeat);
-                    if (ImGui::SliderIntDoubleClickInput("##keyRepeatDelay", &repeatDelayValue, -1, useSystemKeyRepeat ? 300 : 50,
-                                                         repeatDelayFormat.c_str(),
-                                                         ImGuiSliderFlags_AlwaysClamp)) {
-                        repeatDelayValue = clampKeyRepeatDelayValue(repeatDelayValue);
+                    const bool repeatDelayChanged =
+                        ImGui::SliderIntDoubleClickInput("##keyRepeatDelay", &repeatDelayValue, -1, useSystemKeyRepeat ? 300 : 50,
+                                                         repeatDelayFormat.c_str(), ImGuiSliderFlags_AlwaysClamp);
+                    repeatDelayValue = clampKeyRepeatDelayValue(repeatDelayValue);
+                    updateLegacyAuto(repeatDelayChanged, g_config.keyRepeatDelay, repeatDelayValue);
+                    if (repeatDelayChanged) {
                         g_config.keyRepeatDelay = repeatDelayValue;
                         g_configIsDirty = true;
                         ApplyKeyRepeatSettings();
@@ -550,7 +578,7 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
 
                     if (ImGui::Checkbox(trc("inputs.enable_key_rebinding"), &g_config.keyRebinds.enabled)) {
                         if (!g_config.keyRebinds.enabled) {
-                            ReleaseActiveLowLevelRebindKeys(g_minecraftHwnd.load(std::memory_order_relaxed));
+                            ReleaseRebindOutputs(g_minecraftHwnd.load(std::memory_order_relaxed));
                         } else {
                             ReleaseHeldPassthroughRebindSources(g_minecraftHwnd.load(std::memory_order_relaxed));
                         }
@@ -611,12 +639,22 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                     trc("label.bottom_left"), trc("label.bottom_right")
                 };
                 ImGui::SetNextItemWidth(150);
-                if (ImGui::Combo(trc("inputs.indicator_position"), &g_config.keyRebinds.indicatorPosition, positionLabels, 4)) {
-                    g_configIsDirty = true;
+                const int position = std::clamp(g_config.keyRebinds.indicatorPosition, 0, 3);
+                if (ImGui::BeginCombo(trc("inputs.indicator_position"), positionLabels[position])) {
+                    for (int i = 0; i < 4; ++i) {
+                        if (ImGui::Selectable(positionLabels[i], i == position)) {
+                            g_config.keyRebinds.indicatorPosition = i;
+                            g_config.keyRebinds.indicatorTopLeftAtBottomRight = false;
+                            g_configIsDirty = true;
+                        }
+                        RecordConfigSearchSectionInteractionRect(positionLabels[i]);
+                    }
+                    ImGui::EndCombo();
                 }
+                RecordConfigSearchSectionInteractionRect("inputs.indicator_position");
 
                 auto indicatorImageField = [&](const char* label, std::string& path, const char* browseId, const char* resetId) {
-                    std::string displayName = path.empty() ? tr("label.default") : std::filesystem::path(path).filename().string();
+                    std::string displayName = path.empty() ? tr("label.default") : FileNameForDisplay(path);
                     float btnW = ImGui::CalcTextSize(displayName.c_str()).x + ImGui::GetStyle().FramePadding.x * 2.0f;
                     btnW = (std::max)(btnW, 80.0f);
                     ImGui::PushStyleVar(ImGuiStyleVar_Alpha, path.empty() ? 0.5f : 1.0f);
@@ -677,6 +715,9 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                 ImGui::Spacing();
 
                 auto getScanCodeWithExtendedFlag = [](DWORD vk) -> DWORD {
+                    // MapVirtualKey gives Pause's E1 1D sequence, which would read as Right Ctrl.
+                    if (vk == VK_PAUSE) { return 0x45; }
+
                     DWORD scan = MapVirtualKey(vk, MAPVK_VK_TO_VSC_EX);
                     if (scan == 0) { scan = MapVirtualKey(vk, MAPVK_VK_TO_VSC); }
 
@@ -728,6 +769,7 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                 static LayoutBindTarget s_layoutBindTarget = LayoutBindTarget::None;
                 static int s_layoutBindIndex = -1;
                 static uint64_t s_layoutBindLastSeq = 0;
+                static int s_layoutAddedRebindIndex = -1; // Added by starting the current edit, so cancelling removes it.
 
                 enum class LayoutUnicodeEditTarget {
                     None,
@@ -803,7 +845,7 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
 
                     std::string hex;
                     if (startsWithI("U+")) hex = s.substr(2);
-                    else if (startsWithI("\\\\u") || startsWithI("\\\\U")) hex = s.substr(2);
+                    else if (startsWithI("\\u")) hex = s.substr(2);
                     else if (startsWithI("0X")) hex = s.substr(2);
 
                     if (!hex.empty()) {
@@ -977,14 +1019,16 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                         if (fallbackVk == VK_NUMLOCK) return VkToString(VK_NUMLOCK);
                         if (fallbackVk == VK_PAUSE) return VkToString(VK_PAUSE);
                     }
+                    // getScanCodeWithExtendedFlag gives Print Screen a code that Windows has no name for.
+                    if (fallbackVk == VK_SNAPSHOT && scan == 0xE054) { return VkToString(VK_SNAPSHOT); }
 
                     LONG keyNameLParam = static_cast<LONG>((scan & 0xFF) << 16);
                     if ((scan & 0xFF00) != 0) { keyNameLParam |= (1 << 24); }
                     if (usesSpecificModifierDisplayName(normalizedFallbackVk)) {
                         return VkToString(normalizedFallbackVk);
                     }
-                    char keyName[64] = {};
-                    if (GetKeyNameTextA(keyNameLParam, keyName, sizeof(keyName)) > 0) { return std::string(keyName); }
+                    const std::string keyName = GetKeyNameUtf8(keyNameLParam);
+                    if (!keyName.empty()) { return keyName; }
 
                     DWORD scanDisplayVK = MapVirtualKey(scan, MAPVK_VSC_TO_VK_EX);
                     scanDisplayVK = normalizeModifierVkForDisplay(scanDisplayVK, scan);
@@ -1473,6 +1517,7 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                         decIfAfter(s_rebindTextOverrideVKToBind);
                         decIfAfter(s_rebindOutputScanToBind);
                         decIfAfter(s_layoutBindIndex);
+                        decIfAfter(s_layoutAddedRebindIndex);
                         decIfAfter(s_layoutContextPreferredIndex);
                         decIfAfter(s_layoutUnicodeEditIndex);
 
@@ -1648,7 +1693,9 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                     bool openRemoveCustomKeyConfirmPopup = false;
 
                     const ImGuiID rebindPopupId = ImGui::GetID(trc("inputs.rebind_config"));
+                    bool layoutContextOpenedThisFrame = false;
                     auto openRebindContextFor = [&](DWORD vk, bool openedFromCustomKey) {
+                        layoutContextOpenedThisFrame = true;
                         s_layoutContextVk = vk;
                         s_layoutContextPreferredIndex = -1;
                         s_layoutContextOpenedFromCustomKey = openedFromCustomKey;
@@ -1689,6 +1736,35 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                     auto isShiftTypesOutputDisabled = [&](const KeyRebind* rb) -> bool {
                         return rb != nullptr && rb->enabled && rb->fromKey != 0 && rb->shiftLayerEnabled &&
                                rb->shiftLayerOutputDisabled && !isConsumeOnlyLayoutRebind(rb);
+                    };
+
+                    auto hasShiftLayerOverride = [&](const KeyRebind* rb, DWORD originalVk) -> bool {
+                        if (!rb || !rb->shiftLayerEnabled) return false;
+                        if (isShiftTypesOutputDisabled(rb)) return true;
+                        if (rb->shiftLayerOutputUnicode != 0) return true;
+                        if (rb->shiftLayerOutputVK == 0) return false;
+                        if (rb->useCustomOutput && rb->customOutputUnicode != 0) return true;
+
+                        DWORD baseTextVk = (rb->useCustomOutput && rb->customOutputVK != 0) ? rb->customOutputVK : originalVk;
+                        if (baseTextVk == 0) baseTextVk = originalVk;
+                        if (rb->shiftLayerOutputVK != baseTextVk) return true;
+                        // Keep explicit Shift-layer settings visible/configured even when VK matches base output.
+                        return true;
+                    };
+
+                    auto isNoOpRebindForKey = [&](const KeyRebind& r, DWORD originalVk) -> bool {
+                        if (r.fromKey != originalVk) return false;
+                        if (r.triggerOutputDisabled) return false;
+                        if (r.baseOutputDisabled) return false;
+                        if (r.shiftLayerOutputDisabled) return false;
+                        if (r.toKey != originalVk) return false;
+                        if (r.customOutputVK != 0 && r.customOutputVK != r.toKey) return false;
+                        if (r.customOutputUnicode != 0) return false;
+                        if (r.customOutputScanCode != 0) return false;
+                        if (r.baseOutputShifted) return false;
+                        if (r.shiftLayerUsesCapsLock) return false;
+                        if (hasShiftLayerOverride(&r, originalVk)) return false;
+                        return true;
                     };
 
                     auto isMouseButtonVk = [](DWORD vk) -> bool {
@@ -1772,7 +1848,13 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                         int movedRebindCount = 0;
                         for (auto& rebind : g_config.keyRebinds.rebinds) {
                             if (rebind.fromKey != sourceVk) continue;
+                            // A key set to itself stays that. It must not start to press the old key.
+                            if (isNoOpRebindForKey(rebind, sourceVk)) {
+                                rebind.toKey = newSourceVk;
+                                if (rebind.customOutputVK != 0) { rebind.customOutputVK = newSourceVk; }
+                            }
                             rebind.fromKey = newSourceVk;
+                            rebind.sourceCountsForHotkeys = true;
                             ++movedRebindCount;
                             changed = true;
                         }
@@ -1789,6 +1871,7 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                         }
 
                         s_layoutContextOpenedFromCustomKey = true;
+                        s_layoutAddedRebindIndex = -1;
                         syncUnicodeEditBuffers();
                         g_configIsDirty = true;
                         if (movedRebindCount > 0) {
@@ -1828,20 +1911,6 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                         candidate.enabled = true;
                         candidate.fromKey = vk;
                         return DoesKeyRebindTriggerCannotType(candidate);
-                    };
-
-                    auto hasShiftLayerOverride = [&](const KeyRebind* rb, DWORD originalVk) -> bool {
-                        if (!rb || !rb->shiftLayerEnabled) return false;
-                        if (isShiftTypesOutputDisabled(rb)) return true;
-                        if (rb->shiftLayerOutputUnicode != 0) return true;
-                        if (rb->shiftLayerOutputVK == 0) return false;
-                        if (rb->useCustomOutput && rb->customOutputUnicode != 0) return true;
-
-                        DWORD baseTextVk = (rb->useCustomOutput && rb->customOutputVK != 0) ? rb->customOutputVK : originalVk;
-                        if (baseTextVk == 0) baseTextVk = originalVk;
-                        if (rb->shiftLayerOutputVK != baseTextVk) return true;
-                        // Keep explicit Shift-layer settings visible/configured even when VK matches base output.
-                        return true;
                     };
 
                     auto resolveBaseTypesVkFor = [&](const KeyRebind* rb, DWORD originalVk) -> DWORD {
@@ -1926,6 +1995,18 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                         return text == cannotTypeText ? std::string("CT") : text;
                     };
 
+                    auto defaultLayoutChangesKey = [&](DWORD vk) {
+                        return std::any_of(g_config.keyRebinds.rebinds.begin(), g_config.keyRebinds.rebinds.end(), [&](const KeyRebind& other) {
+                            return other.enabled && other.cursorState == kKeyRebindCursorStateAny &&
+                                   MatchesConfiguredInputKeyEvent(vk, vk, other.fromKey) && !isNoOpRebindForKey(other, other.fromKey);
+                        });
+                    };
+
+                    // In a cursor-state layout, a key set to itself undoes what the default layout does to it.
+                    auto overridesDefaultLayout = [&](const KeyRebind& r) {
+                        return r.cursorState != kKeyRebindCursorStateAny && defaultLayoutChangesKey(r.fromKey);
+                    };
+
                     auto isConfiguredLayoutRebind = [&](const KeyRebind* rb, DWORD originalVk) -> bool {
                         if (!rb || rb->fromKey == 0) return false;
                         if (isConsumeOnlyLayoutRebind(rb)) return true;
@@ -1938,7 +2019,7 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                         if (rb->baseOutputShifted) return true;
                         if (rb->shiftLayerUsesCapsLock) return true;
                         if (hasShiftLayerOverride(rb, originalVk)) return true;
-                        return false;
+                        return rb->enabled && isNoOpRebindForKey(*rb, originalVk) && overridesDefaultLayout(*rb);
                     };
 
                     extern std::atomic<bool> g_isGameFocused;
@@ -1946,7 +2027,7 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
 
                     auto drawKeyCell = [&](DWORD vk, const char* label, const ImVec2& pMin, const ImVec2& pMax, const KeyRebind* rb) {
                         const bool hovered = ImGui::IsItemHovered();
-                        const bool physDown = keyboardLayoutGameFocused && !isScrollWheelVk(vk) && (GetAsyncKeyState(vk) & 0x8000) != 0;
+                        const bool physDown = keyboardLayoutGameFocused && !isScrollWheelVk(vk) && (GetLogicalAsyncKeyState(vk) & 0x8000) != 0;
                         const bool active = ImGui::IsItemActive() || physDown;
 
                         struct KeyTheme {
@@ -2768,6 +2849,75 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                     const float popupUiScale = std::clamp(s_keyboardLayoutScale / kDefaultKeyboardLayoutScale, 0.85f, 2.0f);
                     ImGui::SetNextWindowPos(ImGui::GetMousePos(), ImGuiCond_Appearing);
                     ImGui::SetNextWindowSizeConstraints(ImVec2(520.0f * popupUiScale, 0.0f), ImVec2(760.0f * popupUiScale, FLT_MAX));
+                    auto eraseRebindIndex = [&](int eraseIdx) {
+                        if (eraseIdx < 0 || eraseIdx >= (int)g_config.keyRebinds.rebinds.size()) return;
+                        g_config.keyRebinds.rebinds.erase(g_config.keyRebinds.rebinds.begin() + eraseIdx);
+                        g_configIsDirty = true;
+                        std::lock_guard<std::mutex> hotkeyLock(g_hotkeyMainKeysMutex);
+                        RebuildHotkeyMainKeys_Internal();
+
+                        auto decIfAfter = [&](int& v) {
+                            if (v == -1) return;
+                            if (v == eraseIdx) {
+                                v = -1;
+                            } else if (v > eraseIdx) {
+                                v -= 1;
+                            }
+                        };
+                        decIfAfter(s_rebindFromKeyToBind);
+                        decIfAfter(s_rebindOutputVKToBind);
+                        decIfAfter(s_rebindTextOverrideVKToBind);
+                        decIfAfter(s_rebindOutputScanToBind);
+                        decIfAfter(s_layoutBindIndex);
+                        decIfAfter(s_layoutAddedRebindIndex);
+                        decIfAfter(s_layoutContextPreferredIndex);
+                        decIfAfter(s_layoutUnicodeEditIndex);
+
+                        syncUnicodeEditBuffers();
+                    };
+
+                    // Ends a key capture or unicode edit. Once an output was applied, the added rebind is no longer marked.
+                    auto endLayoutEdit = [&]() {
+                        s_layoutBindTarget = LayoutBindTarget::None;
+                        s_layoutBindIndex = -1;
+                        s_layoutUnicodeEditIndex = -1;
+                        s_layoutUnicodeEditTarget = LayoutUnicodeEditTarget::None;
+                        s_layoutUnicodeEditText.clear();
+                        const int addedIdx = s_layoutAddedRebindIndex;
+                        s_layoutAddedRebindIndex = -1;
+                        // It was added last. Anything else means that the list has been replaced since, by a profile switch for example.
+                        if (addedIdx >= 0 && addedIdx + 1 == (int)g_config.keyRebinds.rebinds.size()) { eraseRebindIndex(addedIdx); }
+                    };
+
+                    // Old configs can hold rebinds that are turned off, and nothing else in this window turns them on.
+                    auto enableLayoutRebind = [&](KeyRebind& r) {
+                        if (r.enabled) return;
+                        r.enabled = true;
+                        if (r.toKey == 0) { r.toKey = r.fromKey; }
+                        std::lock_guard<std::mutex> hotkeyLock(g_hotkeyMainKeysMutex);
+                        RebuildHotkeyMainKeys_Internal();
+                    };
+
+                    // True when the rebind did nothing and is gone.
+                    auto removeEmptyLayoutRebind = [&](int rebindIdx) {
+                        auto& r = g_config.keyRebinds.rebinds[rebindIdx];
+                        if (!isNoOpRebindForKey(r, r.fromKey)) return false;
+                        if (overridesDefaultLayout(r)) {
+                            r.OnOutputKeyEdited();
+                            enableLayoutRebind(r);
+                            return false;
+                        }
+                        eraseRebindIndex(rebindIdx);
+                        return true;
+                    };
+
+                    // Clicking outside the popup closes it without going through its cancel paths. A capture left armed
+                    // would write the next key pressed in the popup into the old rebind.
+                    if (layoutContextOpenedThisFrame || !ImGui::IsPopupOpen(trc("inputs.rebind_config"))) {
+                        endLayoutEdit();
+                        s_layoutCustomInputCapturePending = false;
+                    }
+
                     if (ImGui::BeginPopup(trc("inputs.rebind_config"))) {
                         // Also block global ESC-to-close-GUI while editing inside this popup.
                         MarkRebindBindingActive();
@@ -2787,57 +2937,12 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                             } else {
                             s_layoutEscapeRequiresRelease = true;
                             layoutEscapeConsumedThisFrame = true;
-                            s_layoutBindTarget = LayoutBindTarget::None;
-                            s_layoutBindIndex = -1;
-                            s_layoutUnicodeEditIndex = -1;
-                            s_layoutUnicodeEditTarget = LayoutUnicodeEditTarget::None;
-                            s_layoutUnicodeEditText.clear();
+                            endLayoutEdit();
                             ImGui::CloseCurrentPopup();
                             }
                         }
 
                         syncUnicodeEditBuffers();
-
-                        auto isNoOpRebindForKey = [&](const KeyRebind& r, DWORD originalVk) -> bool {
-                            if (r.fromKey != originalVk) return false;
-                            if (r.triggerOutputDisabled) return false;
-                            if (r.baseOutputDisabled) return false;
-                            if (r.shiftLayerOutputDisabled) return false;
-                            if (r.toKey != originalVk) return false;
-                            if (r.customOutputVK != 0 && r.customOutputVK != r.toKey) return false;
-                            if (r.customOutputUnicode != 0) return false;
-                            if (r.customOutputScanCode != 0) return false;
-                            if (r.baseOutputShifted) return false;
-                            if (r.shiftLayerUsesCapsLock) return false;
-                            if (hasShiftLayerOverride(&r, originalVk)) return false;
-                            return true;
-                        };
-
-                        auto eraseRebindIndex = [&](int eraseIdx) {
-                            if (eraseIdx < 0 || eraseIdx >= (int)g_config.keyRebinds.rebinds.size()) return;
-                            g_config.keyRebinds.rebinds.erase(g_config.keyRebinds.rebinds.begin() + eraseIdx);
-                            g_configIsDirty = true;
-                            std::lock_guard<std::mutex> hotkeyLock(g_hotkeyMainKeysMutex);
-                            RebuildHotkeyMainKeys_Internal();
-
-                            auto decIfAfter = [&](int& v) {
-                                if (v == -1) return;
-                                if (v == eraseIdx) {
-                                    v = -1;
-                                } else if (v > eraseIdx) {
-                                    v -= 1;
-                                }
-                            };
-                            decIfAfter(s_rebindFromKeyToBind);
-                            decIfAfter(s_rebindOutputVKToBind);
-                            decIfAfter(s_rebindTextOverrideVKToBind);
-                            decIfAfter(s_rebindOutputScanToBind);
-                            decIfAfter(s_layoutBindIndex);
-                            decIfAfter(s_layoutContextPreferredIndex);
-                            decIfAfter(s_layoutUnicodeEditIndex);
-
-                            syncUnicodeEditBuffers();
-                        };
 
                         auto eraseRebindsForKeyAndCursorState = [&](DWORD fromVk, const char* cursorStateId) {
                             for (int eraseIdx = (int)g_config.keyRebinds.rebinds.size() - 1; eraseIdx >= 0; --eraseIdx) {
@@ -2861,6 +2966,7 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                         }
 
                         auto createRebindForKeyIfMissing = [&](DWORD fromVk) -> int {
+                            s_layoutAddedRebindIndex = -1;
                             const char* cursorStateId = getKeyboardLayoutCursorStateViewId();
                             int e = findBestRebindIndexForCursorState(fromVk, cursorStateId);
                             if (e >= 0) return e;
@@ -2868,7 +2974,9 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                             KeyRebind r;
                             if (strcmp(cursorStateId, kKeyRebindCursorStateAny) != 0) {
                                 const int anyIdx = findBestRebindIndexForCursorState(fromVk, kKeyRebindCursorStateAny);
-                                if (anyIdx >= 0 && anyIdx < (int)g_config.keyRebinds.rebinds.size()) {
+                                // One that is turned off does nothing here, so its outputs must not come back with the copy.
+                                if (anyIdx >= 0 && anyIdx < (int)g_config.keyRebinds.rebinds.size() &&
+                                    g_config.keyRebinds.rebinds[anyIdx].enabled) {
                                     r = g_config.keyRebinds.rebinds[anyIdx];
                                 }
                             }
@@ -2885,6 +2993,15 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                             RebuildHotkeyMainKeys_Internal();
                             syncUnicodeEditBuffers();
                             return (int)g_config.keyRebinds.rebinds.size() - 1;
+                        };
+
+                        // For edits that can still be cancelled. They must not change the rebind before they are applied.
+                        auto createRebindForPendingEdit = [&](DWORD fromVk) -> int {
+                            const int addedIdx = s_layoutAddedRebindIndex;
+                            const size_t oldCount = g_config.keyRebinds.rebinds.size();
+                            const int editIdx = createRebindForKeyIfMissing(fromVk);
+                            if (editIdx == addedIdx || g_config.keyRebinds.rebinds.size() > oldCount) { s_layoutAddedRebindIndex = editIdx; }
+                            return editIdx;
                         };
 
                         auto typesValueFor = [&](const KeyRebind* rb, DWORD originalVk) -> std::string {
@@ -2957,6 +3074,7 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                         auto resetLayoutRebindToDefault = [&](KeyRebind& r, bool enabled) {
                             r.toKey = r.fromKey;
                             r.triggerOutputDisabled = false;
+                            r.OnOutputKeyEdited();
                             r.baseOutputDisabled = false;
                             r.customOutputVK = 0;
                             r.customOutputUnicode = 0;
@@ -3009,7 +3127,8 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
 
                         static std::vector<KnownScanCode> s_knownScanCodes;
                         static bool s_knownScanCodesBuilt = false;
-                        if (!s_knownScanCodesBuilt) {
+                        static HKL s_knownScanCodesHkl = nullptr;
+                        if (!s_knownScanCodesBuilt || s_knownScanCodesHkl != currentHkl) {
                             struct ScanMenuEntry {
                                 DWORD scan = 0;
                                 std::string name;
@@ -3227,6 +3346,7 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                             }
 
                             s_knownScanCodesBuilt = true;
+                            s_knownScanCodesHkl = currentHkl;
                         }
 
                         auto formatScanHex = [](DWORD scan) -> std::string {
@@ -3247,27 +3367,21 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
 
                         if (s_layoutBindTarget != LayoutBindTarget::None && s_layoutBindIndex >= 0 &&
                             s_layoutBindIndex < (int)g_config.keyRebinds.rebinds.size()) {
-                            MarkRebindBindingActive();
+                            MarkRebindCaptureActive();
 
                             DWORD capturedVk = 0;
                             LPARAM capturedLParam = 0;
                             bool capturedIsMouse = false;
                             if (ConsumeBindingInputEventSince(s_layoutBindLastSeq, capturedVk, capturedLParam, capturedIsMouse)) {
                                 if (capturedVk == VK_ESCAPE) {
-                                    auto& r = g_config.keyRebinds.rebinds[s_layoutBindIndex];
-                                    int maybeErase = isNoOpRebindForKey(r, r.fromKey) ? s_layoutBindIndex : -1;
-                                    s_layoutBindTarget = LayoutBindTarget::None;
-                                    s_layoutBindIndex = -1;
-                                    if (maybeErase != -1) {
-                                        eraseRebindIndex(maybeErase);
-                                        if (s_layoutContextPreferredIndex == maybeErase) s_layoutContextPreferredIndex = -1;
-                                    }
+                                    endLayoutEdit();
                                 } else {
                                     auto& r = g_config.keyRebinds.rebinds[s_layoutBindIndex];
                                     bool captureAccepted = true;
                                     if (s_layoutBindTarget == LayoutBindTarget::FullOutputVk) {
                                         r.customOutputScanCode = 0;
                                         r.toKey = capturedVk;
+                                        r.OnOutputKeyEdited();
                                         setFullRebindState(r, r.fromKey);
                                         if (s_layoutBindIndex >= 0 && s_layoutBindIndex < (int)s_rebindUnicodeTextEdit.size()) {
                                             s_rebindUnicodeTextEdit[s_layoutBindIndex].clear();
@@ -3280,6 +3394,8 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                                             r.baseOutputDisabled = false;
                                             r.useCustomOutput = true;
                                             r.customOutputVK = capturedVk;
+                                            if (capturedVk == VK_PAUSE) r.legacyPauseScanCode = false;
+                                            if (isScrollWheelVk(capturedVk)) r.scrollsAgainOnRelease = false;
                                             r.customOutputUnicode = 0;
                                             if (s_layoutBindIndex >= 0 && s_layoutBindIndex < (int)s_rebindUnicodeTextEdit.size()) {
                                                 s_rebindUnicodeTextEdit[s_layoutBindIndex].clear();
@@ -3295,6 +3411,8 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                                             r.shiftLayerEnabled = true;
                                             r.shiftLayerOutputDisabled = false;
                                             r.shiftLayerOutputVK = capturedVk;
+                                            if (capturedVk == VK_PAUSE) r.legacyPauseScanCode = false;
+                                            if (isScrollWheelVk(capturedVk)) r.scrollsAgainOnRelease = false;
                                             r.shiftLayerOutputUnicode = 0;
 
                                             clearShiftLayerOverrideIfDefault(r, r.fromKey);
@@ -3302,27 +3420,27 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                                         }
                                     } else if (s_layoutBindTarget == LayoutBindTarget::TriggersVk) {
                                         r.toKey = capturedVk;
+                                        r.OnOutputKeyEdited();
                                         r.triggerOutputDisabled = false;
+                                        r.customOutputScanCode = 0;
 
-                                        if (!s_layoutContextSplitMode) {
-                                            r.customOutputScanCode = 0;
+                                        if (s_layoutContextSplitMode) {
+                                            syncCustomOutputState(r);
+                                        } else {
                                             setFullRebindState(r, r.fromKey);
                                         }
                                         g_configIsDirty = true;
                                     }
 
                                     if (captureAccepted) {
-                                        if (isNoOpRebindForKey(r, r.fromKey)) {
-                                            int eraseIdx = s_layoutBindIndex;
-                                            s_layoutBindTarget = LayoutBindTarget::None;
-                                            s_layoutBindIndex = -1;
-                                            eraseRebindIndex(eraseIdx);
-                                        } else {
-                                            s_layoutBindTarget = LayoutBindTarget::None;
-                                            s_layoutBindIndex = -1;
-                                            (void)capturedLParam;
-                                            (void)capturedIsMouse;
-                                        }
+                                        s_layoutAddedRebindIndex = -1;
+                                        enableLayoutRebind(r);
+                                        const int boundIdx = s_layoutBindIndex;
+                                        s_layoutBindTarget = LayoutBindTarget::None;
+                                        s_layoutBindIndex = -1;
+                                        (void)capturedLParam;
+                                        (void)capturedIsMouse;
+                                        removeEmptyLayoutRebind(boundIdx);
                                     }
                                 }
                             }
@@ -3339,9 +3457,7 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                             if (ImGui::IsKeyPressed(ImGuiKey_Escape)) {
                                 s_layoutEscapeRequiresRelease = true;
                                 layoutEscapeConsumedThisFrame = true;
-                                s_layoutUnicodeEditIndex = -1;
-                                s_layoutUnicodeEditTarget = LayoutUnicodeEditTarget::None;
-                                s_layoutUnicodeEditText.clear();
+                                endLayoutEdit();
                                 ImGui::CloseCurrentPopup();
                             }
                             ImGui::TextUnformatted(trc("inputs.tooltip.enter_unicode_or_codepoint"));
@@ -3349,73 +3465,49 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                             ImGui::Separator();
                             ImGui::SetNextItemWidth(260.0f * popupUiScale);
                             ImGui::InputTextWithHint("##unicode", trc("inputs.tooltip.unicode_hint"), &s_layoutUnicodeEditText);
+                            RecordConfigSearchSectionInteractionRect("inputs.keyboard_layout.popup.unicode_text");
                             ImGui::Spacing();
 
-                            const bool canApply = true;
-                            if (ImGui::Button(trc("button.apply"), ImVec2(120.0f * popupUiScale, 0)) && canApply) {
-                                if (s_layoutUnicodeEditIndex >= 0 && s_layoutUnicodeEditIndex < (int)g_config.keyRebinds.rebinds.size()) {
+                            const bool applyUnicode = ImGui::Button(trc("button.apply"), ImVec2(120.0f * popupUiScale, 0));
+                            RecordConfigSearchSectionInteractionRect("inputs.keyboard_layout.popup.unicode_apply");
+                            if (applyUnicode) {
+                                uint32_t cp = 0; // An empty box removes the character.
+                                const bool validText = s_layoutUnicodeEditText.empty() || tryParseUnicodeInput(s_layoutUnicodeEditText, cp);
+                                if (validText && s_layoutUnicodeEditIndex >= 0 &&
+                                    s_layoutUnicodeEditIndex < (int)g_config.keyRebinds.rebinds.size()) {
                                     auto& r = g_config.keyRebinds.rebinds[s_layoutUnicodeEditIndex];
+                                    s_layoutAddedRebindIndex = -1;
+                                    if (cp != 0) { enableLayoutRebind(r); }
                                     if (s_layoutUnicodeEditTarget == LayoutUnicodeEditTarget::TypesShift) {
                                         r.shiftLayerEnabled = true;
                                         r.shiftLayerOutputDisabled = false;
                                         if (r.shiftLayerOutputVK == 0) {
                                             r.shiftLayerOutputVK = resolveTypesVkFor(&r, r.fromKey, false);
                                         }
-                                        if (s_layoutUnicodeEditText.empty()) {
-                                            r.shiftLayerOutputUnicode = 0;
-                                            clearShiftLayerOverrideIfDefault(r, r.fromKey);
-                                            g_configIsDirty = true;
-                                        } else {
-                                            uint32_t cp = 0;
-                                            if (tryParseUnicodeInput(s_layoutUnicodeEditText, cp)) {
-                                                r.shiftLayerOutputUnicode = (DWORD)cp;
-                                                g_configIsDirty = true;
-                                            }
-                                        }
+                                        r.shiftLayerOutputUnicode = (DWORD)cp;
+                                        if (cp == 0) { clearShiftLayerOverrideIfDefault(r, r.fromKey); }
                                     } else {
                                         r.baseOutputDisabled = false;
-                                        if (s_layoutUnicodeEditText.empty()) {
-                                            r.customOutputUnicode = 0;
-                                            if (r.customOutputVK == 0 && r.customOutputScanCode == 0) r.useCustomOutput = false;
-                                            g_configIsDirty = true;
-                                        } else {
-                                            uint32_t cp = 0;
-                                            if (tryParseUnicodeInput(s_layoutUnicodeEditText, cp)) {
-                                                r.useCustomOutput = true;
-                                                r.customOutputUnicode = (DWORD)cp;
-                                                g_configIsDirty = true;
-                                            }
+                                        r.customOutputUnicode = (DWORD)cp;
+                                        if (cp != 0) {
+                                            r.useCustomOutput = true;
+                                        } else if (r.customOutputVK == 0 && r.customOutputScanCode == 0) {
+                                            r.useCustomOutput = false;
                                         }
                                     }
+                                    g_configIsDirty = true;
 
-                                    if (isNoOpRebindForKey(r, r.fromKey)) {
-                                        int eraseIdx = s_layoutUnicodeEditIndex;
-                                        s_layoutUnicodeEditIndex = -1;
-                                        s_layoutUnicodeEditTarget = LayoutUnicodeEditTarget::None;
-                                        s_layoutUnicodeEditText.clear();
-                                        ImGui::CloseCurrentPopup();
-                                        eraseRebindIndex(eraseIdx);
-                                    }
+                                    removeEmptyLayoutRebind(s_layoutUnicodeEditIndex);
                                 }
 
-                                s_layoutUnicodeEditIndex = -1;
-                                s_layoutUnicodeEditTarget = LayoutUnicodeEditTarget::None;
-                                s_layoutUnicodeEditText.clear();
+                                endLayoutEdit();
                                 ImGui::CloseCurrentPopup();
                             }
                             ImGui::SameLine();
-                            if (ImGui::Button(trc("label.cancel"), ImVec2(120.0f * popupUiScale, 0))) {
-                                if (s_layoutUnicodeEditIndex >= 0 && s_layoutUnicodeEditIndex < (int)g_config.keyRebinds.rebinds.size()) {
-                                    auto& r = g_config.keyRebinds.rebinds[s_layoutUnicodeEditIndex];
-                                    int maybeErase = isNoOpRebindForKey(r, r.fromKey) ? s_layoutUnicodeEditIndex : -1;
-                                    if (maybeErase != -1) {
-                                        eraseRebindIndex(maybeErase);
-                                        if (s_layoutContextPreferredIndex == maybeErase) s_layoutContextPreferredIndex = -1;
-                                    }
-                                }
-                                s_layoutUnicodeEditIndex = -1;
-                                s_layoutUnicodeEditTarget = LayoutUnicodeEditTarget::None;
-                                s_layoutUnicodeEditText.clear();
+                            const bool cancelUnicode = ImGui::Button(trc("label.cancel"), ImVec2(120.0f * popupUiScale, 0));
+                            RecordConfigSearchSectionInteractionRect("inputs.keyboard_layout.popup.unicode_cancel");
+                            if (cancelUnicode) {
+                                endLayoutEdit();
                                 ImGui::CloseCurrentPopup();
                             }
                             ImGui::EndPopup();
@@ -3463,13 +3555,15 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                                 s_layoutContextPreferredIndex = -1;
                                 idx = -1;
 
-                                if (disabled) {
+                                // A cursor-state layout needs an entry of its own to turn the key back on.
+                                if (disabled || (strcmp(currentCursorStateId, kKeyRebindCursorStateAny) != 0 &&
+                                                 defaultLayoutChangesKey(s_layoutContextVk))) {
                                     idx = createRebindForKeyIfMissing(s_layoutContextVk);
                                     s_layoutContextPreferredIndex = idx;
                                     if (idx >= 0 && idx < (int)g_config.keyRebinds.rebinds.size()) {
                                         auto& r = g_config.keyRebinds.rebinds[idx];
                                         resetLayoutRebindToDefault(r, true);
-                                        r.toKey = 0;
+                                        if (disabled) { r.toKey = 0; }
                                         g_configIsDirty = true;
                                         std::lock_guard<std::mutex> hotkeyLock(g_hotkeyMainKeysMutex);
                                         RebuildHotkeyMainKeys_Internal();
@@ -3521,6 +3615,7 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                                 break;
                             case LayoutDisableTarget::Triggers:
                                 r.triggerOutputDisabled = disabled;
+                                r.OnOutputKeyEdited();
                                 if (disabled) {
                                     r.toKey = r.fromKey;
                                     r.customOutputScanCode = 0;
@@ -3533,8 +3628,7 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                             }
 
                             g_configIsDirty = true;
-                            if (isNoOpRebindForKey(r, r.fromKey)) {
-                                eraseRebindIndex(idx);
+                            if (removeEmptyLayoutRebind(idx)) {
                                 s_layoutContextPreferredIndex = -1;
                                 idx = -1;
                             }
@@ -3543,7 +3637,7 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                         };
 
                         if (allowCustomLayoutInputPicker && s_layoutCustomInputCapturePending) {
-                            MarkRebindBindingActive();
+                            MarkRebindCaptureActive();
 
                             DWORD capturedVk = 0;
                             LPARAM capturedLParam = 0;
@@ -3590,8 +3684,7 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                                 setFullRebindState(r, r.fromKey);
                                 g_configIsDirty = true;
 
-                                if (isNoOpRebindForKey(r, r.fromKey)) {
-                                    eraseRebindIndex(idx);
+                                if (removeEmptyLayoutRebind(idx)) {
                                     s_layoutContextPreferredIndex = -1;
                                     idx = -1;
                                 }
@@ -3636,10 +3729,9 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
 
                         if (const GuiTestKeyboardLayoutBindTarget requestedBindTarget = ConsumeGuiTestKeyboardLayoutBindTargetRequest();
                             requestedBindTarget != GuiTestKeyboardLayoutBindTarget::None) {
-                            idx = createRebindForKeyIfMissing(s_layoutContextVk);
+                            idx = createRebindForPendingEdit(s_layoutContextVk);
                             s_layoutContextPreferredIndex = idx;
                             if (idx >= 0) {
-                                auto& r = g_config.keyRebinds.rebinds[idx];
                                 switch (requestedBindTarget) {
                                 case GuiTestKeyboardLayoutBindTarget::FullOutputVk:
                                     s_layoutBindTarget = LayoutBindTarget::FullOutputVk;
@@ -3648,7 +3740,6 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                                     s_layoutBindTarget = LayoutBindTarget::TypesVk;
                                     break;
                                 case GuiTestKeyboardLayoutBindTarget::TypesVkShift:
-                                    r.shiftLayerEnabled = true;
                                     s_layoutBindTarget = LayoutBindTarget::TypesVkShift;
                                     break;
                                 case GuiTestKeyboardLayoutBindTarget::TriggersVk:
@@ -3677,8 +3768,7 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                                 clearShiftLayerOverrideIfDefault(r, r.fromKey);
                                 g_configIsDirty = true;
 
-                                if (isNoOpRebindForKey(r, r.fromKey)) {
-                                    eraseRebindIndex(idx);
+                                if (removeEmptyLayoutRebind(idx)) {
                                     s_layoutContextPreferredIndex = -1;
                                     idx = -1;
                                 }
@@ -3698,8 +3788,7 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                                 clearShiftLayerOverrideIfDefault(r, r.fromKey);
                                 g_configIsDirty = true;
 
-                                if (isNoOpRebindForKey(r, r.fromKey)) {
-                                    eraseRebindIndex(idx);
+                                if (removeEmptyLayoutRebind(idx)) {
                                     s_layoutContextPreferredIndex = -1;
                                     idx = -1;
                                 }
@@ -3738,11 +3827,11 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                                 s_layoutContextSplitMode = false;
                                 if (idx >= 0 && idx < (int)g_config.keyRebinds.rebinds.size()) {
                                     auto& r = g_config.keyRebinds.rebinds[idx];
+                                    s_layoutAddedRebindIndex = -1;
                                     setFullRebindState(r, r.fromKey);
                                     g_configIsDirty = true;
 
-                                    if (isNoOpRebindForKey(r, r.fromKey)) {
-                                        eraseRebindIndex(idx);
+                                    if (removeEmptyLayoutRebind(idx)) {
                                         s_layoutContextPreferredIndex = -1;
                                         idx = -1;
                                     }
@@ -3756,9 +3845,13 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                             if (ImGui::RadioButton(trc("inputs.split_rebind_label"), s_layoutContextSplitMode && !outputDisabled)) {
                                 s_layoutContextSplitMode = true;
                                 if (outputDisabled && idx >= 0 && idx < (int)g_config.keyRebinds.rebinds.size()) {
-                                    eraseRebindIndex(idx);
-                                    s_layoutContextPreferredIndex = -1;
-                                    idx = -1;
+                                    s_layoutAddedRebindIndex = -1;
+                                    resetLayoutRebindToDefault(g_config.keyRebinds.rebinds[idx], true);
+                                    g_configIsDirty = true;
+                                    if (removeEmptyLayoutRebind(idx)) {
+                                        s_layoutContextPreferredIndex = -1;
+                                        idx = -1;
+                                    }
                                 }
                             }
 #ifdef TOOLSCREEN_GUI_INTEGRATION_TESTS
@@ -3846,7 +3939,7 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                                         : triggersValue;
                                     const ImVec2 outputRectMin = ImGui::GetCursorScreenPos();
                                     if (ImGui::Button((label + "##output_full").c_str(), ImVec2(bindButtonW, 0))) {
-                                        idx = createRebindForKeyIfMissing(s_layoutContextVk);
+                                        idx = createRebindForPendingEdit(s_layoutContextVk);
                                         s_layoutContextPreferredIndex = idx;
                                         if (idx >= 0) {
                                             s_layoutBindTarget = LayoutBindTarget::FullOutputVk;
@@ -3882,7 +3975,7 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                                         : typesValue;
                                     const ImVec2 typesRectMin = ImGui::GetCursorScreenPos();
                                     if (ImGui::Button((label + "##types").c_str(), ImVec2(bindButtonW, 0))) {
-                                        idx = createRebindForKeyIfMissing(s_layoutContextVk);
+                                        idx = createRebindForPendingEdit(s_layoutContextVk);
                                         s_layoutContextPreferredIndex = idx;
                                         if (idx >= 0) {
                                             s_layoutBindTarget = LayoutBindTarget::TypesVk;
@@ -3896,11 +3989,12 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                                                                popupButtonFallbackMax(typesRectMin, bindButtonW));
 #endif
                                     ImGui::SameLine(0.0f, popupInlineGap);
-                                    if (ImGui::Button((tr("label.custom") + "##types_custom").c_str(), ImVec2(auxButtonW, 0))) {
-                                        idx = createRebindForKeyIfMissing(s_layoutContextVk);
+                                    const bool customTypesPressed = ImGui::Button((tr("label.custom") + "##types_custom").c_str(), ImVec2(auxButtonW, 0));
+                                    RecordConfigSearchSectionInteractionRect("inputs.keyboard_layout.popup.types_custom");
+                                    if (customTypesPressed) {
+                                        idx = createRebindForPendingEdit(s_layoutContextVk);
                                         s_layoutContextPreferredIndex = idx;
                                         if (idx >= 0) {
-                                            g_config.keyRebinds.rebinds[idx].baseOutputDisabled = false;
                                             s_layoutUnicodeEditIndex = idx;
                                             s_layoutUnicodeEditTarget = LayoutUnicodeEditTarget::TypesBase;
                                             const auto& r = g_config.keyRebinds.rebinds[idx];
@@ -3924,8 +4018,7 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                                             clearBaseTypesOverrideIfDefault(r, r.fromKey);
                                             g_configIsDirty = true;
 
-                                            if (isNoOpRebindForKey(r, r.fromKey)) {
-                                                eraseRebindIndex(idx);
+                                            if (removeEmptyLayoutRebind(idx)) {
                                                 s_layoutContextPreferredIndex = -1;
                                                 idx = -1;
                                             }
@@ -3963,11 +4056,9 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                                         : typesShiftValue;
                                     const ImVec2 typesShiftRectMin = ImGui::GetCursorScreenPos();
                                     if (ImGui::Button((label + "##types_shift").c_str(), ImVec2(bindButtonW, 0))) {
-                                        idx = createRebindForKeyIfMissing(s_layoutContextVk);
+                                        idx = createRebindForPendingEdit(s_layoutContextVk);
                                         s_layoutContextPreferredIndex = idx;
                                         if (idx >= 0) {
-                                            auto& r = g_config.keyRebinds.rebinds[idx];
-                                            r.shiftLayerEnabled = true;
                                             s_layoutBindTarget = LayoutBindTarget::TypesVkShift;
                                             s_layoutBindIndex = idx;
                                             s_layoutBindLastSeq = GetLatestBindingInputSequence();
@@ -3979,13 +4070,13 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                                                                popupButtonFallbackMax(typesShiftRectMin, bindButtonW));
 #endif
                                     ImGui::SameLine(0.0f, popupInlineGap);
-                                    if (ImGui::Button((tr("label.custom") + "##types_shift_custom").c_str(), ImVec2(auxButtonW, 0))) {
-                                        idx = createRebindForKeyIfMissing(s_layoutContextVk);
+                                    const bool customShiftTypesPressed = ImGui::Button((tr("label.custom") + "##types_shift_custom").c_str(), ImVec2(auxButtonW, 0));
+                                    RecordConfigSearchSectionInteractionRect("inputs.keyboard_layout.popup.types_shift_custom");
+                                    if (customShiftTypesPressed) {
+                                        idx = createRebindForPendingEdit(s_layoutContextVk);
                                         s_layoutContextPreferredIndex = idx;
                                         if (idx >= 0) {
-                                            auto& r = g_config.keyRebinds.rebinds[idx];
-                                            r.shiftLayerEnabled = true;
-                                            r.shiftLayerOutputDisabled = false;
+                                            const auto& r = g_config.keyRebinds.rebinds[idx];
                                             s_layoutUnicodeEditIndex = idx;
                                             s_layoutUnicodeEditTarget = LayoutUnicodeEditTarget::TypesShift;
                                             s_layoutUnicodeEditText =
@@ -4015,8 +4106,7 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                                             clearShiftLayerOverrideIfDefault(r, r.fromKey);
                                             g_configIsDirty = true;
 
-                                            if (isNoOpRebindForKey(r, r.fromKey)) {
-                                                eraseRebindIndex(idx);
+                                            if (removeEmptyLayoutRebind(idx)) {
                                                 s_layoutContextPreferredIndex = -1;
                                                 idx = -1;
                                             }
@@ -4065,8 +4155,7 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                                             clearShiftLayerOverrideIfDefault(r, r.fromKey);
                                             g_configIsDirty = true;
 
-                                            if (isNoOpRebindForKey(r, r.fromKey)) {
-                                                eraseRebindIndex(idx);
+                                            if (removeEmptyLayoutRebind(idx)) {
                                                 s_layoutContextPreferredIndex = -1;
                                                 idx = -1;
                                             }
@@ -4089,10 +4178,9 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                                         : triggersValue;
                                     const ImVec2 triggersRectMin = ImGui::GetCursorScreenPos();
                                     if (ImGui::Button((label + "##triggers").c_str(), ImVec2(bindButtonW, 0))) {
-                                        idx = createRebindForKeyIfMissing(s_layoutContextVk);
+                                        idx = createRebindForPendingEdit(s_layoutContextVk);
                                         s_layoutContextPreferredIndex = idx;
                                         if (idx >= 0) {
-                                            g_config.keyRebinds.rebinds[idx].triggerOutputDisabled = false;
                                             s_layoutBindTarget = LayoutBindTarget::TriggersVk;
                                             s_layoutBindIndex = idx;
                                             s_layoutBindLastSeq = GetLatestBindingInputSequence();
@@ -4105,9 +4193,6 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
 #endif
                                     ImGui::SameLine(0.0f, popupInlineGap);
                                     if (ImGui::Button((tr("label.pick") + "##triggers_scan_pick").c_str(), ImVec2(auxButtonW, 0))) {
-                                        if (idx >= 0 && idx < (int)g_config.keyRebinds.rebinds.size()) {
-                                            g_config.keyRebinds.rebinds[idx].triggerOutputDisabled = false;
-                                        }
                                         openTriggersCustomPopup = true;
                                         triggersCustomPopupAnchor =
                                             ImVec2(ImGui::GetItemRectMin().x, ImGui::GetItemRectMax().y + 4.0f * popupUiScale);
@@ -4261,7 +4346,10 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                                 auto clearTriggerCustomScan = [&]() {
                                     if (idx < 0 || idx >= (int)g_config.keyRebinds.rebinds.size()) return;
                                     auto& rr = g_config.keyRebinds.rebinds[idx];
+                                    s_layoutAddedRebindIndex = -1;
+                                    rr.triggerOutputDisabled = false;
                                     rr.customOutputScanCode = 0;
+                                    rr.OnOutputKeyEdited();
                                     if (rr.customOutputVK == 0 && rr.customOutputUnicode == 0) rr.useCustomOutput = false;
                                     g_configIsDirty = true;
                                     r = &rr;
@@ -4282,7 +4370,9 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                                     if (idx < 0) return false;
 
                                     auto& rr = g_config.keyRebinds.rebinds[idx];
+                                    enableLayoutRebind(rr);
                                     rr.toKey = requestedVk;
+                                    rr.OnOutputKeyEdited();
                                     rr.triggerOutputDisabled = false;
                                     rr.useCustomOutput = true;
                                     rr.customOutputScanCode = requestedScan;
@@ -4357,8 +4447,10 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                             ImGui::Spacing();
                         }
 
-                        if (!layoutContextIsScrollWheel &&
-                            ImGui::Button((tr("label.reset") + "##layout_reset").c_str(), ImVec2(102.0f * popupUiScale, 0))) {
+                        const bool resetPressed = !layoutContextIsScrollWheel &&
+                                                  ImGui::Button((tr("label.reset") + "##layout_reset").c_str(), ImVec2(102.0f * popupUiScale, 0));
+                        if (!layoutContextIsScrollWheel) { RecordConfigSearchSectionInteractionRect("inputs.keyboard_layout.popup.reset"); }
+                        if (resetPressed) {
                             if (idx >= 0 && idx < (int)g_config.keyRebinds.rebinds.size()) {
                                 auto& r = g_config.keyRebinds.rebinds[idx];
                                 resetLayoutRebindToDefault(r, true);
@@ -4409,14 +4501,19 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                     };
 
                     if (s_layoutAddCustomKeyPending) {
-                        MarkRebindBindingActive();
+                        MarkRebindCaptureActive();
 
                         DWORD capturedVk = 0;
                         LPARAM capturedLParam = 0;
                         bool capturedIsMouse = false;
                         if (ConsumeBindingInputEventSince(s_layoutAddCustomKeyLastSeq, capturedVk, capturedLParam, capturedIsMouse)) {
                             (void)capturedIsMouse;
-                            const DWORD sourceVk = normalizeCapturedLayoutSourceVk(capturedVk, capturedLParam);
+                            const bool cancelled = capturedVk == VK_ESCAPE;
+                            if (cancelled) {
+                                s_layoutEscapeRequiresRelease = true;
+                                layoutEscapeConsumedThisFrame = true;
+                            }
+                            const DWORD sourceVk = cancelled ? 0 : normalizeCapturedLayoutSourceVk(capturedVk, capturedLParam);
                             const bool existingCustomSourceKey = hasCustomLayoutSourceKey(sourceVk);
 
                             s_layoutAddCustomKeyPending = false;
@@ -4633,7 +4730,7 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                             if (r.customOutputScanCode != 0) return false;
                             if (r.baseOutputShifted) return false;
                             if (hasShiftLayerOverride(&r, r.fromKey)) return false;
-                            return true;
+                            return !r.enabled || !overridesDefaultLayout(r);
                         };
                         auto renderRebindSummaryLine = [&](const KeyRebind& r) {
                             std::string fromStr = VkToString(r.fromKey);
@@ -4747,7 +4844,7 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                 }
 
                 bool is_rebind_from_binding = (s_rebindFromKeyToBind != -1);
-                if (is_rebind_from_binding) { MarkRebindBindingActive(); }
+                if (is_rebind_from_binding) { MarkRebindCaptureActive(); }
                 if (is_rebind_from_binding) { ImGui::OpenPopup(trc("inputs.bind_from_key")); }
 
                 if (ImGui::BeginPopupModal(trc("inputs.bind_from_key"), NULL, ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoTitleBar)) {
@@ -4768,6 +4865,7 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                         } else {
                             if (s_rebindFromKeyToBind != -1 && s_rebindFromKeyToBind < (int)g_config.keyRebinds.rebinds.size()) {
                                 g_config.keyRebinds.rebinds[s_rebindFromKeyToBind].fromKey = capturedVk;
+                                g_config.keyRebinds.rebinds[s_rebindFromKeyToBind].sourceCountsForHotkeys = true;
                                 g_configIsDirty = true;
                                 std::lock_guard<std::mutex> hotkeyLock(g_hotkeyMainKeysMutex);
                                 RebuildHotkeyMainKeys_Internal();
@@ -4783,7 +4881,7 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                 }
 
                 bool is_vk_binding = (s_rebindOutputVKToBind != -1);
-                if (is_vk_binding) { MarkRebindBindingActive(); }
+                if (is_vk_binding) { MarkRebindCaptureActive(); }
                 if (is_vk_binding) { ImGui::OpenPopup(trc("inputs.bind_output_vk")); }
 
                 if (ImGui::BeginPopupModal(trc("inputs.bind_output_vk"), NULL, ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoTitleBar)) {
@@ -4805,6 +4903,7 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                             if (s_rebindOutputVKToBind >= 0 && s_rebindOutputVKToBind < (int)g_config.keyRebinds.rebinds.size()) {
                                 auto& rebind = g_config.keyRebinds.rebinds[s_rebindOutputVKToBind];
                                 rebind.toKey = capturedVk;
+                                rebind.OnOutputKeyEdited();
                                 // Do not touch custom text override here.
                                 g_configIsDirty = true;
                                 (void)capturedLParam;
@@ -4826,7 +4925,7 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
 #endif
 
                 bool is_text_vk_binding = (s_rebindTextOverrideVKToBind != -1);
-                if (is_text_vk_binding) { MarkRebindBindingActive(); }
+                if (is_text_vk_binding) { MarkRebindCaptureActive(); }
                 if (is_text_vk_binding) { ImGui::OpenPopup(trc("inputs.bind_text_override_vk")); }
 
                 if (ImGui::BeginPopupModal(trc("inputs.bind_text_override_vk"), NULL,
@@ -4853,6 +4952,8 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                                 if (canAcceptTypesVkCaptureFor(&rebind, rebind.fromKey, capturedVk)) {
                                     rebind.useCustomOutput = true;
                                     rebind.customOutputVK = capturedVk;
+                                    if (capturedVk == VK_PAUSE) rebind.legacyPauseScanCode = false;
+                                    if (isScrollWheelVk(capturedVk)) rebind.scrollsAgainOnRelease = false;
                                     g_configIsDirty = true;
                                 } else {
                                     closePopup = false;
@@ -4871,7 +4972,7 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                 }
 
                 bool is_scan_binding = (s_rebindOutputScanToBind != -1);
-                if (is_scan_binding) { MarkRebindBindingActive(); }
+                if (is_scan_binding) { MarkRebindCaptureActive(); }
                 if (is_scan_binding) { ImGui::OpenPopup(trc("inputs.bind_output_scan")); }
 
                 if (ImGui::BeginPopupModal(trc("inputs.bind_output_scan"), NULL, ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoTitleBar)) {
@@ -4892,6 +4993,7 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                         } else {
                             if (s_rebindOutputScanToBind >= 0 && s_rebindOutputScanToBind < (int)g_config.keyRebinds.rebinds.size()) {
                                 auto& rebind = g_config.keyRebinds.rebinds[s_rebindOutputScanToBind];
+                                rebind.OnOutputKeyEdited();
 
                                 if (capturedVk == VK_LBUTTON || capturedVk == VK_RBUTTON || capturedVk == VK_MBUTTON ||
                                     capturedVk == VK_XBUTTON1 || capturedVk == VK_XBUTTON2) {

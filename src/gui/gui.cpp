@@ -124,6 +124,7 @@ struct FontPickerOption {
 };
 
 struct FontPickerUiState {
+    std::string lastSeenPath;
     bool editingCustom = false;
     std::string customPath;
     std::string customPathDisplay;
@@ -1211,6 +1212,13 @@ bool IsFontPickerUsingCustomSelection(const std::vector<FontPickerOption>& optio
 }
 
 void SyncFontPickerUiState(FontPickerUiState& state, const std::vector<FontPickerOption>& options, const std::string& currentPath) {
+    if (state.lastSeenPath != currentPath) {
+        // Changed outside the picker, for example by a profile switch.
+        state.lastSeenPath = currentPath;
+        state.editingCustom = false;
+        state.customPath.clear();
+        state.editingCustomPathInput = false;
+    }
     if (FindMatchingFontPickerOption(options, currentPath) == nullptr) {
         state.editingCustom = true;
         if (state.customPath != currentPath) {
@@ -1228,6 +1236,7 @@ bool ApplyFontPickerPathValue(FontPickerUiState& state, const std::vector<FontPi
     if (PathsEqualIgnoreCase(targetPath, normalizedPath)) {
         if (targetPath != normalizedPath) {
             targetPath = normalizedPath;
+            state.lastSeenPath = targetPath;
             onChanged();
             return true;
         }
@@ -1235,6 +1244,7 @@ bool ApplyFontPickerPathValue(FontPickerUiState& state, const std::vector<FontPi
     }
 
     targetPath = normalizedPath;
+    state.lastSeenPath = targetPath;
     onChanged();
     return true;
 }
@@ -1501,8 +1511,17 @@ struct MaskedPathEdit {
     bool focusPending = false;
 };
 
+std::atomic<uint32_t> s_settingsGuiCloseCount{ 0 };
+
 bool RenderMaskedPathInput(const char* label, std::string& path) {
     static std::unordered_map<ImGuiID, MaskedPathEdit> s_edits;
+    // A path that was still being typed when the settings closed must not come back later.
+    static uint32_t s_editsCloseCount = 0;
+    const uint32_t closeCount = s_settingsGuiCloseCount.load(std::memory_order_acquire);
+    if (s_editsCloseCount != closeCount) {
+        s_edits.clear();
+        s_editsCloseCount = closeCount;
+    }
     const ImGuiID id = ImGui::GetID(label);
     const auto it = s_edits.find(id);
     bool changed = false;
@@ -1530,7 +1549,62 @@ bool RenderMaskedPathInput(const char* label, std::string& path) {
             s_edits[id] = MaskedPathEdit{ std::string(), true };
         }
     }
+    RecordConfigSearchSectionInteractionRect(("masked_path." + std::string(label)).c_str());
     return changed;
+}
+
+// A name that is being typed. It is applied once typing has finished.
+struct PendingNameEdit {
+    int index = -1;
+    std::string oldName;
+    std::string newName;
+};
+
+PendingNameEdit s_browserOverlayNameEdit; // A new name reloads the page.
+PendingNameEdit s_modeNameEdit;           // Hotkeys and other settings refer to the mode by name.
+
+// Call after drawing the text field of the item with this index. finish applies the name when the field is no longer active.
+template <typename Finish>
+void UpdatePendingNameEdit(PendingNameEdit& edit, int index, const std::string& oldName, const std::string& typedName, Finish finish) {
+    const bool active = ImGui::IsItemActive();
+    if (active && edit.index != index) {
+        finish();
+        edit = { index, oldName, typedName };
+    }
+    if (edit.index == index) {
+        edit.newName = typedName;
+        if (!active) { finish(); }
+    }
+}
+
+void FinishModeNameEdit() {
+    const PendingNameEdit edit = std::exchange(s_modeNameEdit, {});
+    // Another name means that the list has been replaced since, by a profile switch for example.
+    if (edit.index < 0 || edit.index >= (int)g_config.modes.size() || g_config.modes[edit.index].id != edit.oldName ||
+        edit.newName.empty() || edit.newName == edit.oldName || HasDuplicateModeName(edit.newName, edit.index) ||
+        IsHardcodedMode(edit.newName)) {
+        return;
+    }
+    RenameMode(edit.index, edit.newName);
+}
+
+// Returns true if it renamed the overlay.
+bool FinishBrowserOverlayNameEdit() {
+    const PendingNameEdit edit = std::exchange(s_browserOverlayNameEdit, {});
+    if (edit.index < 0 || edit.index >= (int)g_config.browserOverlays.size()) { return false; }
+
+    // Another name means that the list has been replaced since, by a profile switch for example.
+    BrowserOverlayConfig& overlay = g_config.browserOverlays[edit.index];
+    if (overlay.name != edit.oldName || edit.newName.empty() || edit.newName == edit.oldName ||
+        HasDuplicateBrowserOverlayName(edit.newName, edit.index)) {
+        return false;
+    }
+
+    RemoveBrowserOverlayFromCache(edit.oldName);
+    for (auto& mode : g_config.modes) { RenameModeSource(mode, ModeSourceType::BrowserOverlay, edit.oldName, edit.newName); }
+    overlay.name = edit.newName;
+    g_configIsDirty = true;
+    return true;
 }
 
 enum class UploadStatus {
@@ -1628,7 +1702,7 @@ std::string FormatResponseBodyForLog(const std::string& responseBody) {
     if (responseBody.empty()) {
         return "<empty>";
     }
-    return responseBody;
+    return RedactMclogsResponse(responseBody);
 }
 
 bool IsSuccessfulHttpStatusCode(DWORD statusCode) {
@@ -1878,32 +1952,28 @@ bool GetMinecraftInstanceDirectory(std::wstring& outDirectory, std::string& outE
     outDirectory.clear();
     outError.clear();
 
-    size_t valueLength = 0;
-    if (getenv_s(&valueLength, nullptr, 0, "INST_MC_DIR") != 0 || valueLength <= 1) {
-        outError = "INST_MC_DIR is not set.";
-        return false;
+    outDirectory = GetEnvironmentVariableWide(L"INST_MC_DIR");
+    if (!outDirectory.empty()) {
+        return true;
     }
 
-    std::string instMcDir(valueLength - 1, '\0');
-    if (getenv_s(&valueLength, instMcDir.data(), valueLength, "INST_MC_DIR") != 0 || instMcDir.empty()) {
-        outError = "Failed to read INST_MC_DIR.";
-        return false;
+    // Launchers that do not set it still start the game in its own folder.
+    std::error_code error;
+    const std::filesystem::path workingDirectory = std::filesystem::current_path(error);
+    if (!error && std::filesystem::exists(workingDirectory / L"logs" / L"latest.log", error)) {
+        outDirectory = workingDirectory.wstring();
+        return true;
     }
 
-    outDirectory = Utf8ToWide(instMcDir);
-    if (outDirectory.empty()) {
-        outError = "INST_MC_DIR resolved to an empty path.";
-        return false;
-    }
-
-    return true;
+    outError = "INST_MC_DIR is not set and the working directory has no logs/latest.log.";
+    return false;
 }
 
-void AppendDebugInfoSection(std::string& outBundle, const std::string& title, const std::wstring& path, const std::string& body) {
+void AppendDebugInfoSection(std::string& outBundle, const std::string& title, const std::string& path, const std::string& body) {
     outBundle += "========================================\n";
     outBundle += title + "\n";
     if (!path.empty()) {
-        outBundle += "Path: " + WideToUtf8(path) + "\n";
+        outBundle += "Path: " + path + "\n";
     }
     outBundle += "========================================\n";
     outBundle += body.empty() ? std::string("<empty>\n") : body;
@@ -1913,12 +1983,50 @@ void AppendDebugInfoSection(std::string& outBundle, const std::string& title, co
     outBundle.push_back('\n');
 }
 
+std::string RedactUrlForUpload(const std::string& url) {
+    const size_t schemeEnd = url.find("://");
+    if (schemeEnd == std::string::npos) { return url.empty() ? url : "<redacted>"; }
+
+    const size_t authorityStart = schemeEnd + 3;
+    const size_t authorityEnd = url.find_first_of("/\\?#", authorityStart);
+    std::string host = url.substr(authorityStart, authorityEnd == std::string::npos ? std::string::npos : authorityEnd - authorityStart);
+    const size_t loginEnd = host.rfind('@');
+    if (loginEnd != std::string::npos) { host.erase(0, loginEnd + 1); }
+
+    std::string redacted = url.substr(0, authorityStart) + host;
+    if (authorityEnd != std::string::npos && authorityEnd + 1 < url.size()) { redacted += "/<redacted>"; }
+    return redacted;
+}
+
+// Minecraft before 1.13 writes "(Session ID is token:...)" to its log, which holds the login token.
+void HideSessionId(std::string& log) {
+    constexpr std::string_view kMarker = "Session ID is ";
+    for (size_t at = log.find(kMarker); at != std::string::npos; at = log.find(kMarker, at)) {
+        at += kMarker.size();
+        const size_t end = (std::min)(log.find_first_of(")\r\n", at), log.size());
+        log.replace(at, end - at, "<hidden>");
+    }
+}
+
+// Only looks at the values, so that a player called "mode" does not make the config unreadable.
+std::string HidePlayerInConfig(const std::string& toml, const std::set<std::string>& names, const std::set<std::string>& uuids) {
+    std::string result;
+    std::istringstream lines(toml);
+    for (std::string line; std::getline(lines, line);) {
+        const size_t equals = line.find(" = ");
+        const size_t valueStart = line.starts_with('[') ? line.size() : (equals == std::string::npos ? 0 : equals + 3);
+        result += line.substr(0, valueStart) + HidePlayer(line.substr(valueStart), names, uuids) + "\n";
+    }
+    return result;
+}
+
 bool BuildDebugInfoUploadText(std::string& outBundle, std::string& outError) {
     outBundle.clear();
     outError.clear();
 
     Config configSnapshot = g_config;
     configSnapshot.configVersion = GetConfigVersion();
+    RedactBrowserOverlaySecrets(configSnapshot);
 
     std::string configToml;
     if (!SerializeConfigToTomlString(configSnapshot, configToml)) {
@@ -1959,18 +2067,41 @@ bool BuildDebugInfoUploadText(std::string& outBundle, std::string& outError) {
         }
     }
 
+    // Before anything is hidden or cut out. Most launchers pass the name on the command line, the others leave it to the log.
+    std::set<std::string> playerNames;
+    std::set<std::string> playerUuids;
+    FindPlayer(WideToUtf8(GetCommandLineW()), playerNames, playerUuids);
+    FindPlayer(minecraftLogText, playerNames, playerUuids);
+    const auto hidePlayer = [&](const std::string& text) { return HidePlayer(text, playerNames, playerUuids); };
+
     outBundle += "========================================\n";
     outBundle += "Toolscreen Debug Info Upload\n";
     outBundle += "Toolscreen Version: " + GetToolscreenVersionString() + "\n";
     outBundle += "Config Version: " + std::to_string(GetConfigVersion()) + "\n";
-    outBundle += "Toolscreen Directory: " + (g_toolscreenPath.empty() ? std::string("<unavailable>") : WideToUtf8(g_toolscreenPath)) + "\n";
+    outBundle += "Toolscreen Directory: " + (g_toolscreenPath.empty() ? std::string("<unavailable>") : hidePlayer(WideToUtf8(g_toolscreenPath))) + "\n";
     outBundle += "Minecraft Instance Directory: " +
-                 (minecraftInstanceDirectory.empty() ? std::string("<unavailable>") : WideToUtf8(minecraftInstanceDirectory)) + "\n";
+                 (minecraftInstanceDirectory.empty() ? std::string("<unavailable>") : hidePlayer(WideToUtf8(minecraftInstanceDirectory))) + "\n";
     outBundle += "========================================\n\n";
 
-    AppendDebugInfoSection(outBundle, "Toolscreen Log", toolscreenLogPath, toolscreenLogText);
-    AppendDebugInfoSection(outBundle, "Minecraft latest.log", minecraftLogPath, minecraftLogText);
-    AppendDebugInfoSection(outBundle, "Effective Config State", std::wstring(), configToml);
+    // The config comes first and the logs share the rest, because the service cuts off what is over its limits.
+    AppendDebugInfoSection(outBundle, "Effective Config State", std::string(), HidePlayerInConfig(configToml, playerNames, playerUuids));
+
+    HideSessionId(minecraftLogText);
+    toolscreenLogText = hidePlayer(HideAccountArguments(toolscreenLogText));
+    minecraftLogText = hidePlayer(HideAccountArguments(minecraftLogText));
+    constexpr size_t kHeaderLines = 32;
+    constexpr size_t kHeaderBytes = 8192;
+    const size_t usedLines = CountTextLines(outBundle) + kHeaderLines;
+    const size_t usedBytes = outBundle.size() + kHeaderBytes;
+    const size_t linesLeft = kMclogsMaxContentLines - (std::min)(kMclogsMaxContentLines, usedLines);
+    const size_t bytesLeft = kMclogsMaxContentBytes - (std::min)(kMclogsMaxContentBytes, usedBytes);
+    const auto shareOf = [](size_t left, size_t otherLog) { return (std::max)(left / 2, left - (std::min)(left, otherLog)); };
+    const size_t toolscreenLines = CountTextLines(toolscreenLogText);
+    const size_t minecraftLines = CountTextLines(minecraftLogText);
+    AppendDebugInfoSection(outBundle, "Toolscreen Log", hidePlayer(WideToUtf8(toolscreenLogPath)),
+                           TrimLogMiddle(toolscreenLogText, shareOf(linesLeft, minecraftLines), shareOf(bytesLeft, minecraftLogText.size())));
+    AppendDebugInfoSection(outBundle, "Minecraft latest.log", hidePlayer(WideToUtf8(minecraftLogPath)),
+                           TrimLogMiddle(minecraftLogText, shareOf(linesLeft, toolscreenLines), shareOf(bytesLeft, toolscreenLogText.size())));
     return true;
 }
 
@@ -2479,13 +2610,134 @@ void ResetGuiTransientInteractionState() {
     s_isMirrorDragging = false;
 }
 
+void RedactBrowserOverlaySecrets(Config& config) {
+    for (auto& overlay : config.browserOverlays) {
+        overlay.url = RedactUrlForUpload(overlay.url);
+        if (!overlay.customCss.empty()) { overlay.customCss = "<redacted>"; }
+    }
+}
+
+std::string RedactMclogsResponse(const std::string& responseBody) {
+    nlohmann::json response = nlohmann::json::parse(responseBody, nullptr, false);
+    if (response.is_discarded()) {
+        if (responseBody.find("token") == std::string::npos) { return responseBody; }
+        return "<invalid JSON, " + std::to_string(responseBody.size()) + " bytes>";
+    }
+    if (response.is_object()) { response.erase("token"); }
+    return response.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
+}
+
+std::string TrimLogMiddle(const std::string& text, size_t maxLines, size_t maxBytes) {
+    if (text.size() <= maxBytes && CountTextLines(text) <= maxLines) { return text; }
+
+    constexpr size_t kMarkerBytes = 64;
+    const size_t lines = maxLines > 2 ? maxLines - 2 : 0;
+    const size_t bytes = maxBytes > kMarkerBytes ? maxBytes - kMarkerBytes : 0;
+    const size_t headLines = lines / 5;
+    const size_t headBytes = bytes / 5;
+
+    size_t headEnd = 0;
+    for (size_t line = 0; line < headLines; ++line) {
+        const size_t newline = text.find('\n', headEnd);
+        if (newline == std::string::npos || newline + 1 > headBytes) { break; }
+        headEnd = newline + 1;
+    }
+
+    size_t tailStart = text.size();
+    for (size_t line = 0; line < lines - headLines && tailStart > headEnd; ++line) {
+        const size_t newline = tailStart >= 2 ? text.rfind('\n', tailStart - 2) : std::string::npos;
+        const size_t lineStart = newline == std::string::npos ? 0 : newline + 1;
+        if (lineStart < headEnd || text.size() - lineStart > bytes - headBytes) { break; }
+        tailStart = lineStart;
+    }
+
+    const auto removedLines = std::count(text.begin() + headEnd, text.begin() + tailStart, '\n');
+    return text.substr(0, headEnd) + "[... " + std::to_string(removedLines) + " lines removed ...]\n" + text.substr(tailStart);
+}
+
+void ApplyNinjabrainOverlayEnabledChange() {
+    PublishConfigSnapshot();
+    if (g_config.ninjabrainOverlay.enabled) {
+        StartNinjabrainClient();
+    } else {
+        StopNinjabrainClientAsync();
+    }
+}
+
+void RenameMode(size_t modeIndex, const std::string& newId) {
+    ModeConfig& mode = g_config.modes[modeIndex];
+    const std::string oldId = mode.id;
+    // Old configs can hold two names that differ only by case. Every reference then leads to the first of them.
+    const bool isReferenced = GetModeFromSnapshot(g_config, oldId) == &mode;
+    auto renameReference = [&](std::string& modeId) {
+        if (!isReferenced || !EqualsIgnoreCase(modeId, oldId)) { return false; }
+        modeId = newId;
+        return true;
+    };
+
+    mode.id = newId;
+    renameReference(g_config.defaultMode);
+    for (auto& hotkey : g_config.hotkeys) {
+        renameReference(hotkey.mainMode);
+        renameReference(hotkey.secondaryMode);
+        for (auto& alt : hotkey.altSecondaryModes) { renameReference(alt.mode); }
+    }
+    for (auto& allowedMode : g_config.ninjabrainOverlay.allowedModes) { renameReference(allowedMode); }
+    g_configIsDirty = true;
+
+    // Publish the renamed mode before any runtime state names it, so other threads can always look it up.
+    PublishGuiConfigSnapshot();
+
+    for (size_t i = 0; i < g_config.hotkeys.size(); ++i) {
+        std::string secondaryMode = GetHotkeySecondaryMode(i);
+        if (renameReference(secondaryMode)) { SetHotkeySecondaryMode(i, secondaryMode); }
+    }
+    {
+        std::lock_guard<std::mutex> pendingLock(g_pendingModeSwitchMutex);
+        renameReference(g_pendingModeSwitch.modeId);
+        renameReference(g_pendingModeSwitch.previewFromModeId);
+    }
+    if (isReferenced) { RenameActiveModeTransitionMode(oldId, newId); }
+
+    bool renamedActiveMode = false;
+    {
+        std::lock_guard<std::mutex> modeLock(g_modeIdMutex);
+        renamedActiveMode = renameReference(g_currentModeId);
+        if (renamedActiveMode) { PublishCurrentModeIdBuffer(newId); }
+    }
+    if (renamedActiveMode) { WriteCurrentModeToFile(newId); }
+
+    // Background textures are stored under the mode name.
+    bool backgroundMoved = false;
+    {
+        std::lock_guard<std::mutex> backgroundLock(g_backgroundTexturesMutex);
+        if (g_backgroundTextures.find(newId) == g_backgroundTextures.end()) {
+            auto background = g_backgroundTextures.extract(oldId);
+            if (!background.empty()) {
+                background.key() = newId;
+                g_backgroundTextures.insert(std::move(background));
+                backgroundMoved = true;
+            }
+        }
+    }
+    if (!backgroundMoved && !mode.background.image.empty()) {
+        LoadImageAsync(DecodedImageData::Type::Background, newId, mode.background.image, g_toolscreenPath);
+    }
+}
+
 void CloseSettingsGuiWindow() {
+    // The last settings frame published its edits, but not this one.
+    if (FinishBrowserOverlayNameEdit()) { PublishGuiConfigSnapshot(); }
+    FinishModeNameEdit();
     g_showGui = false;
+    RequestSaveAfterGuiClose();
+    s_settingsGuiCloseCount.fetch_add(1, std::memory_order_release);
     InvalidateImGuiCache();
     InvalidateLatestGameViewportSize();
 
     HWND hwnd = g_minecraftHwnd.load(std::memory_order_relaxed);
     ImGuiInputQueue_Clear();
+    ImGuiInputQueue_RequestReset();
     ImGuiInputQueue_ResetMouseCapture(hwnd);
 
     ApplyDeferredGuiCursorModeAfterClose();
@@ -2528,6 +2780,13 @@ bool GetGuiTestInteractionRect(const char* id, GuiTestInteractionRect& outRect) 
     outRect = found->second;
     return true;
 }
+
+void GetGuiTestMainFontPickerState(bool& outEditingCustom, std::string& outCustomPath) {
+    outEditingCustom = s_mainGuiFontPickerState.editingCustom;
+    outCustomPath = s_mainGuiFontPickerState.customPath;
+}
+
+void RequestGuiTestMainFontPickerCustom() { s_mainGuiFontPickerState.editingCustom = true; }
 
 bool GetGuiTestKeyboardLayoutKeyLabels(DWORD vk, GuiTestKeyboardLayoutKeyLabels& outLabels) {
     const auto found = s_guiTestKeyboardLayoutKeyLabels.find(vk);
@@ -2630,10 +2889,10 @@ void RequestGuiTestKeyboardLayoutResetScanToDefault() {
 }
 #endif
 
-void SetGuiTabSelectionOverride(const char* topLevelTabLabel, const char* inputsSubTabLabel) {
+void SetGuiTabSelectionOverride(const char* topLevelTabLabel, const char* subTabLabel) {
     s_forcedSettingsTopTabLabel = topLevelTabLabel;
-    s_forcedSettingsNestedTabLabel = nullptr;
-    s_forcedSettingsInputsSubTabLabel = inputsSubTabLabel;
+    s_forcedSettingsNestedTabLabel = subTabLabel;
+    s_forcedSettingsInputsSubTabLabel = subTabLabel;
 }
 
 void ClearGuiTabSelectionOverride() {
@@ -2786,7 +3045,7 @@ void RenderSettingsGUI() {
             s_bindingKeySet.reserve(8);
             s_preHeldKeys.clear();
             for (int vk = 1; vk < 0xFF; ++vk) {
-                if (GetAsyncKeyState(vk) & 0x8000) {
+                if (GetLogicalAsyncKeyState(vk) & 0x8000) {
                     s_preHeldKeys.insert(static_cast<DWORD>(vk));
                 }
             }
@@ -2811,9 +3070,11 @@ void RenderSettingsGUI() {
         ImGui::Separator();
 
         static uint64_t s_lastBindingInputSeqHotkeyBind = 0;
-        if (ImGui::IsWindowAppearing()) { s_lastBindingInputSeqHotkeyBind = GetLatestBindingInputSequence(); }
-
         static std::string s_hotkeyConflictMessage;
+        if (ImGui::IsWindowAppearing()) {
+            s_lastBindingInputSeqHotkeyBind = GetLatestBindingInputSequence();
+            s_hotkeyConflictMessage.clear();
+        }
 
         auto finalize_bind = [&](const std::vector<DWORD>& keys) {
             if (!keys.empty() && s_exclusionToBind.hotkey_idx == -1) {
@@ -2853,14 +3114,22 @@ void RenderSettingsGUI() {
                 } else if (s_mainHotkeyToBind == -995) {
                     g_config.keyRebinds.toggleHotkey = keys;
                 } else {
-                    g_config.hotkeys[s_mainHotkeyToBind].keys = keys;
+                    HotkeyConfig& hotkey = g_config.hotkeys[s_mainHotkeyToBind];
+                    hotkey.keys = keys;
+                    if (!hotkey.HasMouseButtonAltMode()) { hotkey.blockGrabbedMouseButton = true; }
                 }
                 s_mainHotkeyToBind = -1;
             } else if (s_sensHotkeyToBind != -1) {
                 g_config.sensitivityHotkeys[s_sensHotkeyToBind].keys = keys;
                 s_sensHotkeyToBind = -1;
             } else if (s_altHotkeyToBind.hotkey_idx != -1) {
-                g_config.hotkeys[s_altHotkeyToBind.hotkey_idx].altSecondaryModes[s_altHotkeyToBind.alt_idx].keys = keys;
+                HotkeyConfig& hotkey = g_config.hotkeys[s_altHotkeyToBind.hotkey_idx];
+                std::vector<DWORD>& altKeys = hotkey.altSecondaryModes[s_altHotkeyToBind.alt_idx].keys;
+                altKeys.clear();
+                if (!hotkey.HasMouseButtonAltMode() && (hotkey.keys.empty() || !IsMouseButtonVk(hotkey.keys.back()))) {
+                    hotkey.blockGrabbedMouseButton = true;
+                }
+                altKeys = keys;
                 s_altHotkeyToBind = { -1, -1 };
             } else if (s_exclusionToBind.hotkey_idx != -1) {
                 if (!keys.empty()) {
@@ -2888,10 +3157,7 @@ void RenderSettingsGUI() {
                    key == VK_LSHIFT || key == VK_RSHIFT || key == VK_LMENU || key == VK_RMENU;
         };
 
-        DWORD capturedVk = 0;
-        LPARAM capturedLParam = 0;
-        bool capturedIsMouse = false;
-        if (ConsumeBindingInputEventSince(s_lastBindingInputSeqHotkeyBind, capturedVk, capturedLParam, capturedIsMouse)) {
+        for (const auto& [capturedVk, capturedLParam, capturedIsMouse] : TakeBindingInputEventsSince(s_lastBindingInputSeqHotkeyBind)) {
             if (capturedVk == VK_ESCAPE) {
                 Log("Binding cancelled from Escape key.");
                 s_mainHotkeyToBind = -1;
@@ -2904,8 +3170,6 @@ void RenderSettingsGUI() {
                 s_preHeldKeys.clear();
                 s_bindingInitialized = false;
                 ImGui::CloseCurrentPopup();
-                (void)capturedLParam;
-                (void)capturedIsMouse;
                 ImGui::EndPopup();
                 return;
             }
@@ -2923,7 +3187,9 @@ void RenderSettingsGUI() {
         {
             const bool canClear = (s_exclusionToBind.hotkey_idx == -1);
             if (!canClear) { ImGui::BeginDisabled(); }
-            if (ImGui::Button(trc("button.clear"))) {
+            const bool clearPressed = ImGui::Button(trc("button.clear"));
+            RecordConfigSearchSectionInteractionRect("hotkeys.bind_clear");
+            if (clearPressed) {
                 finalize_bind({});
                 ImGui::EndPopup();
                 return;
@@ -2949,9 +3215,21 @@ void RenderSettingsGUI() {
             ImGui::Separator();
         }
 
+        // GetAsyncKeyState also reports keys meant for other windows. Ignore those, including the Alt of Alt+Tab, until released.
+        const bool switchingWindow = (GetAsyncKeyState(VK_MENU) & 0x8000) != 0 && (GetAsyncKeyState(VK_TAB) & 0x8000) != 0;
+        const bool capturePaused = switchingWindow || !IsWindowInForegroundTree(g_minecraftHwnd.load());
+        if (capturePaused) {
+            s_bindingKeys.clear();
+            s_bindingKeySet.clear();
+            s_hadKeysPressed = false;
+            for (int vk = 1; vk < 0xFF; ++vk) {
+                if (GetLogicalAsyncKeyState(vk) & 0x8000) { s_preHeldKeys.insert(static_cast<DWORD>(vk)); }
+            }
+        }
+
         // Evict pre-held keys once they are physically released
         for (auto it = s_preHeldKeys.begin(); it != s_preHeldKeys.end(); ) {
-            if (!(GetAsyncKeyState(*it) & 0x8000)) {
+            if (!(GetLogicalAsyncKeyState(*it) & 0x8000)) {
                 it = s_preHeldKeys.erase(it);
             } else {
                 ++it;
@@ -3010,7 +3288,7 @@ void RenderSettingsGUI() {
                 continue;
             }
             if (s_preHeldKeys.count(static_cast<DWORD>(vk))) continue;
-            if (GetAsyncKeyState(vk) & 0x8000) { currentlyDownKeys.push_back(vk); }
+            if (GetLogicalAsyncKeyState(vk) & 0x8000) { currentlyDownKeys.push_back(vk); }
         }
 
         for (DWORD key : modifierKeysToInsert) {
@@ -3031,6 +3309,9 @@ void RenderSettingsGUI() {
             if (!s_hadKeysPressed) s_hotkeyConflictMessage.clear();
             s_hadKeysPressed = true;
         }
+
+        // A key the game window got no message for (PrintScreen, for example) leaves nothing to bind. Only Clear removes a hotkey.
+        if (currentlyDownKeys.empty() && s_bindingKeys.empty()) { s_hadKeysPressed = false; }
 
         if (s_hadKeysPressed && currentlyDownKeys.empty()) {
             finalize_bind(s_bindingKeys);
@@ -3424,6 +3705,7 @@ void RenderSettingsGUI() {
                     float listHeight = ImGui::GetContentRegionAvail().y - newProfileSectionHeight;
                     if (listHeight < 60.0f * scaleFactor) listHeight = 60.0f * scaleFactor;
                     
+                    std::string clickedProfile;
                     if (ImGui::BeginListBox("##profileManagerListBox", ImVec2(-FLT_MIN, listHeight))) {
                         for (const auto& pm : g_profilesConfig.profiles) {
                             bool selected = (pm.name == g_profilesConfig.activeProfile);
@@ -3431,15 +3713,17 @@ void RenderSettingsGUI() {
                             if (selected) { label += " " + tr("label.current"); }
 
                             ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(pm.color[0], pm.color[1], pm.color[2], 1.0f));
-                            if (ImGui::Selectable(label.c_str(), selected)) {
-                                if (!selected) { SwitchProfile(pm.name); }
-                                loadActiveProfileEditorState();
-                            }
+                            if (ImGui::Selectable(label.c_str(), selected)) { clickedProfile = pm.name; }
                             ImGui::PopStyleColor();
 
                             if (selected) { ImGui::SetItemDefaultFocus(); }
                         }
                         ImGui::EndListBox();
+                    }
+                    // Switching can replace the profile list, so it waits until the loop above is done.
+                    if (!clickedProfile.empty()) {
+                        if (clickedProfile != g_profilesConfig.activeProfile) { SwitchProfile(clickedProfile); }
+                        loadActiveProfileEditorState();
                     }
 
                     ImGui::Spacing();
@@ -3597,6 +3881,8 @@ void RenderSettingsGUI() {
                 ImGui::PushStyleColor(ImGuiCol_Text, warningColor);
                 if (!notice.restoredFrom.empty()) {
                     ImGui::TextWrapped("%s", tr("config.recovery_restored", notice.fileName, notice.restoredFrom, notice.movedAsideAs).c_str());
+                } else if (notice.movedAsideAs.empty()) {
+                    ImGui::TextWrapped("%s", tr("config.recovery_profile_not_loaded", notice.fileName).c_str());
                 } else {
                     ImGui::TextWrapped("%s", tr("config.recovery_reset", notice.fileName, notice.movedAsideAs).c_str());
                 }
@@ -3619,6 +3905,9 @@ void RenderSettingsGUI() {
 
             if (!g_scrollToMirrorName.empty() || !g_scrollToMirrorGroupName.empty() || !g_scrollToImageName.empty() || !g_scrollToWindowOverlayName.empty()) {
                 if (g_config.basicModeEnabled) { g_config.basicModeEnabled = false; g_configIsDirty = true; }
+                // A search could be hiding the tab.
+                s_configGuiSearchState.query.clear();
+                s_configGuiSearchState.lastResolvedQuery.clear();
                 s_forcedSettingsTopTabLabel = GetConfigTopTabLabel(ConfigTopTabId::Overlays);
                 if (!g_scrollToMirrorName.empty() || !g_scrollToMirrorGroupName.empty()) {
                     s_forcedSettingsNestedTabLabel = GetConfigNestedTabLabel(ConfigNestedTabId::Mirrors);

@@ -167,8 +167,7 @@ if (BeginSelectableSettingsNestedTabItem(trc("tabs.images"))) {
             if (!img.relativeSizing && (img.width <= 0 || img.height <= 0)) {
                 int seededWidth = 0;
                 int seededHeight = 0;
-                CalculateImageDimensions(img, seededWidth, seededHeight);
-                if (seededWidth > 0 && seededHeight > 0) {
+                if (CalculateImageDimensions(img, seededWidth, seededHeight)) {
                     img.width = seededWidth;
                     img.height = seededHeight;
                     g_configIsDirty = true;
@@ -177,24 +176,26 @@ if (BeginSelectableSettingsNestedTabItem(trc("tabs.images"))) {
             ImGui::Text(trc("label.width"));
             ImGui::NextColumn();
             ImGui::BeginDisabled(img.relativeSizing);
-            if (Spinner("##img_width", &img.width, 1, 1)) g_configIsDirty = true;
+            // 0 means the size is not known yet; keep it so the size can still be filled in.
+            if (Spinner("##img_width", &img.width, 1, img.width > 0 ? 1 : 0)) g_configIsDirty = true;
             ImGui::EndDisabled();
             ImGui::NextColumn();
             ImGui::Text(trc("label.height"));
             ImGui::NextColumn();
             ImGui::BeginDisabled(img.relativeSizing);
-            if (Spinner("##img_height", &img.height, 1, 1)) g_configIsDirty = true;
+            if (Spinner("##img_height", &img.height, 1, img.height > 0 ? 1 : 0)) g_configIsDirty = true;
             ImGui::EndDisabled();
             ImGui::NextColumn();
             ImGui::Text(trc("images.relative_sizing"));
             const bool relativeSizingLabelHovered = ImGui::IsItemHovered();
             ImGui::NextColumn();
             if (ImGui::Checkbox("##img_relative_sizing", &img.relativeSizing)) {
+                // Older versions saved an unknown size as 1x1.
+                if (!img.relativeSizing && img.width == 1 && img.height == 1) { img.width = img.height = 0; }
                 if (!img.relativeSizing && (img.width <= 0 || img.height <= 0)) {
                     int seededWidth = 0;
                     int seededHeight = 0;
-                    CalculateImageDimensions(img, seededWidth, seededHeight);
-                    if (seededWidth > 0 && seededHeight > 0) {
+                    if (CalculateImageDimensions(img, seededWidth, seededHeight)) {
                         img.width = seededWidth;
                         img.height = seededHeight;
                     }
@@ -293,11 +294,17 @@ if (BeginSelectableSettingsNestedTabItem(trc("tabs.images"))) {
                 ImGui::Text(trc("images.key_format"), k + 1);
                 ImGui::SameLine();
                 ImGui::PushItemWidth(150.0f);
-                if (ImGui::ColorEdit3("##color", &ck.color.r, ImGuiColorEditFlags_NoLabel)) g_configIsDirty = true;
+                if (ImGui::ColorEdit3("##color", &ck.color.r, ImGuiColorEditFlags_NoLabel)) {
+                    ck.vulkanEncoded = false;
+                    g_configIsDirty = true;
+                }
                 ImGui::PopItemWidth();
                 ImGui::SameLine();
                 ImGui::PushItemWidth(80.0f);
-                if (ImGui::SliderFloat("##sens", &ck.sensitivity, 0.001f, 1.0f, "%.3f")) g_configIsDirty = true;
+                if (ImGui::SliderFloat("##sens", &ck.sensitivity, 0.001f, 1.0f, "%.3f")) {
+                    ck.vulkanEncoded = false;
+                    g_configIsDirty = true;
+                }
                 ImGui::PopItemWidth();
                 ImGui::SameLine();
                 if (ImGui::Button("X##remove")) { imgColorKeyToRemove = static_cast<int>(k); }
@@ -322,7 +329,10 @@ if (BeginSelectableSettingsNestedTabItem(trc("tabs.images"))) {
             ImGui::EndDisabled();
 
             ImGui::SeparatorText(trc("images.border"));
-            if (ImGui::Checkbox((tr("images.enable_border") + "##Image").c_str(), &img.border.enabled)) { g_configIsDirty = true; }
+            if (ImGui::Checkbox((tr("images.enable_border") + "##Image").c_str(), &img.border.enabled)) {
+                img.border.vulkanOldPlacement = false;
+                g_configIsDirty = true;
+            }
             ImGui::SameLine();
             HelpMarker(trc("images.tooltip.border"));
 
@@ -336,13 +346,20 @@ if (BeginSelectableSettingsNestedTabItem(trc("tabs.images"))) {
 
                 ImGui::Text(trc("images.border_width"));
                 ImGui::SetNextItemWidth(100);
-                if (Spinner("##BorderWidthImage", &img.border.width, 1, 1, 50)) { g_configIsDirty = true; }
+                if (Spinner("##BorderWidthImage", &img.border.width, 1, 1, 50)) {
+                    img.border.vulkanOldPlacement = false;
+                    g_configIsDirty = true;
+                }
                 ImGui::SameLine();
                 ImGui::TextDisabled(trc("label.px"));
 
                 ImGui::Text(trc("images.border_radius"));
                 ImGui::SetNextItemWidth(100);
-                if (Spinner("##BorderRadiusImage", &img.border.radius, 1, 0, 100)) { g_configIsDirty = true; }
+                if (Spinner("##BorderRadiusImage", &img.border.radius, 1, 0, 100)) {
+                    img.border.vulkanOldPlacement = false;
+                    img.border.openGlOldCorners = false;
+                    g_configIsDirty = true;
+                }
                 ImGui::SameLine();
                 ImGui::TextDisabled(trc("label.px"));
             }
@@ -358,13 +375,14 @@ if (BeginSelectableSettingsNestedTabItem(trc("tabs.images"))) {
             RemoveAllModeSources(mode, ModeSourceType::Image, deletedImageName);
         }
         DiscardUnusedUserImageCaches();
+        CancelImageLoad(DecodedImageData::UserImage, deletedImageName);
         g_configIsDirty = true;
     }
 
     ImGui::Separator();
     if (ImGui::Button(trc("button.add_image"))) {
         ImageConfig newImg;
-        newImg.name = tr("images.new_image") + " " + std::to_string(g_config.images.size() + 1);
+        newImg.name = MakeUniqueItemName(tr("images.new_image"), g_config.images.size(), &HasDuplicateImageName);
         newImg.relativeTo = "centerViewport";
         g_config.images.push_back(newImg);
         g_configIsDirty = true;
@@ -381,14 +399,24 @@ if (BeginSelectableSettingsNestedTabItem(trc("tabs.images"))) {
 
     ImGui::SameLine();
     if (ImGui::Button((tr("button.reset_defaults") + "##images").c_str())) { ImGui::OpenPopup(trc("images.reset_to_defaults_popup")); }
+    RecordConfigSearchSectionInteractionRect("images.reset");
 
     if (ImGui::BeginPopupModal(trc("images.reset_to_defaults_popup"), NULL, ImGuiWindowFlags_AlwaysAutoResize)) {
         ImGui::TextColored(ImVec4(1.0f, 0.7f, 0.0f, 1.0f), trc("label.warning"));
         ImGui::Text(trc("images.reset_warning"));
         ImGui::Text(trc("label.action_cannot_be_undone"));
         ImGui::Separator();
-        if (ImGui::Button(trc("button.confirm_reset"), ImVec2(120, 0))) {
+        const bool confirmReset = ImGui::Button(trc("button.confirm_reset"), ImVec2(120, 0));
+        RecordConfigSearchSectionInteractionRect("reset.confirm");
+        if (confirmReset) {
+            const std::vector<ImageConfig> oldImages = std::move(g_config.images);
             g_config.images = GetDefaultImages();
+            for (const auto& oldImage : oldImages) {
+                if (HasDuplicateImageName(oldImage.name, g_config.images.size())) { continue; }
+                for (auto& mode : g_config.modes) { RemoveAllModeSources(mode, ModeSourceType::Image, oldImage.name); }
+            }
+            DiscardUnusedUserImageCaches();
+            g_pendingImageLoad = true;
             g_configIsDirty = true;
             ImGui::CloseCurrentPopup();
         }

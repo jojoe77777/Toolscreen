@@ -353,6 +353,71 @@ static void ApplyPresetThemeColors(const std::string& themeName) {
     }
 }
 
+static const std::map<std::string, ImGuiCol_>& AppearanceColorIndices() {
+    static const std::map<std::string, ImGuiCol_> indices = {
+        { "WindowBg", ImGuiCol_WindowBg },
+        { "ChildBg", ImGuiCol_ChildBg },
+        { "PopupBg", ImGuiCol_PopupBg },
+        { "Border", ImGuiCol_Border },
+        { "Text", ImGuiCol_Text },
+        { "TextDisabled", ImGuiCol_TextDisabled },
+        { "FrameBg", ImGuiCol_FrameBg },
+        { "FrameBgHovered", ImGuiCol_FrameBgHovered },
+        { "FrameBgActive", ImGuiCol_FrameBgActive },
+        { "TitleBg", ImGuiCol_TitleBg },
+        { "TitleBgActive", ImGuiCol_TitleBgActive },
+        { "TitleBgCollapsed", ImGuiCol_TitleBgCollapsed },
+        { "Button", ImGuiCol_Button },
+        { "ButtonHovered", ImGuiCol_ButtonHovered },
+        { "ButtonActive", ImGuiCol_ButtonActive },
+        { "Header", ImGuiCol_Header },
+        { "HeaderHovered", ImGuiCol_HeaderHovered },
+        { "HeaderActive", ImGuiCol_HeaderActive },
+        { "Tab", ImGuiCol_Tab },
+        { "TabHovered", ImGuiCol_TabHovered },
+        { "TabSelected", ImGuiCol_TabSelected },
+        { "SliderGrab", ImGuiCol_SliderGrab },
+        { "SliderGrabActive", ImGuiCol_SliderGrabActive },
+        { "ScrollbarBg", ImGuiCol_ScrollbarBg },
+        { "ScrollbarGrab", ImGuiCol_ScrollbarGrab },
+        { "ScrollbarGrabHovered", ImGuiCol_ScrollbarGrabHovered },
+        { "ScrollbarGrabActive", ImGuiCol_ScrollbarGrabActive },
+        { "CheckMark", ImGuiCol_CheckMark },
+        { "TextSelectedBg", ImGuiCol_TextSelectedBg },
+        { "Separator", ImGuiCol_Separator },
+        { "SeparatorHovered", ImGuiCol_SeparatorHovered },
+        { "SeparatorActive", ImGuiCol_SeparatorActive },
+        { "ResizeGrip", ImGuiCol_ResizeGrip },
+        { "ResizeGripHovered", ImGuiCol_ResizeGripHovered },
+        { "ResizeGripActive", ImGuiCol_ResizeGripActive },
+        { "TableHeaderBg", ImGuiCol_TableHeaderBg },
+        { "InputTextCursor", ImGuiCol_InputTextCursor },
+        { "TabDimmed", ImGuiCol_TabDimmed },
+        { "TabDimmedSelected", ImGuiCol_TabDimmedSelected },
+        { "TextLink", ImGuiCol_TextLink },
+        { "TableBorderStrong", ImGuiCol_TableBorderStrong },
+        { "TableBorderLight", ImGuiCol_TableBorderLight },
+        { "TableRowBgAlt", ImGuiCol_TableRowBgAlt },
+        { "NavCursor", ImGuiCol_NavCursor },
+    };
+    return indices;
+}
+
+// A custom theme reloads on top of Dark, so the first edit of a preset has to store all of its colors.
+void SwitchToCustomTheme() {
+    if (g_config.appearance.theme == "Custom") { return; }
+
+    const ImGuiStyle& style = ImGui::GetStyle();
+    g_config.appearance.customColors.clear();
+    for (const auto& [name, index] : AppearanceColorIndices()) {
+        // SyncDerivedThemeColors keeps this one equal to the tab color until the user sets it.
+        if (index == ImGuiCol_TableHeaderBg) { continue; }
+        const ImVec4& color = style.Colors[index];
+        g_config.appearance.customColors[name] = { color.x, color.y, color.z, color.w };
+    }
+    g_config.appearance.theme = "Custom";
+}
+
 void SyncDerivedThemeColors() {
     if (g_config.appearance.theme == "Custom" && g_config.appearance.customColors.count("TableHeaderBg") > 0) { return; }
 
@@ -380,46 +445,10 @@ void ApplyAppearanceConfig() {
     if (theme == "Custom" && !g_config.appearance.customColors.empty()) {
         ImGuiStyle& style = ImGui::GetStyle();
 
-        static const std::map<std::string, ImGuiCol_> colorNameToIdx = { { "WindowBg", ImGuiCol_WindowBg },
-                                                                         { "ChildBg", ImGuiCol_ChildBg },
-                                                                         { "PopupBg", ImGuiCol_PopupBg },
-                                                                         { "Border", ImGuiCol_Border },
-                                                                         { "Text", ImGuiCol_Text },
-                                                                         { "TextDisabled", ImGuiCol_TextDisabled },
-                                                                         { "FrameBg", ImGuiCol_FrameBg },
-                                                                         { "FrameBgHovered", ImGuiCol_FrameBgHovered },
-                                                                         { "FrameBgActive", ImGuiCol_FrameBgActive },
-                                                                         { "TitleBg", ImGuiCol_TitleBg },
-                                                                         { "TitleBgActive", ImGuiCol_TitleBgActive },
-                                                                         { "TitleBgCollapsed", ImGuiCol_TitleBgCollapsed },
-                                                                         { "Button", ImGuiCol_Button },
-                                                                         { "ButtonHovered", ImGuiCol_ButtonHovered },
-                                                                         { "ButtonActive", ImGuiCol_ButtonActive },
-                                                                         { "Header", ImGuiCol_Header },
-                                                                         { "HeaderHovered", ImGuiCol_HeaderHovered },
-                                                                         { "HeaderActive", ImGuiCol_HeaderActive },
-                                                                         { "Tab", ImGuiCol_Tab },
-                                                                         { "TabHovered", ImGuiCol_TabHovered },
-                                                                         { "TabSelected", ImGuiCol_TabSelected },
-                                                                         { "SliderGrab", ImGuiCol_SliderGrab },
-                                                                         { "SliderGrabActive", ImGuiCol_SliderGrabActive },
-                                                                         { "ScrollbarBg", ImGuiCol_ScrollbarBg },
-                                                                         { "ScrollbarGrab", ImGuiCol_ScrollbarGrab },
-                                                                         { "ScrollbarGrabHovered", ImGuiCol_ScrollbarGrabHovered },
-                                                                         { "ScrollbarGrabActive", ImGuiCol_ScrollbarGrabActive },
-                                                                         { "CheckMark", ImGuiCol_CheckMark },
-                                                                         { "TextSelectedBg", ImGuiCol_TextSelectedBg },
-                                                                         { "Separator", ImGuiCol_Separator },
-                                                                         { "SeparatorHovered", ImGuiCol_SeparatorHovered },
-                                                                         { "SeparatorActive", ImGuiCol_SeparatorActive },
-                                                                         { "ResizeGrip", ImGuiCol_ResizeGrip },
-                                                                         { "ResizeGripHovered", ImGuiCol_ResizeGripHovered },
-                                                                         { "ResizeGripActive", ImGuiCol_ResizeGripActive },
-                                                                         { "TableHeaderBg", ImGuiCol_TableHeaderBg } };
-
+        const auto& colorIndices = AppearanceColorIndices();
         for (const auto& [name, color] : g_config.appearance.customColors) {
-            auto it = colorNameToIdx.find(name);
-            if (it != colorNameToIdx.end()) { style.Colors[it->second] = ImVec4(color.r, color.g, color.b, color.a); }
+            auto it = colorIndices.find(name);
+            if (it != colorIndices.end()) { style.Colors[it->second] = ImVec4(color.r, color.g, color.b, color.a); }
         }
     }
 

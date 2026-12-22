@@ -5,9 +5,7 @@
 
                 ImGui::Text(trc("label.mouse_sensitivity"));
                 ImGui::SetNextItemWidth(600);
-                if (ImGui::SliderFloat("##mouseSensitivity", &g_config.mouseSensitivity, 0.001f, 10.0f, "%.3fx")) {
-                    g_configIsDirty = true;
-                }
+                MouseSensitivitySlider("##mouseSensitivity", g_config.mouseSensitivity, g_config.mouseSensitivityExact);
                 ImGui::SameLine();
                 HelpMarker(trc("tooltip.mouse_sensitivity"));
 

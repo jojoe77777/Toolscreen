@@ -125,6 +125,7 @@ if (BeginSelectableSettingsNestedTabItem(trc("tabs.window_overlays"))) {
                                 overlay.windowTitle = windowInfo.title;
                                 overlay.windowClass = windowInfo.className;
                                 overlay.executableName = windowInfo.executableName;
+                                overlay.captureWindowFrame = false;
                                 g_configIsDirty = true;
                                 // Queue deferred reload to avoid blocking GUI thread
                                 QueueOverlayReload(overlay.name, overlay);
@@ -222,6 +223,7 @@ if (BeginSelectableSettingsNestedTabItem(trc("tabs.window_overlays"))) {
             ImGui::Columns(1);
 
             ImGui::SeparatorText(trc("window.overlays_cropping"));
+            const bool hadCrop = HasWindowOverlayCrop(overlay);
             ImGui::Columns(2, "overlay_crop", false);
             ImGui::SetColumnWidth(0, 120);
             ImGui::Text(trc("window.overlays_crop_top"));
@@ -247,6 +249,8 @@ if (BeginSelectableSettingsNestedTabItem(trc("tabs.window_overlays"))) {
             ImGui::SameLine(); HelpMarker(trc("label.tooltip.crop_to"));
             ImGui::NextColumn();
             ImGui::Columns(1);
+            // A first crop, or one set back to nothing, was not tuned to the title bar.
+            if (HasWindowOverlayCrop(overlay) != hadCrop) { overlay.captureWindowFrame = false; }
 
             ImGui::SeparatorText(trc("window.overlays_capture_settings"));
             ImGui::Columns(2, "overlay_capture", false);
@@ -255,6 +259,7 @@ if (BeginSelectableSettingsNestedTabItem(trc("tabs.window_overlays"))) {
             ImGui::NextColumn();
             ImGui::SetNextItemWidth(250);
             if (ImGui::SliderInt("##fps", &overlay.fps, 1, 60, "%d fps")) {
+                overlay.fpsExact = true;
                 g_configIsDirty = true;
                 UpdateWindowOverlayFPS(overlay.name, overlay.fps);
             }
@@ -288,6 +293,7 @@ if (BeginSelectableSettingsNestedTabItem(trc("tabs.window_overlays"))) {
             ImGui::PushItemWidth(150.0f);
             if (ImGui::Combo("##captureMethod", &currentMethodIdx, captureMethods, 2)) {
                 overlay.captureMethod = captureMethods[currentMethodIdx];
+                overlay.captureWindowFrame = false;
                 g_configIsDirty = true;
                 // Queue deferred reload to avoid blocking GUI thread
                 QueueOverlayReload(overlay.name, overlay);
@@ -356,7 +362,10 @@ if (BeginSelectableSettingsNestedTabItem(trc("tabs.window_overlays"))) {
             ImGui::EndDisabled();
 
             ImGui::SeparatorText(trc("window.overlays_border"));
-            if (ImGui::Checkbox((tr("window.overlays_enable_border") + "##WindowOverlay").c_str(), &overlay.border.enabled)) { g_configIsDirty = true; }
+            if (ImGui::Checkbox((tr("window.overlays_enable_border") + "##WindowOverlay").c_str(), &overlay.border.enabled)) {
+                overlay.border.vulkanOldPlacement = false;
+                g_configIsDirty = true;
+            }
             ImGui::SameLine();
             HelpMarker(trc("window.overlays_tooltip_border"));
 
@@ -370,13 +379,20 @@ if (BeginSelectableSettingsNestedTabItem(trc("tabs.window_overlays"))) {
 
                 ImGui::Text(trc("images.border_width"));
                 ImGui::SetNextItemWidth(100);
-                if (Spinner("##BorderWidthWindowOverlay", &overlay.border.width, 1, 1, 50)) { g_configIsDirty = true; }
+                if (Spinner("##BorderWidthWindowOverlay", &overlay.border.width, 1, 1, 50)) {
+                    overlay.border.vulkanOldPlacement = false;
+                    g_configIsDirty = true;
+                }
                 ImGui::SameLine();
                 ImGui::TextDisabled(trc("label.px"));
 
                 ImGui::Text(trc("images.border_radius"));
                 ImGui::SetNextItemWidth(100);
-                if (Spinner("##BorderRadiusWindowOverlay", &overlay.border.radius, 1, 0, 100)) { g_configIsDirty = true; }
+                if (Spinner("##BorderRadiusWindowOverlay", &overlay.border.radius, 1, 0, 100)) {
+                    overlay.border.vulkanOldPlacement = false;
+                    overlay.border.openGlOldCorners = false;
+                    g_configIsDirty = true;
+                }
                 ImGui::SameLine();
                 ImGui::TextDisabled(trc("label.px"));
             }
@@ -398,7 +414,7 @@ if (BeginSelectableSettingsNestedTabItem(trc("tabs.window_overlays"))) {
     ImGui::Separator();
     if (ImGui::Button(trc("button.add_overlay"))) {
         WindowOverlayConfig newOverlay;
-        newOverlay.name = tr("window.overlays_new_window_overlay") + " " + std::to_string(g_config.windowOverlays.size() + 1);
+        newOverlay.name = MakeUniqueItemName(tr("window.overlays_new_window_overlay"), g_config.windowOverlays.size(), &HasDuplicateWindowOverlayName);
         newOverlay.relativeTo = "centerViewport";
         g_config.windowOverlays.push_back(newOverlay);
         g_configIsDirty = true;
@@ -415,15 +431,23 @@ if (BeginSelectableSettingsNestedTabItem(trc("tabs.window_overlays"))) {
 
     ImGui::SameLine();
     if (ImGui::Button((tr("button.reset_defaults") + "##windowoverlays").c_str())) { ImGui::OpenPopup(trc("window.overlays_reset_to_defaults")); }
+    RecordConfigSearchSectionInteractionRect("window_overlays.reset");
 
     if (ImGui::BeginPopupModal(trc("window.overlays_reset_to_defaults"), NULL, ImGuiWindowFlags_AlwaysAutoResize)) {
         ImGui::TextColored(ImVec4(1.0f, 0.7f, 0.0f, 1.0f), trc("label.warning"));
         ImGui::Text(trc("window.overlays_warning_reset_to_defaults"));
         ImGui::Text(trc("label.action_cannot_be_undone"));
         ImGui::Separator();
-        if (ImGui::Button(trc("button.confirm_reset"), ImVec2(120, 0))) {
-            for (const auto& overlay : g_config.windowOverlays) { RemoveWindowOverlayFromCache(overlay.name); }
+        const bool confirmReset = ImGui::Button(trc("button.confirm_reset"), ImVec2(120, 0));
+        RecordConfigSearchSectionInteractionRect("reset.confirm");
+        if (confirmReset) {
+            const std::vector<WindowOverlayConfig> oldOverlays = std::move(g_config.windowOverlays);
             g_config.windowOverlays = GetDefaultWindowOverlays();
+            for (const auto& oldOverlay : oldOverlays) {
+                RemoveWindowOverlayFromCache(oldOverlay.name);
+                if (HasDuplicateWindowOverlayName(oldOverlay.name, g_config.windowOverlays.size())) { continue; }
+                for (auto& mode : g_config.modes) { RemoveAllModeSources(mode, ModeSourceType::WindowOverlay, oldOverlay.name); }
+            }
             g_configIsDirty = true;
             ImGui::CloseCurrentPopup();
         }

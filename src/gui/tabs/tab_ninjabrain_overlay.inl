@@ -59,14 +59,7 @@ if (BeginSelectableSettingsNestedTabItem(trc("ninjabrain.title"))) {
         {
             const bool wasEnabled = nb.enabled;
             changed |= ImGui::Checkbox((std::string(trc("ninjabrain.enable")) + "##nb").c_str(), &nb.enabled);
-            if (nb.enabled != wasEnabled) {
-                PublishConfigSnapshot();
-                if (nb.enabled) {
-                    StartNinjabrainClient();
-                } else {
-                    StopNinjabrainClientAsync();
-                }
-            }
+            if (nb.enabled != wasEnabled) { ApplyNinjabrainOverlayEnabledChange(); }
         }
 
         if (nb.enabled) {
@@ -114,7 +107,7 @@ if (BeginSelectableSettingsNestedTabItem(trc("ninjabrain.title"))) {
         }
         if (apiStatus.connectionState != NinjabrainApiConnectionState::Connected) {
             if (ImGui::Button(trc("ninjabrain.retry_button"))) {
-                PublishConfigSnapshot();
+                PublishGuiConfigSnapshot();
                 RestartNinjabrainClientAsync();
             }
             ImGui::SameLine();
@@ -132,6 +125,7 @@ if (BeginSelectableSettingsNestedTabItem(trc("ninjabrain.title"))) {
                 if (preview.size() > 40) preview = preview.substr(0, 37) + "...";
             }
             bool modesNodeOpen = ImGui::TreeNodeEx("##nbModesNode", ImGuiTreeNodeFlags_SpanAvailWidth, "Show in modes: %s", preview.c_str());
+            RecordConfigSearchSectionInteractionRect("ninjabrain.allowed_modes");
             if (modesNodeOpen) {
                 bool allModes = nb.allowedModes.empty();
                 if (ImGui::Checkbox((std::string(trc("ninjabrain.all_modes")) + "##nbAllModes").c_str(), &allModes)) {
@@ -147,6 +141,19 @@ if (BeginSelectableSettingsNestedTabItem(trc("ninjabrain.title"))) {
                         else        nb.allowedModes.erase(std::remove(nb.allowedModes.begin(), nb.allowedModes.end(), mode.id), nb.allowedModes.end());
                         changed = true;
                     }
+                }
+                // Deleted modes stay in the list, because an emptied list would show the overlay everywhere. Let the user untick them.
+                const std::vector<std::string> listedModes = nb.allowedModes;
+                for (const auto& listedMode : listedModes) {
+                    if (std::any_of(g_config.modes.begin(), g_config.modes.end(), [&](const ModeConfig& mode) { return mode.id == listedMode; })) {
+                        continue;
+                    }
+                    bool inList = true;
+                    if (ImGui::Checkbox((listedMode + "##nbMode_" + listedMode).c_str(), &inList)) {
+                        nb.allowedModes.erase(std::remove(nb.allowedModes.begin(), nb.allowedModes.end(), listedMode), nb.allowedModes.end());
+                        changed = true;
+                    }
+                    RecordConfigSearchSectionInteractionRect(("ninjabrain.allowed_mode." + listedMode).c_str());
                 }
                 ImGui::TreePop();
             }
@@ -903,6 +910,7 @@ if (BeginSelectableSettingsNestedTabItem(trc("ninjabrain.title"))) {
         if (ImGui::Button(trc("ninjabrain.reset_button"))) {
             ImGui::OpenPopup(trc("ninjabrain.reset_title"));
         }
+        RecordConfigSearchSectionInteractionRect("ninjabrain.reset");
         const float ninjabrainResetModalMinWidth =
             (std::clamp)(ImGui::GetWindowSize().x * 0.4f, 360.0f, 520.0f);
         SetNextSettingsModalCentered();
@@ -910,13 +918,16 @@ if (BeginSelectableSettingsNestedTabItem(trc("ninjabrain.title"))) {
         if (ImGui::BeginPopupModal(trc("ninjabrain.reset_title"), NULL, ImGuiWindowFlags_AlwaysAutoResize)) {
             ImGui::Text("%s", trc("ninjabrain.reset_confirm"));
             ImGui::Separator();
-            if (ImGui::Button(trc("button.confirm_reset"), ImVec2(120, 0))) {
+            const bool confirmReset = ImGui::Button(trc("button.confirm_reset"), ImVec2(120, 0));
+            RecordConfigSearchSectionInteractionRect("reset.confirm");
+            if (confirmReset) {
                 Config defaultConfig;
                 if (LoadEmbeddedDefaultConfig(defaultConfig)) {
                     nb = std::move(defaultConfig.ninjabrainOverlay);
                 } else {
                     nb = NinjabrainOverlayConfig{};
                 }
+                ApplyNinjabrainOverlayEnabledChange();
                 changed = true;
                 s_pendingNinjabrainPresetId.clear();
                 s_ninjabrainFontPickerState = {};

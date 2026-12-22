@@ -236,7 +236,13 @@ if (BeginSelectableSettingsNestedTabItem(trc("tabs.mirrors"))) {
                 if (it != g_mirrorInstances.end()) { it->second.cachedRenderState.isValid = false; }
             };
 
+            auto syncMirrorBorder = [&]() {
+                mirror.hideWhenOutputTransparent = false;
+                syncMirrorCaptureSettings();
+            };
+
             auto syncMirrorInputRegions = [&]() {
+                mirror.clampCaptureToFrame = false;
                 UpdateMirrorInputRegions(mirror.name, mirror.input);
                 std::unique_lock<std::shared_mutex> lock(g_mirrorInstancesMutex);
                 auto it = g_mirrorInstances.find(mirror.name);
@@ -459,6 +465,7 @@ if (BeginSelectableSettingsNestedTabItem(trc("tabs.mirrors"))) {
                 mirrorSettingsRowLabel(trc("mirrors.capture_width"));
                 if (Spinner("##cap_w", &mirror.captureWidth, 1, ConfigDefaults::MIRROR_CAPTURE_MIN_DIMENSION,
                             ConfigDefaults::MIRROR_CAPTURE_MAX_DIMENSION)) {
+                    mirror.clampCaptureToFrame = false;
                     g_configIsDirty = true;
                     syncMirrorCaptureSettings();
                 }
@@ -466,6 +473,7 @@ if (BeginSelectableSettingsNestedTabItem(trc("tabs.mirrors"))) {
                 mirrorSettingsRowLabel(trc("mirrors.capture_height"));
                 if (Spinner("##cap_h", &mirror.captureHeight, 1, ConfigDefaults::MIRROR_CAPTURE_MIN_DIMENSION,
                             ConfigDefaults::MIRROR_CAPTURE_MAX_DIMENSION)) {
+                    mirror.clampCaptureToFrame = false;
                     g_configIsDirty = true;
                     syncMirrorCaptureSettings();
                 }
@@ -622,6 +630,7 @@ if (BeginSelectableSettingsNestedTabItem(trc("tabs.mirrors"))) {
                 mirrorSettingsRowLabel(trc("mirrors.gradient_output"));
                 if (disableGradientOutput) { ImGui::BeginDisabled(); }
                 if (ImGui::Checkbox("##mirror_gradient_output", &mirror.gradientOutput)) {
+                    mirror.hideWhenOutputTransparent = false;
                     g_configIsDirty = true;
                     syncMirrorCaptureSettings();
                 }
@@ -631,11 +640,13 @@ if (BeginSelectableSettingsNestedTabItem(trc("tabs.mirrors"))) {
                 if (disableSolidOutputColor) { ImGui::BeginDisabled(); }
                 float outputColorArr[4] = { mirror.colors.output.r, mirror.colors.output.g, mirror.colors.output.b, mirror.colors.output.a };
                 bool outputColorChangedByWidget = ImGui::ColorEdit4("##mirror_output_color", outputColorArr, ImGuiColorEditFlags_AlphaBar);
+                RecordConfigSearchSectionInteractionRect("mirrors.output_color");
                 bool outputColorChanged = outputColorChangedByWidget || outputColorArr[0] != mirror.colors.output.r ||
                                           outputColorArr[1] != mirror.colors.output.g || outputColorArr[2] != mirror.colors.output.b ||
                                           outputColorArr[3] != mirror.colors.output.a;
                 if (outputColorChanged) {
                     mirror.colors.output = { outputColorArr[0], outputColorArr[1], outputColorArr[2], outputColorArr[3] };
+                    mirror.hideWhenOutputTransparent = false;
                     g_configIsDirty = true;
                     syncMirrorCaptureSettings();
                 }
@@ -654,6 +665,7 @@ if (BeginSelectableSettingsNestedTabItem(trc("tabs.mirrors"))) {
 
                     mirrorSettingsRowLabel(trc("modes.color_stops"));
                     int gradientStopToRemove = -1;
+                    bool sortStops = false;
                     for (size_t gradientIndex = 0; gradientIndex < mirror.gradient.gradientStops.size(); ++gradientIndex) {
                         ImGui::PushID(static_cast<int>(gradientIndex) + 50000);
                         auto& stop = mirror.gradient.gradientStops[gradientIndex];
@@ -671,6 +683,7 @@ if (BeginSelectableSettingsNestedTabItem(trc("tabs.mirrors"))) {
                             g_configIsDirty = true;
                             syncMirrorCaptureSettings();
                         }
+                        if (ImGui::IsItemDeactivatedAfterEdit()) { sortStops = true; }
 
                         if (mirror.gradient.gradientStops.size() > 2) {
                             ImGui::SameLine();
@@ -682,6 +695,12 @@ if (BeginSelectableSettingsNestedTabItem(trc("tabs.mirrors"))) {
 
                     if (gradientStopToRemove >= 0) {
                         mirror.gradient.gradientStops.erase(mirror.gradient.gradientStops.begin() + gradientStopToRemove);
+                        g_configIsDirty = true;
+                        syncMirrorCaptureSettings();
+                    }
+
+                    if (sortStops) {
+                        SortGradientStops(mirror.gradient.gradientStops);
                         g_configIsDirty = true;
                         syncMirrorCaptureSettings();
                     }
@@ -730,15 +749,17 @@ if (BeginSelectableSettingsNestedTabItem(trc("tabs.mirrors"))) {
                 mirrorSettingsRowLabel(trc("mirrors.border_settings"));
                 if (ImGui::Combo("##borderType", &currentType, borderTypes, IM_ARRAYSIZE(borderTypes))) {
                     mirror.border.type = static_cast<MirrorBorderType>(currentType);
+                    mirror.border.vulkanUnpadded = false;
                     g_configIsDirty = true;
-                    syncMirrorCaptureSettings();
+                    syncMirrorBorder();
                 }
 
                 if (mirror.border.type == MirrorBorderType::Dynamic) {
                     mirrorSettingsRowLabel(trc("mirrors.border_thickness"));
                     if (Spinner("##dynamicThickness", &mirror.border.dynamicThickness, 1, 0)) {
+                        mirror.border.vulkanUnpadded = false;
                         g_configIsDirty = true;
-                        syncMirrorCaptureSettings();
+                        syncMirrorBorder();
                     }
 
                     mirrorSettingsRowLabel(trc("mirrors.border_color"));
@@ -746,13 +767,13 @@ if (BeginSelectableSettingsNestedTabItem(trc("tabs.mirrors"))) {
                     if (ImGui::ColorEdit4("##dynBorderColor", dynColorArr, ImGuiColorEditFlags_NoInputs | ImGuiColorEditFlags_AlphaBar)) {
                         mirror.colors.border = { dynColorArr[0], dynColorArr[1], dynColorArr[2], dynColorArr[3] };
                         g_configIsDirty = true;
-                        syncMirrorCaptureSettings();
+                        syncMirrorBorder();
                     }
                 } else {
                     mirrorSettingsRowLabel(trc("mirrors.border_thickness"));
                     if (Spinner("##staticThickness", &mirror.border.staticThickness, 1, 0)) {
                         g_configIsDirty = true;
-                        syncMirrorCaptureSettings();
+                        syncMirrorBorder();
                     }
 
                     if (mirror.border.staticThickness > 0) {
@@ -762,7 +783,7 @@ if (BeginSelectableSettingsNestedTabItem(trc("tabs.mirrors"))) {
                         if (ImGui::Combo("##staticShape", &currentShape, shapes, IM_ARRAYSIZE(shapes))) {
                             mirror.border.staticShape = static_cast<MirrorBorderShape>(currentShape);
                             g_configIsDirty = true;
-                            syncMirrorCaptureSettings();
+                            syncMirrorBorder();
                         }
 
                         mirrorSettingsRowLabel(trc("mirrors.color"));
@@ -772,39 +793,39 @@ if (BeginSelectableSettingsNestedTabItem(trc("tabs.mirrors"))) {
                                               ImGuiColorEditFlags_NoInputs | ImGuiColorEditFlags_AlphaBar)) {
                             mirror.border.staticColor = { staticColorArr[0], staticColorArr[1], staticColorArr[2], staticColorArr[3] };
                             g_configIsDirty = true;
-                            syncMirrorCaptureSettings();
+                            syncMirrorBorder();
                         }
 
                         if (mirror.border.staticShape == MirrorBorderShape::Rectangle) {
                             mirrorSettingsRowLabel(trc("mirrors.border_radius"));
                             if (Spinner("##staticRadius", &mirror.border.staticRadius, 1, 0)) {
                                 g_configIsDirty = true;
-                                syncMirrorCaptureSettings();
+                                syncMirrorBorder();
                             }
                         }
 
                         mirrorSettingsRowLabel(trc("mirrors.x_offset"), trc("mirrors.tooltip.position_size_offsets"));
                         if (Spinner("##staticOffsetX", &mirror.border.staticOffsetX, 1)) {
                             g_configIsDirty = true;
-                            syncMirrorCaptureSettings();
+                            syncMirrorBorder();
                         }
 
                         mirrorSettingsRowLabel(trc("mirrors.y_offset"));
                         if (Spinner("##staticOffsetY", &mirror.border.staticOffsetY, 1)) {
                             g_configIsDirty = true;
-                            syncMirrorCaptureSettings();
+                            syncMirrorBorder();
                         }
 
                         mirrorSettingsRowLabel(trc("mirrors.width"));
                         if (Spinner("##staticWidth", &mirror.border.staticWidth, 1, 0)) {
                             g_configIsDirty = true;
-                            syncMirrorCaptureSettings();
+                            syncMirrorBorder();
                         }
 
                         mirrorSettingsRowLabel(trc("mirrors.height"));
                         if (Spinner("##staticHeight", &mirror.border.staticHeight, 1, 0)) {
                             g_configIsDirty = true;
-                            syncMirrorCaptureSettings();
+                            syncMirrorBorder();
                         }
                     }
                 }
@@ -1012,7 +1033,7 @@ if (BeginSelectableSettingsNestedTabItem(trc("tabs.mirrors"))) {
     ImGui::Separator();
     if (ImGui::Button(trc("mirrors.add_new_mirror"))) {
         MirrorConfig newMirror;
-        newMirror.name = "New Mirror " + std::to_string(g_config.mirrors.size() + 1);
+        newMirror.name = MakeUniqueItemName("New Mirror", g_config.mirrors.size(), &HasDuplicateMirrorName);
         newMirror.output.relativeTo = "centerViewport";
         newMirror.rawOutput = true;
         newMirror.border.type = MirrorBorderType::Static;
@@ -1390,7 +1411,7 @@ if (BeginSelectableSettingsNestedTabItem(trc("tabs.mirrors"))) {
 
     if (ImGui::Button(trc("mirrors.add_new_group"))) {
         MirrorGroupConfig newGroup;
-        newGroup.name = "New Group " + std::to_string(g_config.mirrorGroups.size() + 1);
+        newGroup.name = MakeUniqueItemName("New Group", g_config.mirrorGroups.size(), &HasDuplicateMirrorGroupName);
         newGroup.output.relativeTo = "centerViewport";
         g_config.mirrorGroups.push_back(newGroup);
         g_configIsDirty = true;

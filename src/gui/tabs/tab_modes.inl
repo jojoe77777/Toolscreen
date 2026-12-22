@@ -24,6 +24,23 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.modes"))) {
     SliderCtrlClickTip();
     const std::string g_currentModeId = GetPublishedCurrentModeId();
 
+    auto onBackgroundImagePathChanged = [&](const ModeConfig& mode, const std::string& errorKey) {
+        ClearImageError(errorKey);
+        const std::string error = ValidateImageFile(mode.background.image, g_toolscreenPath);
+        if (!error.empty()) {
+            SetImageError(errorKey, error);
+            // Without a picture this removes the one that is still shown.
+            DecodedImageData removed;
+            removed.type = DecodedImageData::Type::Background;
+            removed.id = mode.id;
+            std::lock_guard<std::mutex> lock(g_decodedImagesMutex);
+            g_decodedImagesQueue.push_back(std::move(removed));
+        }
+        g_configIsDirty = true;
+        g_allImagesLoaded = false;
+        g_pendingImageLoad = true;
+    };
+
     auto renderBackgroundImageOptions = [&](ModeConfig& mode, const std::string& idSuffix) {
         if (mode.background.image.empty()) {
             ImGui::TextDisabled("%s", trc("modes.image_fit.no_image"));
@@ -131,23 +148,7 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.modes"))) {
         HWND hwnd = g_minecraftHwnd.load(std::memory_order_relaxed);
         if (!hwnd) { return; }
 
-        if (shouldResizeCurrentMode) {
-            RetargetActiveModeTransition(mode);
-            PublishGuiConfigSnapshot();
-            RequestWindowClientResize(hwnd, mode.width, mode.height, resizeSource);
-            return;
-        }
-
-        if (shouldResizePreemptiveEyeZoom) {
-            for (const auto& syncedMode : g_config.modes) {
-                if (EqualsIgnoreCase(syncedMode.id, "Preemptive")) {
-                    RetargetActiveModeTransition(syncedMode);
-                    PublishGuiConfigSnapshot();
-                    RequestWindowClientResize(hwnd, syncedMode.width, syncedMode.height, "gui:preemptive_eyezoom_sync");
-                    break;
-                }
-            }
-        }
+        PublishConfigAndResizeActiveMode(hwnd, shouldResizeCurrentMode ? resizeSource : "gui:preemptive_eyezoom_sync");
     };
 
     auto getModeSourceTypeLabel = [&](ModeSourceType type) -> const char* {
@@ -542,9 +543,7 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.modes"))) {
                         if (g_currentModeId == mode.id) {
                             HWND hwnd = g_minecraftHwnd.load();
                             if (hwnd) {
-                                RetargetActiveModeTransition(mode);
-                                PublishGuiConfigSnapshot();
-                                RequestWindowClientResize(hwnd, mode.width, mode.height, "gui:fullscreen_width_slider");
+                                PublishConfigAndResizeActiveMode(hwnd, "gui:fullscreen_width_slider");
                             }
                         }
                     }
@@ -575,9 +574,7 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.modes"))) {
                         if (g_currentModeId == mode.id) {
                             HWND hwnd = g_minecraftHwnd.load();
                             if (hwnd) {
-                                RetargetActiveModeTransition(mode);
-                                PublishGuiConfigSnapshot();
-                                RequestWindowClientResize(hwnd, mode.width, mode.height, "gui:fullscreen_height_slider");
+                                PublishConfigAndResizeActiveMode(hwnd, "gui:fullscreen_height_slider");
                             }
                         }
                     }
@@ -612,7 +609,10 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.modes"))) {
                 }
 
                 if (ImGui::TreeNode(trc("modes.border_settings"))) {
-                    if (ImGui::Checkbox(trc("modes.enable_border"), &mode.border.enabled)) { g_configIsDirty = true; }
+                    if (ImGui::Checkbox(trc("modes.enable_border"), &mode.border.enabled)) {
+                        mode.border.vulkanOldPlacement = false;
+                        g_configIsDirty = true;
+                    }
                     ImGui::SameLine();
                     HelpMarker(trc("modes.tooltip.enable_border"));
 
@@ -626,13 +626,20 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.modes"))) {
 
                         ImGui::Text(trc("images.border_width"));
                         ImGui::SetNextItemWidth(100);
-                        if (Spinner("##BorderWidth", &mode.border.width, 1, 1, 50)) { g_configIsDirty = true; }
+                        if (Spinner("##BorderWidth", &mode.border.width, 1, 1, 50)) {
+                            mode.border.vulkanOldPlacement = false;
+                            g_configIsDirty = true;
+                        }
                         ImGui::SameLine();
                         ImGui::TextDisabled(trc("label.px"));
 
                         ImGui::Text(trc("images.border_radius"));
                         ImGui::SetNextItemWidth(100);
-                        if (Spinner("##BorderRadius", &mode.border.radius, 1, 0, 100)) { g_configIsDirty = true; }
+                        if (Spinner("##BorderRadius", &mode.border.radius, 1, 0, 100)) {
+                            mode.border.vulkanOldPlacement = false;
+                            mode.border.openGlOldCorners = false;
+                            g_configIsDirty = true;
+                        }
                         ImGui::SameLine();
                         ImGui::TextDisabled(trc("label.px"));
                     }
@@ -653,6 +660,8 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.modes"))) {
                             if (mode.separateXYSensitivity) {
                                 mode.modeSensitivityX = mode.modeSensitivity;
                                 mode.modeSensitivityY = mode.modeSensitivity;
+                                mode.modeSensitivityXExact = mode.modeSensitivityExact;
+                                mode.modeSensitivityYExact = mode.modeSensitivityExact;
                             }
                         }
                         ImGui::SameLine();
@@ -662,22 +671,16 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.modes"))) {
                             RawInputSensitivityNote();
                             ImGui::Text(trc("modes.sensitivity_x"));
                             ImGui::SetNextItemWidth(200);
-                            if (ImGui::SliderFloat("##FullscreenSensitivityX", &mode.modeSensitivityX, 0.001f, 10.0f, "%.3fx")) {
-                                g_configIsDirty = true;
-                            }
+                            MouseSensitivitySlider("##FullscreenSensitivityX", mode.modeSensitivityX, mode.modeSensitivityXExact);
                             RawInputSensitivityNote();
                             ImGui::Text(trc("modes.sensitivity_y"));
                             ImGui::SetNextItemWidth(200);
-                            if (ImGui::SliderFloat("##FullscreenSensitivityY", &mode.modeSensitivityY, 0.001f, 10.0f, "%.3fx")) {
-                                g_configIsDirty = true;
-                            }
+                            MouseSensitivitySlider("##FullscreenSensitivityY", mode.modeSensitivityY, mode.modeSensitivityYExact);
                         } else {
                             RawInputSensitivityNote();
                             ImGui::Text(trc("modes.sensitivity"));
                             ImGui::SetNextItemWidth(200);
-                            if (ImGui::SliderFloat("##FullscreenSensitivity", &mode.modeSensitivity, 0.001f, 10.0f, "%.3fx")) {
-                                g_configIsDirty = true;
-                            }
+                            MouseSensitivitySlider("##FullscreenSensitivity", mode.modeSensitivity, mode.modeSensitivityExact);
                             ImGui::SameLine();
                             HelpMarker(trc("modes.tooltip.sensitivity"));
                         }
@@ -825,6 +828,7 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.modes"))) {
 
                     std::string oldName = ov.name;
                     bool nodeOpen = ImGui::TreeNodeEx("##ezoverlay_node", ImGuiTreeNodeFlags_SpanAvailWidth, "%s", ov.name.c_str());
+                    bool recheckOverlayFile = ImGui::IsItemToggledOpen();
 
                     if (nodeOpen) {
                         bool hasDuplicate = HasDuplicateEyeZoomOverlayName(ov.name, ovi);
@@ -853,6 +857,7 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.modes"))) {
 
                         if (RenderMaskedPathInput((tr("label.path") + "##ezov").c_str(), ov.path)) {
                             g_configIsDirty = true;
+                            recheckOverlayFile = true;
                         }
                         if (ImGui::IsItemDeactivatedAfterEdit() && !ov.path.empty()) {
                             LoadImageAsync(DecodedImageData::UserImage, "ezoverlay_" + ov.name, ov.path, g_toolscreenPath);
@@ -865,6 +870,7 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.modes"))) {
                                 if (result.success) {
                                     ov.path = result.path;
                                     g_configIsDirty = true;
+                                    recheckOverlayFile = true;
                                     LoadImageAsync(DecodedImageData::UserImage, "ezoverlay_" + ov.name, ov.path, g_toolscreenPath);
                                 }
                             }
@@ -875,7 +881,14 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.modes"))) {
                             std::wstring ovWpath = Utf8ToWide(ov.path);
                             std::wstring ovFinalPath = (PathIsRelativeW(ovWpath.c_str()) && !g_toolscreenPath.empty())
                                 ? (g_toolscreenPath + L"\\" + ovWpath) : ovWpath;
-                            if (std::filesystem::exists(ovFinalPath)) {
+                            // A network path can take seconds to answer, so do not ask every frame.
+                            static std::unordered_map<std::wstring, bool> s_overlayFileExists;
+                            auto existsIt = s_overlayFileExists.find(ovFinalPath);
+                            if (existsIt == s_overlayFileExists.end() || recheckOverlayFile) {
+                                std::error_code existsError;
+                                existsIt = s_overlayFileExists.insert_or_assign(ovFinalPath, std::filesystem::exists(ovFinalPath, existsError)).first;
+                            }
+                            if (existsIt->second) {
                                 ImGui::SameLine();
                                 ImGui::TextColored(ImVec4(0.3f, 1.0f, 0.3f, 1.0f), trc("label.file_exists"));
                                 if (ImGui::IsItemHovered()) ImGui::SetTooltip(trc("label.file_exists"));
@@ -911,6 +924,7 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.modes"))) {
                 }
 
                 if (ezoverlay_to_remove != -1) {
+                    CancelImageLoad(DecodedImageData::UserImage, "ezoverlay_" + g_config.eyezoom.overlays[ezoverlay_to_remove].name);
                     g_config.eyezoom.overlays.erase(g_config.eyezoom.overlays.begin() + ezoverlay_to_remove);
                     if (g_config.eyezoom.activeOverlayIndex == ezoverlay_to_remove) {
                         g_config.eyezoom.activeOverlayIndex = -1; // fall back to Default
@@ -923,7 +937,7 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.modes"))) {
 
                 if (ImGui::Button(trc("modes.eyezoom.add_overlay"))) {
                     EyeZoomOverlayConfig newOv;
-                    newOv.name = tr("modes.eyezoom.overlay") + " " + std::to_string(g_config.eyezoom.overlays.size() + 1);
+                    newOv.name = MakeUniqueItemName(tr("modes.eyezoom.overlay"), g_config.eyezoom.overlays.size(), &HasDuplicateEyeZoomOverlayName);
                     g_config.eyezoom.overlays.push_back(newOv);
                     g_configIsDirty = true;
                 }
@@ -1166,11 +1180,13 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.modes"))) {
                     } else if (mode.background.selectedMode == "gradient") {
                         ImGui::SetNextItemWidth(200);
                         if (ImGui::SliderFloat("Angle##bgGradAngle", &mode.background.gradientAngle, 0.0f, 360.0f, "%.0f deg")) {
+                            mode.background.gradientFromTop = false;
                             g_configIsDirty = true;
                         }
 
                         ImGui::Text(trc("modes.color_stops"));
                         int stopToRemove = -1;
+                        bool sortStops = false;
                         for (size_t i = 0; i < mode.background.gradientStops.size(); i++) {
                             ImGui::PushID(static_cast<int>(i));
                             auto& stop = mode.background.gradientStops[i];
@@ -1184,6 +1200,7 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.modes"))) {
                                 stop.position = pos / 100.0f;
                                 g_configIsDirty = true;
                             }
+                            if (ImGui::IsItemDeactivatedAfterEdit()) { sortStops = true; }
 
                             if (mode.background.gradientStops.size() > 2) {
                                 ImGui::SameLine();
@@ -1197,6 +1214,10 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.modes"))) {
                             g_configIsDirty = true;
                         }
 
+                        if (sortStops) {
+                            SortGradientStops(mode.background.gradientStops);
+                            g_configIsDirty = true;
+                        }
                         if (mode.background.gradientStops.size() < 8) {
                             if (ImGui::Button((tr("modes.gradient_add_color_stop") + "##bgGrad").c_str())) {
                                 GradientColorStop newStop;
@@ -1216,6 +1237,7 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.modes"))) {
                         ImGui::SetNextItemWidth(120);
                         if (ImGui::Combo((std::string(tr("modes.gradient_animation_type")) + "##GradAnim").c_str(), &currentAnimType, animTypeNames, IM_ARRAYSIZE(animTypeNames))) {
                             mode.background.gradientAnimation = static_cast<GradientAnimationType>(currentAnimType);
+                            mode.background.gradientFromTop = false;
                             g_configIsDirty = true;
                         }
                         if (mode.background.gradientAnimation != GradientAnimationType::None) {
@@ -1233,10 +1255,7 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.modes"))) {
                         }
                     } else if (mode.background.selectedMode == "image") {
                         if (RenderMaskedPathInput(tr("modes.bg_image_path").c_str(), mode.background.image)) {
-                            ClearImageError("eyezoom_bg");
-                            g_configIsDirty = true;
-                            g_allImagesLoaded = false;
-                            g_pendingImageLoad = true;
+                            onBackgroundImagePathChanged(mode, "eyezoom_bg");
                         }
                         ImGui::SameLine();
                         if (ImGui::Button((tr("button.browse") + "##eyezoom_bg").c_str())) {
@@ -1265,7 +1284,10 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.modes"))) {
                 }
 
                 if (ImGui::TreeNode((tr("modes.border_settings") + "##EyeZoom").c_str())) {
-                    if (ImGui::Checkbox((tr("modes.enable_border") + "##EyeZoom").c_str(), &mode.border.enabled)) { g_configIsDirty = true; }
+                    if (ImGui::Checkbox((tr("modes.enable_border") + "##EyeZoom").c_str(), &mode.border.enabled)) {
+                        mode.border.vulkanOldPlacement = false;
+                        g_configIsDirty = true;
+                    }
                     ImGui::SameLine();
                     HelpMarker(trc("modes.tooltip.enable_border"));
 
@@ -1279,13 +1301,20 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.modes"))) {
 
                         ImGui::Text(trc("images.border_width"));
                         ImGui::SetNextItemWidth(100);
-                        if (Spinner("##BorderWidthEyeZoom", &mode.border.width, 1, 1, 50)) { g_configIsDirty = true; }
+                        if (Spinner("##BorderWidthEyeZoom", &mode.border.width, 1, 1, 50)) {
+                            mode.border.vulkanOldPlacement = false;
+                            g_configIsDirty = true;
+                        }
                         ImGui::SameLine();
                         ImGui::TextDisabled(trc("label.px"));
 
                         ImGui::Text(trc("images.border_radius"));
                         ImGui::SetNextItemWidth(100);
-                        if (Spinner("##BorderRadiusEyeZoom", &mode.border.radius, 1, 0, 100)) { g_configIsDirty = true; }
+                        if (Spinner("##BorderRadiusEyeZoom", &mode.border.radius, 1, 0, 100)) {
+                            mode.border.vulkanOldPlacement = false;
+                            mode.border.openGlOldCorners = false;
+                            g_configIsDirty = true;
+                        }
                         ImGui::SameLine();
                         ImGui::TextDisabled(trc("label.px"));
                     }
@@ -1299,7 +1328,11 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.modes"))) {
                     RenderTransitionSettingsHorizontal(mode, "EyeZoom");
 
                     ImGui::Separator();
-                    if (ImGui::Checkbox(trc("modes.eyezoom.slide_zoom_in"), &g_config.eyezoom.slideZoomIn)) { g_configIsDirty = true; }
+                    if (ImGui::Checkbox(trc("modes.eyezoom.slide_zoom_in"), &g_config.eyezoom.slideZoomIn)) {
+                        g_config.eyezoom.openGlAlwaysSlideZoomIn = false;
+                        g_configIsDirty = true;
+                    }
+                    RecordConfigSearchSectionInteractionRect("modes.eyezoom.slide_zoom_in");
                     ImGui::SameLine();
                     HelpMarker(trc("modes.eyezoom.tooltip.slide_zoom_in"));
 
@@ -1321,6 +1354,8 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.modes"))) {
                             if (mode.separateXYSensitivity) {
                                 mode.modeSensitivityX = mode.modeSensitivity;
                                 mode.modeSensitivityY = mode.modeSensitivity;
+                                mode.modeSensitivityXExact = mode.modeSensitivityExact;
+                                mode.modeSensitivityYExact = mode.modeSensitivityExact;
                             }
                         }
                         ImGui::SameLine();
@@ -1330,22 +1365,16 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.modes"))) {
                             RawInputSensitivityNote();
                             ImGui::Text(trc("modes.sensitivity_x"));
                             ImGui::SetNextItemWidth(200);
-                            if (ImGui::SliderFloat("##EyeZoomSensitivityX", &mode.modeSensitivityX, 0.001f, 10.0f, "%.3fx")) {
-                                g_configIsDirty = true;
-                            }
+                            MouseSensitivitySlider("##EyeZoomSensitivityX", mode.modeSensitivityX, mode.modeSensitivityXExact);
                             RawInputSensitivityNote();
                             ImGui::Text(trc("modes.sensitivity_y"));
                             ImGui::SetNextItemWidth(200);
-                            if (ImGui::SliderFloat("##EyeZoomSensitivityY", &mode.modeSensitivityY, 0.001f, 10.0f, "%.3fx")) {
-                                g_configIsDirty = true;
-                            }
+                            MouseSensitivitySlider("##EyeZoomSensitivityY", mode.modeSensitivityY, mode.modeSensitivityYExact);
                         } else {
                             RawInputSensitivityNote();
                             ImGui::Text(trc("modes.sensitivity"));
                             ImGui::SetNextItemWidth(200);
-                            if (ImGui::SliderFloat("##EyeZoomSensitivity", &mode.modeSensitivity, 0.001f, 10.0f, "%.3fx")) {
-                                g_configIsDirty = true;
-                            }
+                            MouseSensitivitySlider("##EyeZoomSensitivity", mode.modeSensitivity, mode.modeSensitivityExact);
                             ImGui::SameLine();
                             HelpMarker(trc("modes.tooltip.sensitivity"));
                         }
@@ -1466,11 +1495,13 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.modes"))) {
                     } else if (mode.background.selectedMode == "gradient") {
                         ImGui::SetNextItemWidth(200);
                         if (ImGui::SliderFloat((tr("modes.gradient_angle") + "##bgGradAnglePreemptive").c_str(), &mode.background.gradientAngle, 0.0f, 360.0f, "%.0f deg")) {
+                            mode.background.gradientFromTop = false;
                             g_configIsDirty = true;
                         }
 
                         ImGui::Text(trc("modes.color_stops"));
                         int stopToRemove = -1;
+                        bool sortStops = false;
                         for (size_t i2 = 0; i2 < mode.background.gradientStops.size(); i2++) {
                             ImGui::PushID(static_cast<int>(i2));
                             auto& stop = mode.background.gradientStops[i2];
@@ -1484,6 +1515,7 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.modes"))) {
                                 stop.position = pos / 100.0f;
                                 g_configIsDirty = true;
                             }
+                            if (ImGui::IsItemDeactivatedAfterEdit()) { sortStops = true; }
 
                             if (mode.background.gradientStops.size() > 2) {
                                 ImGui::SameLine();
@@ -1497,6 +1529,10 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.modes"))) {
                             g_configIsDirty = true;
                         }
 
+                        if (sortStops) {
+                            SortGradientStops(mode.background.gradientStops);
+                            g_configIsDirty = true;
+                        }
                         if (mode.background.gradientStops.size() < 8) {
                             if (ImGui::Button((tr("modes.gradient_add_color_stop") + "##bgGradPreemptive").c_str())) {
                                 GradientColorStop newStop;
@@ -1516,6 +1552,7 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.modes"))) {
                         ImGui::SetNextItemWidth(120);
                         if (ImGui::Combo((tr("modes.gradient_animation_type") + "##GradAnimPreemptive").c_str(), &currentAnimType, animTypeNames, IM_ARRAYSIZE(animTypeNames))) {
                             mode.background.gradientAnimation = static_cast<GradientAnimationType>(currentAnimType);
+                            mode.background.gradientFromTop = false;
                             g_configIsDirty = true;
                         }
                         if (mode.background.gradientAnimation != GradientAnimationType::None) {
@@ -1527,10 +1564,7 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.modes"))) {
                         }
                     } else if (mode.background.selectedMode == "image") {
                         if (RenderMaskedPathInput((tr("modes.bg_image_path") + "##preemptive_bg").c_str(), mode.background.image)) {
-                            ClearImageError("preemptive_bg");
-                            g_configIsDirty = true;
-                            g_allImagesLoaded = false;
-                            g_pendingImageLoad = true;
+                            onBackgroundImagePathChanged(mode, "preemptive_bg");
                         }
                         ImGui::SameLine();
                         if (ImGui::Button((tr("button.browse") + "##preemptive_bg").c_str())) {
@@ -1559,7 +1593,10 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.modes"))) {
                 }
 
                 if (ImGui::TreeNode((tr("modes.border_settings") + "##Preemptive").c_str())) {
-                    if (ImGui::Checkbox((tr("modes.enable_border") + "##Preemptive").c_str(), &mode.border.enabled)) { g_configIsDirty = true; }
+                    if (ImGui::Checkbox((tr("modes.enable_border") + "##Preemptive").c_str(), &mode.border.enabled)) {
+                        mode.border.vulkanOldPlacement = false;
+                        g_configIsDirty = true;
+                    }
                     ImGui::SameLine();
                     HelpMarker(trc("modes.tooltip.enable_border"));
 
@@ -1573,13 +1610,20 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.modes"))) {
 
                         ImGui::Text(trc("modes.border_width"));
                         ImGui::SetNextItemWidth(100);
-                        if (Spinner("##BorderWidthPreemptive", &mode.border.width, 1, 1, 50)) { g_configIsDirty = true; }
+                        if (Spinner("##BorderWidthPreemptive", &mode.border.width, 1, 1, 50)) {
+                            mode.border.vulkanOldPlacement = false;
+                            g_configIsDirty = true;
+                        }
                         ImGui::SameLine();
                         ImGui::TextDisabled(trc("label.px"));
 
                         ImGui::Text(trc("images.border_radius"));
                         ImGui::SetNextItemWidth(100);
-                        if (Spinner("##BorderRadiusPreemptive", &mode.border.radius, 1, 0, 100)) { g_configIsDirty = true; }
+                        if (Spinner("##BorderRadiusPreemptive", &mode.border.radius, 1, 0, 100)) {
+                            mode.border.vulkanOldPlacement = false;
+                            mode.border.openGlOldCorners = false;
+                            g_configIsDirty = true;
+                        }
                         ImGui::SameLine();
                         ImGui::TextDisabled(trc("label.px"));
                     }
@@ -1607,6 +1651,8 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.modes"))) {
                             if (mode.separateXYSensitivity) {
                                 mode.modeSensitivityX = mode.modeSensitivity;
                                 mode.modeSensitivityY = mode.modeSensitivity;
+                                mode.modeSensitivityXExact = mode.modeSensitivityExact;
+                                mode.modeSensitivityYExact = mode.modeSensitivityExact;
                             }
                         }
                         ImGui::SameLine();
@@ -1616,22 +1662,16 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.modes"))) {
                             RawInputSensitivityNote();
                             ImGui::Text(trc("modes.sensitivity_x"));
                             ImGui::SetNextItemWidth(200);
-                            if (ImGui::SliderFloat("##PreemptiveSensitivityX", &mode.modeSensitivityX, 0.001f, 10.0f, "%.3fx")) {
-                                g_configIsDirty = true;
-                            }
+                            MouseSensitivitySlider("##PreemptiveSensitivityX", mode.modeSensitivityX, mode.modeSensitivityXExact);
                             RawInputSensitivityNote();
                             ImGui::Text(trc("modes.sensitivity_y"));
                             ImGui::SetNextItemWidth(200);
-                            if (ImGui::SliderFloat("##PreemptiveSensitivityY", &mode.modeSensitivityY, 0.001f, 10.0f, "%.3fx")) {
-                                g_configIsDirty = true;
-                            }
+                            MouseSensitivitySlider("##PreemptiveSensitivityY", mode.modeSensitivityY, mode.modeSensitivityYExact);
                         } else {
                             RawInputSensitivityNote();
                             ImGui::Text(trc("modes.sensitivity"));
                             ImGui::SetNextItemWidth(200);
-                            if (ImGui::SliderFloat("##PreemptiveSensitivity", &mode.modeSensitivity, 0.001f, 10.0f, "%.3fx")) {
-                                g_configIsDirty = true;
-                            }
+                            MouseSensitivitySlider("##PreemptiveSensitivity", mode.modeSensitivity, mode.modeSensitivityExact);
                             ImGui::SameLine();
                             HelpMarker(trc("modes.tooltip.sensitivity"));
                         }
@@ -1705,9 +1745,7 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.modes"))) {
                         if (g_currentModeId == mode.id) {
                             HWND hwnd = g_minecraftHwnd.load();
                             if (hwnd) {
-                                RetargetActiveModeTransition(mode);
-                                PublishGuiConfigSnapshot();
-                                RequestWindowClientResize(hwnd, mode.width, mode.height, "gui:thin_width_slider");
+                                PublishConfigAndResizeActiveMode(hwnd, "gui:thin_width_slider");
                             }
                         }
                     }
@@ -1736,9 +1774,7 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.modes"))) {
                         if (g_currentModeId == mode.id) {
                             HWND hwnd = g_minecraftHwnd.load();
                             if (hwnd) {
-                                RetargetActiveModeTransition(mode);
-                                PublishGuiConfigSnapshot();
-                                RequestWindowClientResize(hwnd, mode.width, mode.height, "gui:thin_height_slider");
+                                PublishConfigAndResizeActiveMode(hwnd, "gui:thin_height_slider");
                             }
                         }
                     }
@@ -1810,10 +1846,12 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.modes"))) {
                     } else if (mode.background.selectedMode == "gradient") {
                         ImGui::SetNextItemWidth(200);
                         if (ImGui::SliderFloat((tr("modes.gradient_angle") + "##bgGradAngleThin").c_str(), &mode.background.gradientAngle, 0.0f, 360.0f, "%.0f deg")) {
+                            mode.background.gradientFromTop = false;
                             g_configIsDirty = true;
                         }
                         ImGui::Text(trc("modes.color_stops"));
                         int stopToRemove = -1;
+                        bool sortStops = false;
                         for (size_t i = 0; i < mode.background.gradientStops.size(); i++) {
                             ImGui::PushID(static_cast<int>(i));
                             auto& stop = mode.background.gradientStops[i];
@@ -1825,6 +1863,7 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.modes"))) {
                                 stop.position = pos / 100.0f;
                                 g_configIsDirty = true;
                             }
+                            if (ImGui::IsItemDeactivatedAfterEdit()) { sortStops = true; }
                             if (mode.background.gradientStops.size() > 2) {
                                 ImGui::SameLine();
                                 if (ImGui::Button("X##RemoveStop")) { stopToRemove = static_cast<int>(i); }
@@ -1833,6 +1872,10 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.modes"))) {
                         }
                         if (stopToRemove >= 0) {
                             mode.background.gradientStops.erase(mode.background.gradientStops.begin() + stopToRemove);
+                            g_configIsDirty = true;
+                        }
+                        if (sortStops) {
+                            SortGradientStops(mode.background.gradientStops);
                             g_configIsDirty = true;
                         }
                         if (mode.background.gradientStops.size() < 8) {
@@ -1856,6 +1899,7 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.modes"))) {
                         ImGui::SetNextItemWidth(120);
                         if (ImGui::Combo((tr("modes.gradient_animation_type") + "##GradAnimThin").c_str(), &currentAnimTypeThin, animTypeNamesThin, IM_ARRAYSIZE(animTypeNamesThin))) {
                             mode.background.gradientAnimation = static_cast<GradientAnimationType>(currentAnimTypeThin);
+                            mode.background.gradientFromTop = false;
                             g_configIsDirty = true;
                         }
                         if (mode.background.gradientAnimation != GradientAnimationType::None) {
@@ -1874,10 +1918,7 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.modes"))) {
                     } else if (mode.background.selectedMode == "image") {
                         std::string thinErrorKey = "mode_bg_thin";
                         if (RenderMaskedPathInput((tr("modes.bg_image_path") + "##Thin").c_str(), mode.background.image)) {
-                            ClearImageError(thinErrorKey);
-                            g_configIsDirty = true;
-                            g_allImagesLoaded = false;
-                            g_pendingImageLoad = true;
+                            onBackgroundImagePathChanged(mode, thinErrorKey);
                         }
                         ImGui::SameLine();
                         if (ImGui::Button((tr("button.browse") + "##thin_bg").c_str())) {
@@ -1903,7 +1944,10 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.modes"))) {
                 }
 
                 if (ImGui::TreeNode(trc("modes.border_settings"))) {
-                    if (ImGui::Checkbox(trc("modes.enable_border"), &mode.border.enabled)) { g_configIsDirty = true; }
+                    if (ImGui::Checkbox(trc("modes.enable_border"), &mode.border.enabled)) {
+                        mode.border.vulkanOldPlacement = false;
+                        g_configIsDirty = true;
+                    }
                     if (mode.border.enabled) {
                         ImGui::Text(trc("modes.color"));
                         ImVec4 borderCol = ImVec4(mode.border.color.r, mode.border.color.g, mode.border.color.b, 1.0f);
@@ -1912,9 +1956,16 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.modes"))) {
                             g_configIsDirty = true;
                         }
                         ImGui::Text(trc("images.border_width"));
-                        if (Spinner("##BorderWidthThin", &mode.border.width, 1, 1, 50)) { g_configIsDirty = true; }
+                        if (Spinner("##BorderWidthThin", &mode.border.width, 1, 1, 50)) {
+                            mode.border.vulkanOldPlacement = false;
+                            g_configIsDirty = true;
+                        }
                             ImGui::Text(trc("images.border_radius"));
-                            if (Spinner("##BorderRadiusThin", &mode.border.radius, 1, 0, 100)) { g_configIsDirty = true; }
+                            if (Spinner("##BorderRadiusThin", &mode.border.radius, 1, 0, 100)) {
+                                mode.border.vulkanOldPlacement = false;
+                                mode.border.openGlOldCorners = false;
+                                g_configIsDirty = true;
+                            }
                     }
                     ImGui::TreePop();
                 }
@@ -1930,6 +1981,8 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.modes"))) {
                             if (mode.separateXYSensitivity) {
                                 mode.modeSensitivityX = mode.modeSensitivity;
                                 mode.modeSensitivityY = mode.modeSensitivity;
+                                mode.modeSensitivityXExact = mode.modeSensitivityExact;
+                                mode.modeSensitivityYExact = mode.modeSensitivityExact;
                             }
                         }
                         ImGui::SameLine();
@@ -1939,22 +1992,16 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.modes"))) {
                             RawInputSensitivityNote();
                             ImGui::Text(trc("modes.sensitivity_x"));
                             ImGui::SetNextItemWidth(200);
-                            if (ImGui::SliderFloat("##ThinSensitivityX", &mode.modeSensitivityX, 0.001f, 10.0f, "%.3fx")) {
-                                g_configIsDirty = true;
-                            }
+                            MouseSensitivitySlider("##ThinSensitivityX", mode.modeSensitivityX, mode.modeSensitivityXExact);
                             RawInputSensitivityNote();
                             ImGui::Text(trc("modes.sensitivity_y"));
                             ImGui::SetNextItemWidth(200);
-                            if (ImGui::SliderFloat("##ThinSensitivityY", &mode.modeSensitivityY, 0.001f, 10.0f, "%.3fx")) {
-                                g_configIsDirty = true;
-                            }
+                            MouseSensitivitySlider("##ThinSensitivityY", mode.modeSensitivityY, mode.modeSensitivityYExact);
                         } else {
                             RawInputSensitivityNote();
                             ImGui::Text(trc("modes.sensitivity"));
                             ImGui::SetNextItemWidth(200);
-                            if (ImGui::SliderFloat("##ThinSensitivity", &mode.modeSensitivity, 0.001f, 10.0f, "%.3fx")) {
-                                g_configIsDirty = true;
-                            }
+                            MouseSensitivitySlider("##ThinSensitivity", mode.modeSensitivity, mode.modeSensitivityExact);
                             ImGui::SameLine();
                             HelpMarker(trc("modes.tooltip.sensitivity"));
                         }
@@ -2015,9 +2062,7 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.modes"))) {
                         if (g_currentModeId == mode.id) {
                             HWND hwnd = g_minecraftHwnd.load();
                             if (hwnd) {
-                                RetargetActiveModeTransition(mode);
-                                PublishGuiConfigSnapshot();
-                                RequestWindowClientResize(hwnd, mode.width, mode.height, "gui:wide_width_slider");
+                                PublishConfigAndResizeActiveMode(hwnd, "gui:wide_width_slider");
                             }
                         }
                     }
@@ -2046,9 +2091,7 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.modes"))) {
                         if (g_currentModeId == mode.id) {
                             HWND hwnd = g_minecraftHwnd.load();
                             if (hwnd) {
-                                RetargetActiveModeTransition(mode);
-                                PublishGuiConfigSnapshot();
-                                RequestWindowClientResize(hwnd, mode.width, mode.height, "gui:wide_height_slider");
+                                PublishConfigAndResizeActiveMode(hwnd, "gui:wide_height_slider");
                             }
                         }
                     }
@@ -2120,10 +2163,12 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.modes"))) {
                     } else if (mode.background.selectedMode == "gradient") {
                         ImGui::SetNextItemWidth(200);
                         if (ImGui::SliderFloat((tr("modes.gradient_angle") + "##bgGradAngleWide").c_str(), &mode.background.gradientAngle, 0.0f, 360.0f, "%.0f deg")) {
+                            mode.background.gradientFromTop = false;
                             g_configIsDirty = true;
                         }
                         ImGui::Text(trc("modes.color_stops"));
                         int stopToRemove = -1;
+                        bool sortStops = false;
                         for (size_t i = 0; i < mode.background.gradientStops.size(); i++) {
                             ImGui::PushID(static_cast<int>(i));
                             auto& stop = mode.background.gradientStops[i];
@@ -2135,6 +2180,7 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.modes"))) {
                                 stop.position = pos / 100.0f;
                                 g_configIsDirty = true;
                             }
+                            if (ImGui::IsItemDeactivatedAfterEdit()) { sortStops = true; }
                             if (mode.background.gradientStops.size() > 2) {
                                 ImGui::SameLine();
                                 if (ImGui::Button("X##RemoveStop")) { stopToRemove = static_cast<int>(i); }
@@ -2143,6 +2189,10 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.modes"))) {
                         }
                         if (stopToRemove >= 0) {
                             mode.background.gradientStops.erase(mode.background.gradientStops.begin() + stopToRemove);
+                            g_configIsDirty = true;
+                        }
+                        if (sortStops) {
+                            SortGradientStops(mode.background.gradientStops);
                             g_configIsDirty = true;
                         }
                         if (mode.background.gradientStops.size() < 8) {
@@ -2166,6 +2216,7 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.modes"))) {
                         ImGui::SetNextItemWidth(120);
                         if (ImGui::Combo((tr("modes.gradient_animation_type") + "##GradAnimWide").c_str(), &currentAnimTypeWide, animTypeNamesWide, IM_ARRAYSIZE(animTypeNamesWide))) {
                             mode.background.gradientAnimation = static_cast<GradientAnimationType>(currentAnimTypeWide);
+                            mode.background.gradientFromTop = false;
                             g_configIsDirty = true;
                         }
                         if (mode.background.gradientAnimation != GradientAnimationType::None) {
@@ -2184,10 +2235,7 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.modes"))) {
                     } else if (mode.background.selectedMode == "image") {
                         std::string wideErrorKey = "mode_bg_wide";
                         if (RenderMaskedPathInput((tr("modes.bg_image_path") + "##Wide").c_str(), mode.background.image)) {
-                            ClearImageError(wideErrorKey);
-                            g_configIsDirty = true;
-                            g_allImagesLoaded = false;
-                            g_pendingImageLoad = true;
+                            onBackgroundImagePathChanged(mode, wideErrorKey);
                         }
                         ImGui::SameLine();
                         if (ImGui::Button((tr("button.browse") + "##wide_bg").c_str())) {
@@ -2213,7 +2261,10 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.modes"))) {
                 }
 
                 if (ImGui::TreeNode(trc("modes.border_settings"))) {
-                    if (ImGui::Checkbox(trc("modes.enable_border"), &mode.border.enabled)) { g_configIsDirty = true; }
+                    if (ImGui::Checkbox(trc("modes.enable_border"), &mode.border.enabled)) {
+                        mode.border.vulkanOldPlacement = false;
+                        g_configIsDirty = true;
+                    }
                     if (mode.border.enabled) {
                         ImGui::Text(trc("modes.color"));
                         ImVec4 borderCol = ImVec4(mode.border.color.r, mode.border.color.g, mode.border.color.b, 1.0f);
@@ -2222,9 +2273,16 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.modes"))) {
                             g_configIsDirty = true;
                         }
                         ImGui::Text(trc("images.border_width"));
-                        if (Spinner("##BorderWidthWide", &mode.border.width, 1, 1, 50)) { g_configIsDirty = true; }
+                        if (Spinner("##BorderWidthWide", &mode.border.width, 1, 1, 50)) {
+                            mode.border.vulkanOldPlacement = false;
+                            g_configIsDirty = true;
+                        }
                             ImGui::Text(trc("images.border_radius"));
-                            if (Spinner("##BorderRadiusWide", &mode.border.radius, 1, 0, 100)) { g_configIsDirty = true; }
+                            if (Spinner("##BorderRadiusWide", &mode.border.radius, 1, 0, 100)) {
+                                mode.border.vulkanOldPlacement = false;
+                                mode.border.openGlOldCorners = false;
+                                g_configIsDirty = true;
+                            }
                     }
                     ImGui::TreePop();
                 }
@@ -2241,6 +2299,8 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.modes"))) {
                             if (mode.separateXYSensitivity) {
                                 mode.modeSensitivityX = mode.modeSensitivity;
                                 mode.modeSensitivityY = mode.modeSensitivity;
+                                mode.modeSensitivityXExact = mode.modeSensitivityExact;
+                                mode.modeSensitivityYExact = mode.modeSensitivityExact;
                             }
                         }
                         ImGui::SameLine();
@@ -2250,22 +2310,16 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.modes"))) {
                             RawInputSensitivityNote();
                             ImGui::Text(trc("modes.sensitivity_x"));
                             ImGui::SetNextItemWidth(200);
-                            if (ImGui::SliderFloat("##WideSensitivityX", &mode.modeSensitivityX, 0.001f, 10.0f, "%.3fx")) {
-                                g_configIsDirty = true;
-                            }
+                            MouseSensitivitySlider("##WideSensitivityX", mode.modeSensitivityX, mode.modeSensitivityXExact);
                             RawInputSensitivityNote();
                             ImGui::Text(trc("modes.sensitivity_y"));
                             ImGui::SetNextItemWidth(200);
-                            if (ImGui::SliderFloat("##WideSensitivityY", &mode.modeSensitivityY, 0.001f, 10.0f, "%.3fx")) {
-                                g_configIsDirty = true;
-                            }
+                            MouseSensitivitySlider("##WideSensitivityY", mode.modeSensitivityY, mode.modeSensitivityYExact);
                         } else {
                             RawInputSensitivityNote();
                             ImGui::Text(trc("modes.sensitivity"));
                             ImGui::SetNextItemWidth(200);
-                            if (ImGui::SliderFloat("##WideSensitivity", &mode.modeSensitivity, 0.001f, 10.0f, "%.3fx")) {
-                                g_configIsDirty = true;
-                            }
+                            MouseSensitivitySlider("##WideSensitivity", mode.modeSensitivity, mode.modeSensitivityExact);
                             ImGui::SameLine();
                             HelpMarker(trc("modes.tooltip.sensitivity"));
                         }
@@ -2317,12 +2371,17 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.modes"))) {
             ImGui::SameLine();
             bool node_open = ImGui::TreeNodeEx("##mode_node", ImGuiTreeNodeFlags_SpanAvailWidth, "%s", mode.id.c_str());
 
+            // Collapsing the section hides the field before it can report the end of the edit.
+            if (!node_open && s_modeNameEdit.index == (int)i) { FinishModeNameEdit(); }
+
             if (node_open) {
                 ImGui::Text(trc("label.name"));
                 ImGui::SetNextItemWidth(250);
 
-                bool hasDuplicate = HasDuplicateModeName(mode.id, i);
-                bool isReservedName = IsHardcodedMode(mode.id);
+                std::string modeName = (s_modeNameEdit.index == (int)i) ? s_modeNameEdit.newName : mode.id;
+
+                bool hasDuplicate = HasDuplicateModeName(modeName, i);
+                bool isReservedName = IsHardcodedMode(modeName);
                 bool hasError = hasDuplicate || isReservedName;
 
                 if (hasError) {
@@ -2331,15 +2390,9 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.modes"))) {
                     ImGui::PushStyleColor(ImGuiCol_FrameBgActive, ImVec4(0.8f, 0.3f, 0.3f, 1.0f));
                 }
 
-                std::string oldModeId = mode.id;
-                if (ImGui::InputText("##Name", &mode.id)) {
-                    bool newIsReserved = IsHardcodedMode(mode.id);
-                    if (!HasDuplicateModeName(mode.id, i) && !newIsReserved) {
-                        g_configIsDirty = true;
-                    } else {
-                        mode.id = oldModeId;
-                    }
-                }
+                ImGui::InputText("##Name", &modeName);
+                RecordConfigSearchSectionInteractionRect("modes.name");
+                UpdatePendingNameEdit(s_modeNameEdit, (int)i, mode.id, modeName, FinishModeNameEdit);
 
                 if (hasError) { ImGui::PopStyleColor(3); }
 
@@ -2410,9 +2463,7 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.modes"))) {
                         if (g_currentModeId == mode.id) {
                             HWND hwnd = g_minecraftHwnd.load();
                             if (hwnd) {
-                                RetargetActiveModeTransition(mode);
-                                PublishGuiConfigSnapshot();
-                                RequestWindowClientResize(hwnd, mode.width, mode.height, "gui:eyezoom_width_slider");
+                                PublishConfigAndResizeActiveMode(hwnd, "gui:eyezoom_width_slider");
                             }
                         }
                     }
@@ -2447,9 +2498,7 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.modes"))) {
                         if (g_currentModeId == mode.id) {
                             HWND hwnd = g_minecraftHwnd.load();
                             if (hwnd) {
-                                RetargetActiveModeTransition(mode);
-                                PublishGuiConfigSnapshot();
-                                RequestWindowClientResize(hwnd, mode.width, mode.height, "gui:eyezoom_height_slider");
+                                PublishConfigAndResizeActiveMode(hwnd, "gui:eyezoom_height_slider");
                             }
                         }
                     }
@@ -2485,7 +2534,10 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.modes"))) {
                 ;
 
                 if (ImGui::TreeNode(trc("modes.border_settings"))) {
-                    if (ImGui::Checkbox(trc("modes.enable_border"), &mode.border.enabled)) { g_configIsDirty = true; }
+                    if (ImGui::Checkbox(trc("modes.enable_border"), &mode.border.enabled)) {
+                        mode.border.vulkanOldPlacement = false;
+                        g_configIsDirty = true;
+                    }
                     ImGui::SameLine();
                     HelpMarker("Draw a border around the game viewport. Border appears outside the game area.");
 
@@ -2499,13 +2551,20 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.modes"))) {
 
                         ImGui::Text(trc("images.border_width"));
                         ImGui::SetNextItemWidth(100);
-                        if (Spinner("##BorderWidthCustom", &mode.border.width, 1, 1, 50)) { g_configIsDirty = true; }
+                        if (Spinner("##BorderWidthCustom", &mode.border.width, 1, 1, 50)) {
+                            mode.border.vulkanOldPlacement = false;
+                            g_configIsDirty = true;
+                        }
                         ImGui::SameLine();
                         ImGui::TextDisabled(trc("label.px"));
 
                         ImGui::Text(trc("images.border_radius"));
                         ImGui::SetNextItemWidth(100);
-                        if (Spinner("##BorderRadiusCustom", &mode.border.radius, 1, 0, 100)) { g_configIsDirty = true; }
+                        if (Spinner("##BorderRadiusCustom", &mode.border.radius, 1, 0, 100)) {
+                            mode.border.vulkanOldPlacement = false;
+                            mode.border.openGlOldCorners = false;
+                            g_configIsDirty = true;
+                        }
                         ImGui::SameLine();
                         ImGui::TextDisabled(trc("label.px"));
                     }
@@ -2551,10 +2610,12 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.modes"))) {
                         std::string gradId = "##bgGrad_" + mode.id;
                         ImGui::SetNextItemWidth(200);
                         if (ImGui::SliderFloat((tr("modes.gradient_angle") + gradId).c_str(), &mode.background.gradientAngle, 0.0f, 360.0f, "%.0f deg")) {
+                            mode.background.gradientFromTop = false;
                             g_configIsDirty = true;
                         }
                         ImGui::Text(trc("modes.color_stops"));
                         int stopToRemove = -1;
+                        bool sortStops = false;
                         for (size_t i = 0; i < mode.background.gradientStops.size(); i++) {
                             ImGui::PushID(static_cast<int>(i));
                             auto& stop = mode.background.gradientStops[i];
@@ -2566,6 +2627,7 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.modes"))) {
                                 stop.position = pos / 100.0f;
                                 g_configIsDirty = true;
                             }
+                            if (ImGui::IsItemDeactivatedAfterEdit()) { sortStops = true; }
                             if (mode.background.gradientStops.size() > 2) {
                                 ImGui::SameLine();
                                 if (ImGui::Button("X##RemoveStop")) { stopToRemove = static_cast<int>(i); }
@@ -2574,6 +2636,10 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.modes"))) {
                         }
                         if (stopToRemove >= 0) {
                             mode.background.gradientStops.erase(mode.background.gradientStops.begin() + stopToRemove);
+                            g_configIsDirty = true;
+                        }
+                        if (sortStops) {
+                            SortGradientStops(mode.background.gradientStops);
                             g_configIsDirty = true;
                         }
                         if (mode.background.gradientStops.size() < 8) {
@@ -2597,6 +2663,7 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.modes"))) {
                         ImGui::SetNextItemWidth(120);
                         if (ImGui::Combo((tr("modes.gradient_animation_type") + gradId).c_str(), &currentAnimTypeCustom, animTypeNamesCustom, IM_ARRAYSIZE(animTypeNamesCustom))) {
                             mode.background.gradientAnimation = static_cast<GradientAnimationType>(currentAnimTypeCustom);
+                            mode.background.gradientFromTop = false;
                             g_configIsDirty = true;
                         }
                         if (mode.background.gradientAnimation != GradientAnimationType::None) {
@@ -2615,10 +2682,7 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.modes"))) {
                     } else if (mode.background.selectedMode == "image") {
                         std::string modeErrorKey = "mode_bg_" + mode.id;
                         if (RenderMaskedPathInput(trc("modes.bg_image_path"), mode.background.image)) {
-                            ClearImageError(modeErrorKey);
-                            g_configIsDirty = true;
-                            g_allImagesLoaded = false;
-                            g_pendingImageLoad = true;
+                            onBackgroundImagePathChanged(mode, modeErrorKey);
                         }
                         ImGui::SameLine();
                         if (ImGui::Button(("Browse...##mode_bg_" + mode.id).c_str())) {
@@ -2693,6 +2757,8 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.modes"))) {
                             if (mode.separateXYSensitivity) {
                                 mode.modeSensitivityX = mode.modeSensitivity;
                                 mode.modeSensitivityY = mode.modeSensitivity;
+                                mode.modeSensitivityXExact = mode.modeSensitivityExact;
+                                mode.modeSensitivityYExact = mode.modeSensitivityExact;
                             }
                         }
                         ImGui::SameLine();
@@ -2702,22 +2768,16 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.modes"))) {
                             RawInputSensitivityNote();
                             ImGui::Text(trc("modes.sensitivity_x"));
                             ImGui::SetNextItemWidth(200);
-                            if (ImGui::SliderFloat("##ModeSensitivityX", &mode.modeSensitivityX, 0.001f, 10.0f, "%.3fx")) {
-                                g_configIsDirty = true;
-                            }
+                            MouseSensitivitySlider("##ModeSensitivityX", mode.modeSensitivityX, mode.modeSensitivityXExact);
                             RawInputSensitivityNote();
                             ImGui::Text(trc("modes.sensitivity_y"));
                             ImGui::SetNextItemWidth(200);
-                            if (ImGui::SliderFloat("##ModeSensitivityY", &mode.modeSensitivityY, 0.001f, 10.0f, "%.3fx")) {
-                                g_configIsDirty = true;
-                            }
+                            MouseSensitivitySlider("##ModeSensitivityY", mode.modeSensitivityY, mode.modeSensitivityYExact);
                         } else {
                             RawInputSensitivityNote();
                             ImGui::Text(trc("modes.sensitivity"));
                             ImGui::SetNextItemWidth(200);
-                            if (ImGui::SliderFloat("##ModeSensitivity", &mode.modeSensitivity, 0.001f, 10.0f, "%.3fx")) {
-                                g_configIsDirty = true;
-                            }
+                            MouseSensitivitySlider("##ModeSensitivity", mode.modeSensitivity, mode.modeSensitivityExact);
                             ImGui::SameLine();
                             HelpMarker(trc("modes.tooltip.sensitivity"));
                         }
@@ -2810,7 +2870,7 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.modes"))) {
 
     if (ImGui::Button(trc("modes.add_new_mode"))) {
         ModeConfig newMode;
-        newMode.id = "New Mode " + std::to_string(g_config.modes.size() + 1);
+        newMode.id = MakeUniqueItemName("New Mode", g_config.modes.size(), &HasDuplicateModeName);
         newMode.useRelativeSize = true;
         newMode.relativeWidth = 1.0f;
         newMode.relativeHeight = 1.0f;
@@ -2826,6 +2886,7 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.modes"))) {
 
     ImGui::SameLine();
     if (ImGui::Button((tr("button.reset_defaults") + "##modes").c_str())) { ImGui::OpenPopup(trc("modes.reset_to_defaults")); }
+    RecordConfigSearchSectionInteractionRect("modes.reset");
 
     if (!resolutionSupported) { ImGui::EndDisabled(); }
 
@@ -2834,7 +2895,9 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.modes"))) {
         ImGui::Text("This will delete ALL user-created modes and restore the default modes.");
         ImGui::Text("This action cannot be undone.");
         ImGui::Separator();
-        if (ImGui::Button("Confirm Reset", ImVec2(120, 0))) {
+        const bool confirmReset = ImGui::Button("Confirm Reset", ImVec2(120, 0));
+        RecordConfigSearchSectionInteractionRect("reset.confirm");
+        if (confirmReset) {
             g_config.modes = GetDefaultModes();
             g_config.eyezoom = GetDefaultEyeZoomConfig();
             SetOverlayTextFontSize(g_config.eyezoom.textFontSize);
@@ -2859,6 +2922,21 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.modes"))) {
                     if (h < 1) h = 1;
                     mode.height = h;
                 }
+            }
+
+            auto modeExists = [](const std::string& modeId) {
+                return std::any_of(g_config.modes.begin(), g_config.modes.end(),
+                                   [&](const ModeConfig& mode) { return EqualsIgnoreCase(mode.id, modeId); });
+            };
+            if (!modeExists(g_config.defaultMode)) { g_config.defaultMode = "Fullscreen"; }
+            if (const std::string activeMode = GetPublishedCurrentModeId(); !activeMode.empty() && !modeExists(activeMode)) {
+                std::lock_guard<std::mutex> pendingLock(g_pendingModeSwitchMutex);
+                g_pendingModeSwitch.pending = true;
+                g_pendingModeSwitch.modeId = g_config.defaultMode;
+                g_pendingModeSwitch.source = "Modes reset";
+                g_pendingModeSwitch.isPreview = false;
+                g_pendingModeSwitch.forceInstant = true;
+                Log("[GUI] Active mode '" + activeMode + "' was removed by the modes reset - switching to " + g_config.defaultMode);
             }
 
             RemoveInvalidHotkeyModeReferences(g_config);

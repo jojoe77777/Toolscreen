@@ -8,6 +8,11 @@ if (IsResolutionChangeSupported(g_gameVersion)) {
             if (stateSource == GameStateSourceKind::None) {
                 ImGui::TextColored(ImVec4(1.0f, 0.75f, 0.25f, 1.0f), "%s", trc("hotkeys.state_source.warning"));
                 ImGui::TextWrapped("%s", trc("hotkeys.state_source.warning_tooltip"));
+                const auto isOldHotkey = [](const auto& hotkey) { return !hotkey.conditions.ignoreStatesWithoutSource; };
+                if (std::any_of(g_config.hotkeys.begin(), g_config.hotkeys.end(), isOldHotkey) ||
+                    std::any_of(g_config.sensitivityHotkeys.begin(), g_config.sensitivityHotkeys.end(), isOldHotkey)) {
+                    ImGui::TextWrapped("%s", trc("hotkeys.state_source.old_hotkey"));
+                }
             } else {
                 const char* sourceName = (stateSource == GameStateSourceKind::Hermes) ? trc("hotkeys.state_source.hermes")
                                                                                       : trc("hotkeys.state_source.stateoutput");
@@ -197,7 +202,9 @@ if (IsResolutionChangeSupported(g_gameVersion)) {
 
             if (node_open) {
                 const char* button_label = (s_mainHotkeyToBind == i) ? trc("hotkeys.press_keys") : (keyStr.empty() ? trc("hotkeys.none") : keyStr.c_str());
-                if (ImGui::Button(button_label)) {
+                const bool bindPressed = ImGui::Button(button_label);
+                RecordConfigSearchSectionInteractionRect("hotkeys.bind");
+                if (bindPressed) {
                     s_mainHotkeyToBind = (int)i;
                     s_altHotkeyToBind = { -1, -1 };
                     s_exclusionToBind = { -1, -1 };
@@ -240,13 +247,16 @@ if (IsResolutionChangeSupported(g_gameVersion)) {
                     auto& alt = hotkey.altSecondaryModes[j];
                     ImGui::PushID(static_cast<int>(j));
 
-                    if (ImGui::Button(trc("hotkeys.button_x"))) { alt_to_remove = (int)j; }
+                    // The IDs keep the two buttons apart when the bound key is X.
+                    if (ImGui::Button((tr("hotkeys.button_x") + "##del_alt").c_str())) { alt_to_remove = (int)j; }
                     ImGui::SameLine();
 
                     std::string altKeyStr = GetKeyComboString(alt.keys);
                     bool is_binding_this = (s_altHotkeyToBind.hotkey_idx == i && s_altHotkeyToBind.alt_idx == j);
                     const char* alt_button_label = is_binding_this ? trc("hotkeys.press_keys_ellipsis") : (altKeyStr.empty() ? trc("hotkeys.none") : altKeyStr.c_str());
-                    if (ImGui::Button(alt_button_label, ImVec2(100, 0))) {
+                    const bool altButtonPressed = ImGui::Button((std::string(alt_button_label) + "##bind_alt").c_str(), ImVec2(100, 0));
+                    RecordConfigSearchSectionInteractionRect("hotkeys.alt_bind");
+                    if (altButtonPressed) {
                         s_altHotkeyToBind = { (int)i, (int)j };
                         s_mainHotkeyToBind = -1;
                         s_exclusionToBind = { -1, -1 };
@@ -299,6 +309,7 @@ if (IsResolutionChangeSupported(g_gameVersion)) {
 
                 if (hotkey.triggerOnHold) { ImGui::BeginDisabled(); }
                 if (ImGui::Checkbox(trc("hotkeys.trigger_on_release"), &hotkey.triggerOnRelease)) {
+                    hotkey.cancelReleaseOnAnyKey = true;
                     g_configIsDirty = true;
                 }
                 if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
@@ -316,7 +327,11 @@ if (IsResolutionChangeSupported(g_gameVersion)) {
                     ImGui::SetTooltip("%s", trc("hotkeys.tooltip.trigger_only_when_holding"));
                 }
 
-                if (ImGui::Checkbox(trc("hotkeys.block_key_from_game"), &hotkey.blockKeyFromGame)) { g_configIsDirty = true; }
+                if (ImGui::Checkbox(trc("hotkeys.block_key_from_game"), &hotkey.blockKeyFromGame)) {
+                    hotkey.blockGrabbedMouseButton = true;
+                    g_configIsDirty = true;
+                }
+                RecordConfigSearchSectionInteractionRect("hotkeys.block_key_from_game");
                 if (ImGui::IsItemHovered()) {
                     ImGui::SetTooltip("%s", trc("hotkeys.tooltip.block_key_from_game"));
                 }
@@ -335,6 +350,7 @@ if (IsResolutionChangeSupported(g_gameVersion)) {
                     bool anyToggle = isAnySelected;
                     if (ImGui::Checkbox(trc("hotkeys.any"), &anyToggle) && anyToggle) {
                         hotkey.conditions.gameState.clear();
+                        hotkey.conditions.ignoreStatesWithoutSource = true;
                         g_configIsDirty = true;
                     }
 
@@ -380,12 +396,15 @@ if (IsResolutionChangeSupported(g_gameVersion)) {
                                     hotkey.conditions.gameState.erase(it);
                                 }
                             }
+                            hotkey.conditions.ignoreStatesWithoutSource = true;
                             g_configIsDirty = true;
                         }
 
                         if (disableThisState) { ImGui::EndDisabled(); }
                         if (disableThisState && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
-                            ImGui::SetTooltip("%s", trc("hotkeys.state_source.warning_tooltip"));
+                            ImGui::SetTooltip("%s", hotkey.conditions.ignoreStatesWithoutSource
+                                                        ? trc("hotkeys.state_source.warning_tooltip")
+                                                        : trc("hotkeys.state_source.old_hotkey"));
                         }
                     }
 
@@ -533,12 +552,15 @@ if (IsResolutionChangeSupported(g_gameVersion)) {
 
                 ImGui::SeparatorText(trc("hotkeys.sensitivity_section"));
                 if (ImGui::Checkbox((tr("mirrors.separate_x_y") + "##sens").c_str(), &sensHotkey.separateXY)) {
-                    if (!sensHotkey.separateXY) {
+                    if (sensHotkey.separateXY) {
                         sensHotkey.sensitivityX = sensHotkey.sensitivity;
                         sensHotkey.sensitivityY = sensHotkey.sensitivity;
+                        sensHotkey.sensitivityXExact = sensHotkey.sensitivityExact;
+                        sensHotkey.sensitivityYExact = sensHotkey.sensitivityExact;
                     }
                     g_configIsDirty = true;
                 }
+                RecordConfigSearchSectionInteractionRect("hotkeys.sens_separate_xy");
                 ImGui::SameLine();
                 HelpMarker(trc("hotkeys.sens.tooltip.separate_xy"));
 
@@ -547,19 +569,19 @@ if (IsResolutionChangeSupported(g_gameVersion)) {
                     ImGui::Text("%s", trc("hotkeys.sensitivity_x"));
                     ImGui::SameLine();
                     ImGui::SetNextItemWidth(150);
-                    if (ImGui::SliderFloat("##sensX", &sensHotkey.sensitivityX, 0.001f, 10.0f, trc("hotkeys.sensitivity_format"))) { g_configIsDirty = true; }
+                    MouseSensitivitySlider("##sensX", sensHotkey.sensitivityX, sensHotkey.sensitivityXExact, trc("hotkeys.sensitivity_format"));
 
                     RawInputSensitivityNote();
                     ImGui::Text("%s", trc("hotkeys.sensitivity_y"));
                     ImGui::SameLine();
                     ImGui::SetNextItemWidth(150);
-                    if (ImGui::SliderFloat("##sensY", &sensHotkey.sensitivityY, 0.001f, 10.0f, trc("hotkeys.sensitivity_format"))) { g_configIsDirty = true; }
+                    MouseSensitivitySlider("##sensY", sensHotkey.sensitivityY, sensHotkey.sensitivityYExact, trc("hotkeys.sensitivity_format"));
                 } else {
                     RawInputSensitivityNote();
                     ImGui::Text("%s:", trc("hotkeys.sensitivity_section"));
                     ImGui::SameLine();
                     ImGui::SetNextItemWidth(150);
-                    if (ImGui::SliderFloat("##sens", &sensHotkey.sensitivity, 0.001f, 10.0f, trc("hotkeys.sensitivity_format"))) { g_configIsDirty = true; }
+                    MouseSensitivitySlider("##sens", sensHotkey.sensitivity, sensHotkey.sensitivityExact, trc("hotkeys.sensitivity_format"));
                 }
 
                 if (ImGui::TreeNode((tr("hotkeys.required_game_states") + "##sens").c_str())) {
@@ -568,6 +590,7 @@ if (IsResolutionChangeSupported(g_gameVersion)) {
                     bool anyToggle = isAnySelected;
                     if (ImGui::Checkbox((tr("hotkeys.any") + "##sens").c_str(), &anyToggle) && anyToggle) {
                         sensHotkey.conditions.gameState.clear();
+                        sensHotkey.conditions.ignoreStatesWithoutSource = true;
                         g_configIsDirty = true;
                     }
 
@@ -614,12 +637,15 @@ if (IsResolutionChangeSupported(g_gameVersion)) {
                                     sensHotkey.conditions.gameState.erase(it);
                                 }
                             }
+                            sensHotkey.conditions.ignoreStatesWithoutSource = true;
                             g_configIsDirty = true;
                         }
 
                         if (disableThisState) { ImGui::EndDisabled(); }
                         if (disableThisState && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
-                            ImGui::SetTooltip("%s", trc("hotkeys.state_source.warning_tooltip"));
+                            ImGui::SetTooltip("%s", sensHotkey.conditions.ignoreStatesWithoutSource
+                                                        ? trc("hotkeys.state_source.warning_tooltip")
+                                                        : trc("hotkeys.state_source.old_hotkey"));
                         }
                     }
 
@@ -647,6 +673,7 @@ if (IsResolutionChangeSupported(g_gameVersion)) {
 
         if (sens_hotkey_to_remove != -1) {
             g_config.sensitivityHotkeys.erase(g_config.sensitivityHotkeys.begin() + sens_hotkey_to_remove);
+            OnSensitivityHotkeyRemoved(sens_hotkey_to_remove);
             std::lock_guard<std::mutex> hotkeyLock(g_hotkeyMainKeysMutex);
             RebuildHotkeyMainKeys_Internal();
         }

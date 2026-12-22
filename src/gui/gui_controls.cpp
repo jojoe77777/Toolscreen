@@ -1,11 +1,14 @@
 #include "gui_internal.h"
 
 #include "common/i18n.h"
+#include "common/utils.h"
 
 #include <algorithm>
 #include <cctype>
 #include <map>
 #include <sstream>
+
+void RecordConfigSearchSectionInteractionRect(const char* id);
 
 static constexpr float spinnerHoldDelay = 0.2f;
 static constexpr float spinnerHoldInterval = 0.01f;
@@ -46,6 +49,7 @@ static bool SliderFloatDoubleClickInputImpl(const char* label, float* v, float v
     }
 
     bool changed = ImGui::SliderScalar(label, ImGuiDataType_Float, v, &v_min, &v_max, format, flags);
+    RecordConfigSearchSectionInteractionRect(label);
 
     if (forceTextInput) { io.KeyCtrl = prevCtrl; }
     if (spoofLeftClick) {
@@ -73,6 +77,7 @@ static bool SliderIntDoubleClickInputImpl(const char* label, int* v, int v_min, 
     }
 
     bool changed = ImGui::SliderScalar(label, ImGuiDataType_S32, v, &v_min, &v_max, format, flags);
+    RecordConfigSearchSectionInteractionRect(label);
 
     if (forceTextInput) { io.KeyCtrl = prevCtrl; }
     if (spoofLeftClick) {
@@ -137,6 +142,7 @@ void RenderTransitionSettingsHorizontalNoBackground(ModeConfig& mode, const std:
         int gameType = (mode.gameTransition == GameTransitionType::Cut) ? 0 : 1;
         if (ImGui::Combo(("##GameTrans" + idSuffix).c_str(), &gameType, gameOptions, IM_ARRAYSIZE(gameOptions))) {
             mode.gameTransition = (gameType == 0) ? GameTransitionType::Cut : GameTransitionType::Bounce;
+            mode.oldMirrorTransitions = false;
             g_configIsDirty = true;
         }
 
@@ -144,7 +150,10 @@ void RenderTransitionSettingsHorizontalNoBackground(ModeConfig& mode, const std:
             ImGui::Spacing();
             ImGui::Text(trc("transition.duration"));
             ImGui::SetNextItemWidth(-FLT_MIN);
-            if (Spinner(("##GameDur" + idSuffix).c_str(), &mode.transitionDurationMs, 10, 50, 5000)) { g_configIsDirty = true; }
+            if (Spinner(("##GameDur" + idSuffix).c_str(), &mode.transitionDurationMs, 10, 50, 5000)) {
+                mode.oldMirrorTransitions = false;
+                g_configIsDirty = true;
+            }
             ImGui::SameLine();
             ImGui::TextDisabled(trc("transition.ms"));
 
@@ -164,7 +173,10 @@ void RenderTransitionSettingsHorizontalNoBackground(ModeConfig& mode, const std:
             ImGui::Spacing();
             ImGui::Text(trc("transition.bounces"));
             ImGui::SetNextItemWidth(-FLT_MIN);
-            if (Spinner(("##BounceCount" + idSuffix).c_str(), &mode.bounceCount, 1, 0, 10)) { g_configIsDirty = true; }
+            if (Spinner(("##BounceCount" + idSuffix).c_str(), &mode.bounceCount, 1, 0, 10)) {
+                mode.oldMirrorTransitions = false;
+                g_configIsDirty = true;
+            }
 
             if (mode.bounceCount > 0) {
                 ImGui::Text(trc("transition.intensity"));
@@ -183,8 +195,10 @@ void RenderTransitionSettingsHorizontalNoBackground(ModeConfig& mode, const std:
             ImGui::Spacing();
             ImGui::Separator();
             if (ImGui::Checkbox((tr("transition.relative_stretching") + "##" + idSuffix).c_str(), &mode.relativeStretching)) {
+                mode.mirrorsIgnoreStretching = false;
                 g_configIsDirty = true;
             }
+            RecordConfigSearchSectionInteractionRect(("modes.relative_stretching." + idSuffix).c_str());
             if (ImGui::IsItemHovered()) {
                 ImGui::SetTooltip(trc("transition.tooltip.relative_stretching"));
             }
@@ -219,6 +233,7 @@ void RenderTransitionSettingsHorizontal(ModeConfig& mode, const std::string& idS
         int gameType = (mode.gameTransition == GameTransitionType::Cut) ? 0 : 1;
         if (ImGui::Combo(("##GameTrans" + idSuffix).c_str(), &gameType, gameOptions, IM_ARRAYSIZE(gameOptions))) {
             mode.gameTransition = (gameType == 0) ? GameTransitionType::Cut : GameTransitionType::Bounce;
+            mode.oldMirrorTransitions = false;
             g_configIsDirty = true;
         }
 
@@ -226,7 +241,10 @@ void RenderTransitionSettingsHorizontal(ModeConfig& mode, const std::string& idS
             ImGui::Spacing();
             ImGui::Text(trc("transition.duration"));
             ImGui::SetNextItemWidth(-FLT_MIN);
-            if (Spinner(("##GameDur" + idSuffix).c_str(), &mode.transitionDurationMs, 10, 50, 5000)) { g_configIsDirty = true; }
+            if (Spinner(("##GameDur" + idSuffix).c_str(), &mode.transitionDurationMs, 10, 50, 5000)) {
+                mode.oldMirrorTransitions = false;
+                g_configIsDirty = true;
+            }
             ImGui::SameLine();
             ImGui::TextDisabled(trc("transition.ms"));
 
@@ -246,7 +264,10 @@ void RenderTransitionSettingsHorizontal(ModeConfig& mode, const std::string& idS
             ImGui::Spacing();
             ImGui::Text(trc("transition.bounces"));
             ImGui::SetNextItemWidth(-FLT_MIN);
-            if (Spinner(("##BounceCount" + idSuffix).c_str(), &mode.bounceCount, 1, 0, 10)) { g_configIsDirty = true; }
+            if (Spinner(("##BounceCount" + idSuffix).c_str(), &mode.bounceCount, 1, 0, 10)) {
+                mode.oldMirrorTransitions = false;
+                g_configIsDirty = true;
+            }
 
             if (mode.bounceCount > 0) {
                 ImGui::Text(trc("transition.intensity"));
@@ -265,8 +286,10 @@ void RenderTransitionSettingsHorizontal(ModeConfig& mode, const std::string& idS
             ImGui::Spacing();
             ImGui::Separator();
             if (ImGui::Checkbox((tr("transition.relative_stretching") + "##" + idSuffix).c_str(), &mode.relativeStretching)) {
+                mode.mirrorsIgnoreStretching = false;
                 g_configIsDirty = true;
             }
+            RecordConfigSearchSectionInteractionRect(("modes.relative_stretching." + idSuffix).c_str());
             if (ImGui::IsItemHovered()) {
                 ImGui::SetTooltip(trc("transition.tooltip.relative_stretching"));
             }
@@ -304,6 +327,14 @@ void RenderTransitionSettingsHorizontal(ModeConfig& mode, const std::string& idS
 static std::string& ToUpper(std::string& s) {
     std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return std::toupper(c); });
     return s;
+}
+
+std::string GetKeyNameUtf8(LONG keyLParam, bool upperCase) {
+    wchar_t keyName[128] = {};
+    const int length = GetKeyNameTextW(keyLParam, keyName, static_cast<int>(std::size(keyName)));
+    if (length <= 0) return std::string();
+    if (upperCase) { CharUpperBuffW(keyName, static_cast<DWORD>(length)); }
+    return WideToUtf8(std::wstring(keyName, static_cast<size_t>(length)));
 }
 
 std::string VkToString(DWORD vk) {
@@ -369,6 +400,7 @@ std::string VkToString(DWORD vk) {
                                                         { VK_DELETE, "DELETE" },
                                                         { VK_NUMLOCK, "NUM LOCK" },
                                                         { VK_PAUSE, "PAUSE" },
+                                                        { VK_SNAPSHOT, "PRINT SCREEN" },
                                                         { VK_NUMPAD0, "NUM 0" },
                                                         { VK_NUMPAD1, "NUM 1" },
                                                         { VK_NUMPAD2, "NUM 2" },
@@ -400,11 +432,8 @@ std::string VkToString(DWORD vk) {
 
     if ((vk >= 'A' && vk <= 'Z') || (vk >= '0' && vk <= '9')) { return std::string(1, (char)vk); }
 
-    char keyName[128];
-    if (GetKeyNameTextA(MapVirtualKeyA(vk, MAPVK_VK_TO_VSC) << 16, keyName, sizeof(keyName)) != 0) {
-        std::string str(keyName);
-        return ToUpper(str);
-    }
+    const std::string keyName = GetKeyNameUtf8(static_cast<LONG>(MapVirtualKeyW(vk, MAPVK_VK_TO_VSC) << 16), true);
+    if (!keyName.empty()) { return keyName; }
 
     std::stringstream ss;
     ss << "0x" << std::hex << std::uppercase << vk;
@@ -729,7 +758,8 @@ ImGuiKey VkToImGuiKey(int vk) {
 
 bool HasDuplicateModeName(const std::string& name, size_t currentIndex) {
     for (size_t i = 0; i < g_config.modes.size(); i++) {
-        if (i != currentIndex && g_config.modes[i].id == name) { return true; }
+        // Mode lookups ignore case.
+        if (i != currentIndex && EqualsIgnoreCase(g_config.modes[i].id, name)) { return true; }
     }
     return false;
 }
@@ -776,6 +806,14 @@ bool HasDuplicateEyeZoomOverlayName(const std::string& name, size_t currentIndex
     return false;
 }
 
+std::string MakeUniqueItemName(const std::string& prefix, size_t itemCount, bool (*isDuplicate)(const std::string&, size_t)) {
+    size_t number = itemCount + 1;
+    std::string name = prefix + " " + std::to_string(number);
+    while (isDuplicate(name, itemCount)) { name = prefix + " " + std::to_string(++number); }
+    return name;
+}
+
+// In the spinners, a repeat count above 0 on release means the hold has already changed the value.
 bool Spinner(const char* id_label, int* v, int step, int min_val, int max_val, float inputWidth, float margin) {
     ImGui::PushID(id_label);
     bool value_changed = false;
@@ -785,7 +823,7 @@ bool Spinner(const char* id_label, int* v, int step, int min_val, int max_val, f
     ImGuiID minus_id = ImGui::GetID("-btn");
     ImGuiID plus_id = ImGui::GetID("+btn");
 
-    if (ImGui::Button("-", { button_size, button_size })) {
+    if (ImGui::Button("-", { button_size, button_size }) && storage->GetInt(ImGui::GetID("-cnt"), 0) == 0) {
         *v -= step;
         value_changed = true;
     }
@@ -813,10 +851,11 @@ bool Spinner(const char* id_label, int* v, int step, int min_val, int max_val, f
     if (ImGui::InputInt("##value", v, 0, 0)) { value_changed = true; }
     ImGui::SameLine(0, margin);
 
-    if (ImGui::Button("+", { button_size, button_size })) {
+    if (ImGui::Button("+", { button_size, button_size }) && storage->GetInt(ImGui::GetID("+cnt"), 0) == 0) {
         *v += step;
         value_changed = true;
     }
+    RecordConfigSearchSectionInteractionRect(id_label);
     if (ImGui::IsItemActive()) {
         float hold_time = storage->GetFloat(plus_id, 0.0f);
         hold_time += ImGui::GetIO().DeltaTime;
@@ -872,7 +911,7 @@ bool SpinnerDeferredTextInput(const char* id_label, int* v, int step, int min_va
 
     if (storage->GetInt(editing_id, 0) == 0) { storage->SetInt(pending_id, *v); }
 
-    if (ImGui::Button("-", { button_size, button_size })) {
+    if (ImGui::Button("-", { button_size, button_size }) && storage->GetInt(ImGui::GetID("-cnt"), 0) == 0) {
         *v = clamp_value(*v - step);
         value_changed = true;
         sync_pending_from_committed();
@@ -920,7 +959,7 @@ bool SpinnerDeferredTextInput(const char* id_label, int* v, int step, int min_va
 
     ImGui::SameLine(0, margin);
 
-    if (ImGui::Button("+", { button_size, button_size })) {
+    if (ImGui::Button("+", { button_size, button_size }) && storage->GetInt(ImGui::GetID("+cnt"), 0) == 0) {
         *v = clamp_value(*v + step);
         value_changed = true;
         sync_pending_from_committed();
@@ -958,7 +997,7 @@ bool SpinnerFloat(const char* id_label, float* v, float step, float min_val, flo
     ImGuiID minus_id = ImGui::GetID("-btn");
     ImGuiID plus_id = ImGui::GetID("+btn");
 
-    if (ImGui::Button("-", { button_size, button_size })) {
+    if (ImGui::Button("-", { button_size, button_size }) && storage->GetInt(ImGui::GetID("-cnt"), 0) == 0) {
         *v -= step;
         value_changed = true;
     }
@@ -986,10 +1025,11 @@ bool SpinnerFloat(const char* id_label, float* v, float step, float min_val, flo
     if (ImGui::InputFloat("##value", v, 0.0f, 0.0f, format)) { value_changed = true; }
     ImGui::SameLine();
 
-    if (ImGui::Button("+", { button_size, button_size })) {
+    if (ImGui::Button("+", { button_size, button_size }) && storage->GetInt(ImGui::GetID("+cnt"), 0) == 0) {
         *v += step;
         value_changed = true;
     }
+    RecordConfigSearchSectionInteractionRect(id_label);
     if (ImGui::IsItemActive()) {
         float hold_time = storage->GetFloat(plus_id, 0.0f);
         hold_time += ImGui::GetIO().DeltaTime;
