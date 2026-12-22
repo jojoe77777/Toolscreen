@@ -43,6 +43,10 @@ void LogErrorToMinecraft(const std::string& eventName, const std::string& errorM
 // Global cache for seen module hashes to skip expensive detection
 std::mutex g_seenHashesMutex;
 std::unordered_set<std::string> g_seenHashes;
+// Modules logged without a signature check. Kept apart so a later load that does check signatures still logs the signer.
+std::unordered_set<std::string> g_seenUncheckedHashes;
+// Path and hash of each module the analysis worker has logged with its signer, so the initial scan does not repeat it.
+std::unordered_set<std::wstring> g_loggedModules;
 
 #ifndef LIBLOGGER_VERSION_STR
 #define LIBLOGGER_VERSION_STR "1.1.1"
@@ -319,6 +323,9 @@ std::wstring CalculateSHA512(LPCWSTR filePath) {
     return result;
 }
 
+// LoadLibrary calls wait for this check, so it must not go online for revocation lists or certificates.
+constexpr DWORD kOfflineTrustFlags = WTD_REVOCATION_CHECK_NONE | WTD_CACHE_ONLY_URL_RETRIEVAL;
+
 std::wstring GetSignerName(LPCWSTR filePath) {
     LONG lStatus;
     GUID policyGUID = WINTRUST_ACTION_GENERIC_VERIFY_V2;
@@ -398,6 +405,7 @@ std::wstring GetSignerName(LPCWSTR filePath) {
         trustData.dwUnionChoice = WTD_CHOICE_FILE;
         trustData.pFile = &trustFileInfo;
         trustData.dwStateAction = WTD_STATEACTION_VERIFY;
+        trustData.dwProvFlags = kOfflineTrustFlags;
     };
 
     // Verify the primary embedded signature and discover any secondary
@@ -517,6 +525,7 @@ std::wstring GetSignerName(LPCWSTR filePath) {
     wtdCat.dwUnionChoice = WTD_CHOICE_CATALOG;
     wtdCat.pCatalog = &catalogTrustInfo;
     wtdCat.dwStateAction = WTD_STATEACTION_VERIFY;
+    wtdCat.dwProvFlags = kOfflineTrustFlags;
 
     lStatus = WinVerifyTrust(nullptr, &policyGUID, &wtdCat);
 
@@ -995,11 +1004,11 @@ std::wstring GetFileTimestamp(LPCWSTR filePath, bool isCreationTime) {
     return ss.str();
 }
 
-ModuleInfo AnalyzeModule(const std::wstring& modulePath) {
+ModuleInfo AnalyzeModule(const std::wstring& modulePath, bool checkSignature = true, const std::wstring& knownHash = L"") {
     ModuleInfo info;
     info.path = modulePath;
-    info.hash = CalculateSHA512(modulePath.c_str());
-    info.signerName = GetSignerName(modulePath.c_str());
+    info.hash = knownHash.empty() ? CalculateSHA512(modulePath.c_str()) : knownHash;
+    info.signerName = checkSignature ? GetSignerName(modulePath.c_str()) : L"[Not Checked]";
     info.creationTime = GetFileTimestamp(modulePath.c_str(), true);
     info.modifiedTime = GetFileTimestamp(modulePath.c_str(), false);
     try {
@@ -1148,6 +1157,7 @@ void LogModuleToMinecraft(const ModuleInfo& info, const std::string& eventName =
         // Convert to strings and encode
         std::string encodedPath = Base64Encode(ConvertWcharToChar(info.path));
         std::string hash = ConvertWcharToChar(info.hash);
+        std::replace(hash.begin(), hash.end(), ' ', '_'); // Failure texts must stay one field.
         std::string encodedSigner = Base64Encode(ConvertWcharToChar(info.signerName));
         std::string encodedImports = EncodeImportsList(ConvertWcharToChar(info.importedModules));
 
@@ -1169,7 +1179,17 @@ bool IsValidSha512(const std::wstring& hash) {
     });
 }
 
+std::wstring LoggedModuleKey(const std::wstring& path, const std::wstring& hash) {
+    return path + L"|" + hash;
+}
+
+void ReleaseUnhookedModules() noexcept;
+
 void RunInitialScanOptimized() {
+    struct ReleaseOnExit {
+        ~ReleaseOnExit() { ReleaseUnhookedModules(); }
+    } releaseOnExit;
+
     try {
         // Wait for our process to have a window
         if (!WaitForProcessWindow()) {
@@ -1181,7 +1201,16 @@ void RunInitialScanOptimized() {
         LogToMinecraft("Running LibLogger v" + LIBLOGGER_VERSION + " for verification purposes");
 
         // Enumerate all modules
-        ScopedHandle hModuleSnap(CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, GetCurrentProcessId()));
+        HANDLE snapshot = INVALID_HANDLE_VALUE;
+        for (int attempt = 0; attempt < 50; ++attempt) {
+            snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, GetCurrentProcessId());
+            // A DLL load or unload during the snapshot makes it fail with this error.
+            if (snapshot != INVALID_HANDLE_VALUE || GetLastError() != ERROR_BAD_LENGTH) {
+                break;
+            }
+            Sleep(1);
+        }
+        ScopedHandle hModuleSnap(snapshot);
         if (hModuleSnap.get() == INVALID_HANDLE_VALUE) {
             LogErrorToMinecraft("InitialScanError", "Could not create module snapshot");
             return;
@@ -1192,9 +1221,16 @@ void RunInitialScanOptimized() {
         if (Module32FirstW(hModuleSnap.get(), &me32)) {
             do {
                 try {
-                    
+                    const std::wstring moduleHash = CalculateSHA512(me32.szExePath);
+                    if (IsValidSha512(moduleHash)) {
+                        std::lock_guard<std::mutex> lock(g_seenHashesMutex);
+                        if (g_loggedModules.count(LoggedModuleKey(me32.szExePath, moduleHash)) > 0) {
+                            continue;
+                        }
+                    }
+
                     // Analyze module and log immediately using JNI references
-                    ModuleInfo info = AnalyzeModule(me32.szExePath);
+                    ModuleInfo info = AnalyzeModule(me32.szExePath, true, moduleHash);
                     
                     std::string hash = ConvertWcharToChar(info.hash);
 
@@ -1274,6 +1310,17 @@ void RunModuleAnalysisWorker() {
     }
 }
 
+PVOID g_dllNotificationCookie = nullptr;
+
+// Paths queued by HandleLoadedModule since a DLL was last mapped. Loading one of them again brings in nothing new.
+std::mutex g_queuedModulePathsMutex;
+std::unordered_set<std::wstring> g_queuedModulePaths;
+
+void ForgetQueuedModulePaths() {
+    std::lock_guard<std::mutex> lock(g_queuedModulePathsMutex);
+    g_queuedModulePaths.clear();
+}
+
 void HandleLoadedModule(HMODULE hModule) noexcept {
     if (!hModule || IsProcessShuttingDown()) return;
 
@@ -1287,6 +1334,14 @@ void HandleLoadedModule(HMODULE hModule) noexcept {
         if (loadedPath.empty()) {
             LogErrorToMinecraft("ModuleAnalysisError", "Could not get module file name");
             return;
+        }
+
+        // Without load notifications a replaced DLL could not be told apart from a repeated load.
+        if (g_dllNotificationCookie) {
+            std::lock_guard<std::mutex> lock(g_queuedModulePathsMutex);
+            if (!g_queuedModulePaths.insert(loadedPath).second) {
+                return;
+            }
         }
 
         // Defer expensive module analysis to the analysis worker.
@@ -1303,10 +1358,15 @@ void HandleLoadedModule(HMODULE hModule) noexcept {
                         return;
                     }
                     g_seenHashes.insert(hash);
+                } else {
+                    // Let the next load try again.
+                    ForgetQueuedModulePaths();
                 }
 
                 ModuleInfo info = AnalyzeModule(path);
                 LogModuleToMinecraft(info);
+                std::lock_guard<std::mutex> lock(g_seenHashesMutex);
+                g_loggedModules.insert(LoggedModuleKey(info.path, info.hash));
             } catch (const std::exception& e) {
                 LogErrorToMinecraft("ModuleAnalysisError", std::string(e.what()));
             } catch (...) {
@@ -1325,6 +1385,138 @@ void HandleLoadedModule(HMODULE hModule) noexcept {
         }
     }
 }
+
+// The LoadLibrary hooks miss DLLs that Windows components load through KernelBase and DLLs that come in as another
+// DLL's imports. The loader reports those too, so they are logged as well, without a signature check.
+struct LdrDllLoadedData {
+    ULONG flags;
+    const UNICODE_STRING* fullDllName;
+    const UNICODE_STRING* baseDllName;
+    PVOID dllBase;
+    ULONG sizeOfImage;
+};
+using LdrDllNotificationFn = VOID(CALLBACK*)(ULONG reason, const LdrDllLoadedData* data, PVOID context);
+constexpr ULONG kLdrDllNotificationReasonLoaded = 1;
+
+std::mutex g_unhookedModulesMutex;
+std::vector<std::wstring> g_unhookedModules;
+bool g_unhookedModulesReleased = false;
+
+// Set while this thread is inside a hooked LoadLibrary call.
+thread_local std::vector<std::wstring>* g_hookedLoadModules = nullptr;
+
+void QueueUnhookedModule(std::wstring modulePath) {
+    QueueModuleAnalysis([path = std::move(modulePath)]() {
+        try {
+            const std::wstring hashW = CalculateSHA512(path.c_str());
+            if (IsValidSha512(hashW)) {
+                const std::string hash = ConvertWcharToChar(hashW);
+                std::lock_guard<std::mutex> lock(g_seenHashesMutex);
+                if (g_seenHashes.count(hash) > 0 || !g_seenUncheckedHashes.insert(hash).second) {
+                    return;
+                }
+            }
+            LogModuleToMinecraft(AnalyzeModule(path, false));
+        } catch (const std::exception& e) {
+            LogErrorToMinecraft("ModuleAnalysisError", std::string(e.what()));
+        } catch (...) {
+            LogErrorToMinecraft("ModuleAnalysisError", "Unknown exception");
+        }
+    });
+}
+
+// The initial scan logs everything that is still loaded with its signer. Hold these until it ends to avoid duplicates.
+void HandleUnhookedModule(std::wstring modulePath) {
+    {
+        std::lock_guard<std::mutex> lock(g_unhookedModulesMutex);
+        if (!g_unhookedModulesReleased) {
+            g_unhookedModules.push_back(std::move(modulePath));
+            return;
+        }
+    }
+    QueueUnhookedModule(std::move(modulePath));
+}
+
+void ReleaseUnhookedModules() noexcept {
+    try {
+        std::vector<std::wstring> modules;
+        {
+            std::lock_guard<std::mutex> lock(g_unhookedModulesMutex);
+            g_unhookedModulesReleased = true;
+            modules.swap(g_unhookedModules);
+        }
+        for (std::wstring& modulePath : modules) {
+            QueueUnhookedModule(std::move(modulePath));
+        }
+    } catch (...) {
+    }
+}
+
+// Runs under the loader lock, so it only copies the path and forgets the queued ones.
+VOID CALLBACK OnDllNotification(ULONG reason, const LdrDllLoadedData* data, PVOID) {
+    if (reason != kLdrDllNotificationReasonLoaded || !data || !data->fullDllName || !data->fullDllName->Buffer ||
+        IsProcessShuttingDown()) {
+        return;
+    }
+    try {
+        ForgetQueuedModulePaths();
+        std::wstring modulePath(data->fullDllName->Buffer, data->fullDllName->Length / sizeof(wchar_t));
+        if (g_hookedLoadModules) {
+            g_hookedLoadModules->push_back(std::move(modulePath));
+        } else {
+            HandleUnhookedModule(std::move(modulePath));
+        }
+    } catch (...) {
+    }
+}
+
+void StartDllNotifications() {
+    // Resolve the shutdown check now. Its first call takes a lock that must not be waited for under the loader lock.
+    IsProcessShuttingDown();
+    using LdrRegisterDllNotificationFn = LONG(NTAPI*)(ULONG, LdrDllNotificationFn, PVOID, PVOID*);
+    const auto registerNotification = reinterpret_cast<LdrRegisterDllNotificationFn>(
+        GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "LdrRegisterDllNotification"));
+    if (!registerNotification || registerNotification(0, OnDllNotification, nullptr, &g_dllNotificationCookie) < 0) {
+        g_dllNotificationCookie = nullptr;
+        LogErrorToMinecraft("ModuleNotificationError", "Could not register for DLL load notifications");
+    }
+}
+
+void StopDllNotifications() {
+    using LdrUnregisterDllNotificationFn = LONG(NTAPI*)(PVOID);
+    const auto unregisterNotification = reinterpret_cast<LdrUnregisterDllNotificationFn>(
+        GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "LdrUnregisterDllNotification"));
+    if (g_dllNotificationCookie && unregisterNotification) {
+        unregisterNotification(g_dllNotificationCookie);
+        g_dllNotificationCookie = nullptr;
+    }
+}
+
+// Collects the DLLs a hooked LoadLibrary call brings in, so the requested one is queued first with its signature check.
+class HookedLoadScope {
+public:
+    HookedLoadScope() : previous_(g_hookedLoadModules) { g_hookedLoadModules = &modules_; }
+    ~HookedLoadScope() {
+        g_hookedLoadModules = previous_;
+        if (modules_.empty() || IsProcessShuttingDown()) {
+            return;
+        }
+        const DWORD lastError = GetLastError();
+        try {
+            for (std::wstring& modulePath : modules_) {
+                HandleUnhookedModule(std::move(modulePath));
+            }
+        } catch (...) {
+        }
+        SetLastError(lastError);
+    }
+    HookedLoadScope(const HookedLoadScope&) = delete;
+    HookedLoadScope& operator=(const HookedLoadScope&) = delete;
+
+private:
+    std::vector<std::wstring> modules_;
+    std::vector<std::wstring>* previous_;
+};
 
 void HandleBlockedModule(const std::wstring& blockedPath) noexcept {
     try {
@@ -1360,6 +1552,7 @@ HMODULE WINAPI DetourLoadLibraryW(LPCWSTR lpLibFileName) {
         return nullptr;
     }
 
+    HookedLoadScope hookedLoad;
     HMODULE hModule = pOriginalLoadLibraryW(lpLibFileName);
     DWORD loadError = GetLastError();
     if (pinnedModule) {
@@ -1379,6 +1572,7 @@ HMODULE WINAPI DetourLoadLibraryA(LPCSTR lpLibFileName) {
         return nullptr;
     }
 
+    HookedLoadScope hookedLoad;
     HMODULE hModule = pOriginalLoadLibraryA(lpLibFileName);
     DWORD loadError = GetLastError();
     if (pinnedModule) {
@@ -1398,6 +1592,7 @@ HMODULE WINAPI DetourLoadLibraryExW(LPCWSTR lpLibFileName, HANDLE hFile, DWORD d
         return nullptr;
     }
 
+    HookedLoadScope hookedLoad;
     HMODULE hModule = pOriginalLoadLibraryExW(lpLibFileName, hFile, dwFlags);
     DWORD loadError = GetLastError();
     if (pinnedModule) {
@@ -1417,6 +1612,7 @@ HMODULE WINAPI DetourLoadLibraryExA(LPCSTR lpLibFileName, HANDLE hFile, DWORD dw
         return nullptr;
     }
 
+    HookedLoadScope hookedLoad;
     HMODULE hModule = pOriginalLoadLibraryExA(lpLibFileName, hFile, dwFlags);
     DWORD loadError = GetLastError();
     if (pinnedModule) {
@@ -1438,8 +1634,10 @@ void RunBackgroundWorkers() {
     try {
         std::thread(RunInitialScanOptimized).detach();
     } catch (const std::exception& e) {
+        ReleaseUnhookedModules();
         LogErrorToMinecraft("InitialScanFatalError", std::string("Failed to start initial scan: ") + e.what());
     } catch (...) {
+        ReleaseUnhookedModules();
         LogErrorToMinecraft("InitialScanFatalError", "Failed to start initial scan: Unknown exception");
     }
     RunJniLogWorker();
@@ -1472,10 +1670,13 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
             return FALSE;
         }
 
+        StartDllNotifications();
+
         // CreateThread returns without waiting for the new thread to run. Its
         // entry point starts after DllMain releases the loader lock.
         HANDLE backgroundThread = CreateThread(nullptr, 0, BackgroundWorkerThreadProc, nullptr, 0, nullptr);
         if (!backgroundThread) {
+            StopDllNotifications();
             MH_DisableHook(MH_ALL_HOOKS);
             MH_Uninitialize();
             return FALSE;
@@ -1489,6 +1690,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
         // The OS is already tearing down the process when lpReserved is set;
         // avoid loader-lock work that cannot provide any useful cleanup.
         if (lpReserved == nullptr) {
+            StopDllNotifications();
             MH_DisableHook(MH_ALL_HOOKS);
             MH_Uninitialize();
         }

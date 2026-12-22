@@ -288,6 +288,7 @@ COMMON_FLAGS=(
   "-DLIBLOGGER_VERSION_STR=\"${LIBLOGGER_VERSION}\""
   -Wl,--gc-sections
   -Wl,--as-needed
+  -Wl,-z,nodelete # LibLogger threads are never joined, so the library must stay loaded
   -static-libgcc
   -static-libstdc++
   -shared

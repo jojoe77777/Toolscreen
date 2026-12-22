@@ -59,18 +59,17 @@ static constexpr uintmax_t kMaxAnalyzedModuleSize = 512ULL * 1024ULL * 1024ULL;
 
 static std::atomic<bool> g_initializationStarted(false);
 static std::atomic<bool> g_scannerThreadShouldRun(false);
+static std::atomic<bool> g_shuttingDown(false);
 
-static std::unordered_set<std::string> g_knownModules;
+// The LibLogger threads can still run while exit() destroys statics, so these are never destroyed.
+static std::unordered_set<std::string>& g_knownModules = *new std::unordered_set<std::string>();
 static std::mutex g_knownModulesMutex;
-static std::unordered_set<std::string> g_seenHashes;
+static std::unordered_set<std::string>& g_seenHashes = *new std::unordered_set<std::string>();
 static std::mutex g_seenHashesMutex;
 
-static std::thread g_initializationThread;
-static std::thread g_scannerThread;
-
-static int g_shmId = -1;
+// Guards creation of the watchdog and its IPC objects against shutdown.
+static std::mutex g_securityMonitoringMutex;
 static HeartbeatData* g_heartbeatData = nullptr;
-static std::string g_messageQueueName;
 static mqd_t g_messageQueue = static_cast<mqd_t>(-1);
 static pid_t g_watchdogPid = -1;
 
@@ -190,7 +189,18 @@ static std::string Base64Encode(const std::string& input) {
     return macaron_base64_encode_visible(input);
 }
 
+// During shutdown the JVM may already be gone, and any call into it would block forever.
+static void DetachFromJavaVM(JavaVM* jvm) {
+	if (!g_shuttingDown.load()) {
+		jvm->DetachCurrentThread();
+	}
+}
+
 void LogToMinecraft(const std::string& message) {
+	if (g_shuttingDown.load()) {
+		return;
+	}
+
 	JavaVM* jvm = GetJavaVM();
 	if (jvm == nullptr) {
 		return;
@@ -553,8 +563,10 @@ static std::string EncodeImportsList(const std::string& imports) {
 }
 
 static void LogModuleToMinecraft(const ModuleInfo& info) {
+	std::string hash = info.hash;
+	std::replace(hash.begin(), hash.end(), ' ', '_'); // Failure texts must stay one field.
 	const std::string formattedMessage =
-		"moduleLoaded " + Base64Encode(info.path) + " " + info.hash + " " + Base64Encode(info.signerName) + " " + EncodeImportsList(info.importedModules);
+		"moduleLoaded " + Base64Encode(info.path) + " " + hash + " " + Base64Encode(info.signerName) + " " + EncodeImportsList(info.importedModules);
 	LogToMinecraft(formattedMessage);
 }
 
@@ -637,7 +649,7 @@ void ProcessSecurityEventQueue() {
 		}
 		message.eventName[sizeof(message.eventName) - 1] = '\0';
 		message.eventData[sizeof(message.eventData) - 1] = '\0';
-		LogToMinecraft(std::string("securityEvent ") + message.eventName + " " + message.eventData);
+		LogToMinecraft("securityEvent " + Base64Encode(message.eventName) + " " + Base64Encode(message.eventData));
 	}
 }
 
@@ -662,11 +674,6 @@ static void RecordBaselineModules() {
 }
 
 void WatchdogMain(pid_t parentPid) {
-	const mqd_t childQueue = mq_open(g_messageQueueName.c_str(), O_WRONLY | O_NONBLOCK);
-	if (childQueue == static_cast<mqd_t>(-1)) {
-		_exit(1);
-	}
-
 	const std::string statusPath = "/proc/" + std::to_string(parentPid) + "/status";
 	pid_t lastKnownTracerPid = 0;
 
@@ -708,13 +715,12 @@ void WatchdogMain(pid_t parentPid) {
 				", cmd=" + GetProcessCmdline(currentTracerPid);
 			std::strncpy(message.eventData, eventData.c_str(), sizeof(message.eventData) - 1);
 
-			mq_send(childQueue, reinterpret_cast<const char*>(&message), sizeof(message), 0);
+			mq_send(g_messageQueue, reinterpret_cast<const char*>(&message), sizeof(message), 0);
 		} else if (currentTracerPid == 0) {
 			lastKnownTracerPid = 0;
 		}
 	}
 
-	mq_close(childQueue);
 	_exit(0);
 }
 
@@ -723,55 +729,52 @@ void CleanupSecurityMonitoringIpc() {
 		mq_close(g_messageQueue);
 		g_messageQueue = static_cast<mqd_t>(-1);
 	}
-	if (!g_messageQueueName.empty()) {
-		mq_unlink(g_messageQueueName.c_str());
-		g_messageQueueName.clear();
-	}
 
 	if (g_heartbeatData) {
 		g_heartbeatData->~HeartbeatData();
 		shmdt(g_heartbeatData);
 		g_heartbeatData = nullptr;
 	}
-	if (g_shmId != -1) {
-		shmctl(g_shmId, IPC_RMID, nullptr);
-		g_shmId = -1;
-	}
 }
 
 bool InitializeSecurityMonitoring() {
-	g_shmId = shmget(IPC_PRIVATE, sizeof(HeartbeatData), IPC_CREAT | 0600);
-	if (g_shmId < 0) {
+	std::lock_guard<std::mutex> lock(g_securityMonitoringMutex);
+	if (g_shuttingDown.load()) {
 		return false;
 	}
 
-	g_heartbeatData = reinterpret_cast<HeartbeatData*>(shmat(g_shmId, nullptr, 0));
+	// The segment and the queue are removed by name at once, so nothing stays behind however the game ends. Both
+	// processes keep using them: the watchdog inherits the mapping and the queue descriptor from fork().
+	const int shmId = shmget(IPC_PRIVATE, sizeof(HeartbeatData), IPC_CREAT | 0600);
+	if (shmId < 0) {
+		return false;
+	}
+
+	g_heartbeatData = reinterpret_cast<HeartbeatData*>(shmat(shmId, nullptr, 0));
+	shmctl(shmId, IPC_RMID, nullptr);
 	if (g_heartbeatData == reinterpret_cast<void*>(-1)) {
 		g_heartbeatData = nullptr;
-		shmctl(g_shmId, IPC_RMID, nullptr);
-		g_shmId = -1;
 		return false;
 	}
 	new (g_heartbeatData) HeartbeatData{};
 
-	g_messageQueueName = "/mc_security_mq_" + std::to_string(getpid());
-	mq_unlink(g_messageQueueName.c_str());
+	const std::string messageQueueName = "/mc_security_mq_" + std::to_string(getpid());
+	mq_unlink(messageQueueName.c_str());
 
 	mq_attr attributes = {};
 	attributes.mq_flags = 0;
 	attributes.mq_maxmsg = 10;
 	attributes.mq_msgsize = sizeof(SecurityEventMessage);
 	attributes.mq_curmsgs = 0;
-	g_messageQueue = mq_open(g_messageQueueName.c_str(), O_CREAT | O_RDONLY | O_NONBLOCK, 0600, &attributes);
+	g_messageQueue = mq_open(messageQueueName.c_str(), O_CREAT | O_RDWR | O_NONBLOCK, 0600, &attributes);
 	if (g_messageQueue == static_cast<mqd_t>(-1)) {
 		CleanupSecurityMonitoringIpc();
 		return false;
 	}
+	mq_unlink(messageQueueName.c_str());
 
 	g_watchdogPid = fork();
 	if (g_watchdogPid == 0) {
-		mq_close(g_messageQueue);
-		g_messageQueue = static_cast<mqd_t>(-1);
 		WatchdogMain(getppid());
 	}
 
@@ -837,18 +840,16 @@ void InitialScanMain() {
 		return;
 	}
 
-	bool needsDetach = false;
-	AttachThreadWithName(jvm, "LibLogger", &needsDetach);
-
+	// The JVM can still be starting when it is first reported, and attaching a thread then can crash it.
 	for (int step = 0; step < 50 && g_scannerThreadShouldRun.load(); ++step) {
 		std::this_thread::sleep_for(std::chrono::milliseconds(100));
 	}
 	if (!g_scannerThreadShouldRun.load()) {
-		if (needsDetach) {
-			jvm->DetachCurrentThread();
-		}
 		return;
 	}
+
+	bool needsDetach = false;
+	AttachThreadWithName(jvm, "LibLogger", &needsDetach);
 
 	LogToMinecraft(std::string("Running LibLogger v") + std::string(kLibLoggerVersion) + " for verification purposes");
 
@@ -856,26 +857,26 @@ void InitialScanMain() {
 		g_scannerThreadShouldRun.store(false);
 		LogStatusToMinecraft("Failed to initialize LibLogger");
 		if (needsDetach) {
-			jvm->DetachCurrentThread();
+			DetachFromJavaVM(jvm);
 		}
 		return;
 	}
 
 	RecordBaselineModules();
 
-	g_scannerThread = std::thread([]() {
+	std::thread([]() {
 		SetCurrentThreadName("LibLogger");
 		JavaVM* scannerJvm = GetJavaVM();
 		bool scannerNeedsDetach = false;
 		AttachThreadWithName(scannerJvm, "LibLogger", &scannerNeedsDetach);
 		ScannerThreadMain();
 		if (scannerNeedsDetach && scannerJvm != nullptr) {
-			scannerJvm->DetachCurrentThread();
+			DetachFromJavaVM(scannerJvm);
 		}
-	});
+	}).detach();
 
 	if (needsDetach) {
-		jvm->DetachCurrentThread();
+		DetachFromJavaVM(jvm);
 	}
 }
 
@@ -886,41 +887,23 @@ void EnsureInitialized() {
 	}
 
 	g_scannerThreadShouldRun.store(true);
-	g_initializationThread = std::thread(InitialScanMain);
+	std::thread(InitialScanMain).detach();
 }
 
+// Runs from exit(), after the JVM has stopped. A LibLogger thread that is inside the JVM then never returns, so do not
+// wait for those threads or free what they use. Only remove what would outlive the process.
 void Cleanup() {
+	g_shuttingDown.store(true);
 	g_scannerThreadShouldRun.store(false);
 
-	if (g_initializationThread.joinable() && g_initializationThread.get_id() != std::this_thread::get_id()) {
-		g_initializationThread.join();
-	}
-
-	// Initialization owns creation of the watchdog. Join it before terminating
-	// the child so a concurrent shutdown cannot miss a newly forked process.
+	std::lock_guard<std::mutex> lock(g_securityMonitoringMutex);
 	if (g_watchdogPid > 0) {
-		kill(g_watchdogPid, SIGTERM);
+		// SIGTERM would not end it: the child inherited the JVM's handler, which only wakes a JVM thread.
+		kill(g_watchdogPid, SIGKILL);
 		while (waitpid(g_watchdogPid, nullptr, 0) == -1 && errno == EINTR) {
 		}
 		g_watchdogPid = -1;
 	}
-
-	if (g_scannerThread.joinable() && g_scannerThread.get_id() != std::this_thread::get_id()) {
-		g_scannerThread.join();
-	}
-
-	CleanupSecurityMonitoringIpc();
-
-	{
-		std::lock_guard<std::mutex> lock(g_knownModulesMutex);
-		g_knownModules.clear();
-	}
-	{
-		std::lock_guard<std::mutex> lock(g_seenHashesMutex);
-		g_seenHashes.clear();
-	}
-
-	g_initializationStarted.store(false);
 }
 
 __attribute__((constructor)) void LibLoggerInitialize() {
