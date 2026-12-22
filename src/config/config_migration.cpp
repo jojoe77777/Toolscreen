@@ -11,6 +11,7 @@ bool MigrateConfigToCurrentVersion(Config& config) {
 
     if (loadedVersion < 3) {
         config.fpsLimit = 0;
+        config.fpsLimitOnVulkan = true;
         config.limitCaptureFramerate = false;
     }
 

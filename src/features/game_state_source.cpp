@@ -6,6 +6,7 @@ namespace game_state_source {
 namespace {
 
 constexpr const char* kHermesLoadingScreenClass    = "net.minecraft.class_3928";  // leveloadingscreen
+constexpr const char* kHermesModernLoadingClass    = "net.minecraft.client.gui.screens.LevelLoadingScreen";
 constexpr const char* kHermesSeedQueueWallClass    = "me.contaria.seedqueue.gui.wall.SeedQueueWallScreen";
 constexpr const char* kHermesSeedQueuePreviewClass = "me.contaria.seedqueue.gui.wall.SeedQueuePreview";
 
@@ -22,6 +23,13 @@ std::string TrimWhitespace(const std::string& text) {
     return text.substr(begin, end - begin + 1);
 }
 
+std::string GetHermesScreenClass(const nlohmann::json& j) {
+    if (auto s = j.find("screen"); s != j.end() && s->is_object()) {
+        if (auto c = s->find("class"); c != s->end() && c->is_string()) { return c->get<std::string>(); }
+    }
+    return std::string();
+}
+
 }  // namespace
 
 std::optional<std::string> DeriveStateFromHermesJson(const std::string& text) {
@@ -32,10 +40,7 @@ std::optional<std::string> DeriveStateFromHermesJson(const std::string& text) {
     const auto world = j.find("world");
     const bool inWorld = world != j.end() && !world->is_null();
 
-    std::string screenClass;
-    if (auto s = j.find("screen"); s != j.end() && s->is_object()) {
-        if (auto c = s->find("class"); c != s->end() && c->is_string()) { screenClass = c->get<std::string>(); }
-    }
+    const std::string screenClass = GetHermesScreenClass(j);
 
     // loading + seedqueue wall show while world is set
     if (screenClass == kHermesLoadingScreenClass) { return std::string("generating"); }
@@ -45,6 +50,11 @@ std::optional<std::string> DeriveStateFromHermesJson(const std::string& text) {
         return screenClass.empty() ? std::string("inworld,cursor_grabbed") : std::string("inworld,cursor_free");
     }
     return std::string("title");
+}
+
+bool IsModernHermesLoadingScreen(const std::string& text) {
+    const nlohmann::json j = nlohmann::json::parse(text, nullptr, /*allow_exceptions=*/false);
+    return !j.is_discarded() && j.is_object() && GetHermesScreenClass(j) == kHermesModernLoadingClass;
 }
 
 std::optional<std::string> DeriveStateFromStateOutputText(const std::string& text) {
@@ -80,6 +90,13 @@ bool EvaluateHermesAlive(const unsigned char bytes[16], uint64_t currentPid, lon
     const uint64_t nowMs = static_cast<uint64_t>(nowEpochMs);
     const uint64_t difference = nowMs >= heartbeatMs ? nowMs - heartbeatMs : heartbeatMs - nowMs;
     return difference < static_cast<uint64_t>(kHermesAliveStaleThresholdMs);
+}
+
+bool IsStateFileFromThisRun(uint64_t writeTime, uint64_t processStartTime, uint64_t& oldWriteTime) {
+    constexpr uint64_t kTwoSeconds = 2ull * 10'000'000ull;  // FAT drives store write times in 2 second steps
+    if (writeTime + kTwoSeconds >= processStartTime) { return true; }
+    if (oldWriteTime == 0) { oldWriteTime = writeTime; }
+    return writeTime != oldWriteTime;
 }
 
 }  // namespace game_state_source

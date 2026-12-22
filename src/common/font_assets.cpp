@@ -103,22 +103,11 @@ std::wstring NormalizeDisplayWide(std::wstring value) {
     return TitleCaseWide(TrimWide(std::move(compacted)));
 }
 
-bool ReadFileBytes(const std::filesystem::path& path, std::vector<uint8_t>& outBytes) {
-    constexpr std::streamoff kMaxFontFileBytes = 64 * 1024 * 1024;
-    std::ifstream input(path, std::ios::binary | std::ios::ate);
-    if (!input.is_open()) {
-        return false;
-    }
-
-    const std::streamoff size = input.tellg();
-    if (size <= 0 || size > kMaxFontFileBytes) {
-        return false;
-    }
-
-    input.seekg(0, std::ios::beg);
-    outBytes.resize(static_cast<size_t>(size));
-    input.read(reinterpret_cast<char*>(outBytes.data()), static_cast<std::streamsize>(outBytes.size()));
-    return input.good() || static_cast<size_t>(input.gcount()) == outBytes.size();
+bool ReadFilePart(std::ifstream& input, std::streamoff offset, size_t size, std::vector<uint8_t>& outBytes) {
+    outBytes.resize(size);
+    input.seekg(offset, std::ios::beg);
+    input.read(reinterpret_cast<char*>(outBytes.data()), static_cast<std::streamsize>(size));
+    return static_cast<size_t>(input.gcount()) == size;
 }
 
 bool TryReadBigEndianU16(const std::vector<uint8_t>& bytes, size_t offset, uint16_t& outValue) {
@@ -220,13 +209,21 @@ int ComputeSfntNameScore(uint16_t platformId, uint16_t encodingId, uint16_t lang
 }
 
 std::optional<ParsedSfntNames> TryReadSfntNames(const std::filesystem::path& path) {
-    std::vector<uint8_t> bytes;
-    if (!ReadFileBytes(path, bytes) || bytes.size() < 12) {
+    // Reads only the table list and the name table, because fonts can be tens of megabytes.
+    constexpr std::streamoff kMaxFontFileBytes = 64 * 1024 * 1024;
+    std::ifstream input(path, std::ios::binary | std::ios::ate);
+    if (!input.is_open()) {
+        return std::nullopt;
+    }
+    const std::streamoff fileSize = input.tellg();
+    if (fileSize <= 0 || fileSize > kMaxFontFileBytes) {
         return std::nullopt;
     }
 
+    std::vector<uint8_t> bytes;
     uint16_t numTables = 0;
-    if (!TryReadBigEndianU16(bytes, 4, numTables)) {
+    if (!ReadFilePart(input, 0, 12, bytes) || !TryReadBigEndianU16(bytes, 4, numTables) ||
+        !ReadFilePart(input, 0, 12u + static_cast<size_t>(numTables) * 16u, bytes)) {
         return std::nullopt;
     }
 
@@ -252,19 +249,20 @@ std::optional<ParsedSfntNames> TryReadSfntNames(const std::filesystem::path& pat
         }
     }
 
-    if (!foundNameTable || static_cast<size_t>(nameTableOffset) + static_cast<size_t>(nameTableLength) > bytes.size() || nameTableLength < 6) {
+    if (!foundNameTable || static_cast<uint64_t>(nameTableOffset) + nameTableLength > static_cast<uint64_t>(fileSize) || nameTableLength < 6 ||
+        !ReadFilePart(input, nameTableOffset, nameTableLength, bytes)) {
         return std::nullopt;
     }
 
     uint16_t recordCount = 0;
     uint16_t stringStorageOffset = 0;
-    if (!TryReadBigEndianU16(bytes, nameTableOffset + 2, recordCount) ||
-        !TryReadBigEndianU16(bytes, nameTableOffset + 4, stringStorageOffset)) {
+    if (!TryReadBigEndianU16(bytes, 2, recordCount) ||
+        !TryReadBigEndianU16(bytes, 4, stringStorageOffset)) {
         return std::nullopt;
     }
 
-    const size_t recordsOffset = static_cast<size_t>(nameTableOffset) + 6u;
-    const size_t stringsOffset = static_cast<size_t>(nameTableOffset) + static_cast<size_t>(stringStorageOffset);
+    const size_t recordsOffset = 6u;
+    const size_t stringsOffset = stringStorageOffset;
     SfntNameCandidate family;
     SfntNameCandidate subfamily;
     SfntNameCandidate fullName;
@@ -441,7 +439,8 @@ void PopulateSystemFontAssets() {
     }
 
     if (iteratorError) {
-        Log("WARNING: Failed to enumerate Windows fonts from " + WideToUtf8(fontsDirectory.wstring()) + ": " + iteratorError.message());
+        Log("WARNING: Failed to enumerate Windows fonts from " + WideToUtf8(fontsDirectory.wstring()) + ": error " +
+            std::to_string(iteratorError.value()) + " (" + WindowsErrorText(iteratorError.value()) + ")");
     }
 
     std::sort(assets.begin(), assets.end(), [](const SystemFontAsset& left, const SystemFontAsset& right) {
@@ -512,6 +511,23 @@ bool MatchesBundledFontPath(const BundledFontAsset& asset, const std::string& pa
     return false;
 }
 
+// True when the file is missing, or holds only the start of the bundled font because writing it was interrupted.
+bool NeedsBundledFont(const std::filesystem::path& path, const void* fontData, size_t fontSize) {
+    std::error_code error;
+    if (!std::filesystem::exists(path, error)) {
+        return !error;
+    }
+    const uintmax_t fileSize = std::filesystem::file_size(path, error);
+    if (error || fileSize >= fontSize) {
+        return false;
+    }
+
+    std::ifstream input(path, std::ios::binary);
+    std::vector<uint8_t> bytes;
+    return input.is_open() && ReadFilePart(input, 0, static_cast<size_t>(fileSize), bytes) &&
+           std::equal(bytes.begin(), bytes.end(), static_cast<const uint8_t*>(fontData));
+}
+
 bool WriteEmbeddedResourceToFile(WORD resourceId, const std::filesystem::path& destination, const void* moduleAnchor,
                                  bool overwriteExisting) {
     if (moduleAnchor == nullptr) {
@@ -553,23 +569,25 @@ bool WriteEmbeddedResourceToFile(WORD resourceId, const std::filesystem::path& d
         return false;
     }
 
-    const DWORD creationDisposition = overwriteExisting ? CREATE_ALWAYS : CREATE_NEW;
-    HANDLE fileHandle = CreateFileW(destination.c_str(), GENERIC_WRITE, 0, nullptr, creationDisposition, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (fileHandle == INVALID_HANDLE_VALUE) {
-        const DWORD lastError = GetLastError();
-        if (!overwriteExisting && lastError == ERROR_FILE_EXISTS) {
-            return true;
-        }
+    if (!overwriteExisting && !NeedsBundledFont(destination, resourceData, resourceSize)) {
+        return true;
+    }
 
-        Log("WARNING: Failed to open bundled font path for writing: " + WideToUtf8(destination.wstring()) +
-            " (error " + std::to_string(lastError) + ").");
+    // Written under another name first, so an interrupted write cannot leave half a font behind.
+    const std::filesystem::path temporaryPath = destination.wstring() + L".tmp";
+    HANDLE fileHandle = CreateFileW(temporaryPath.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (fileHandle == INVALID_HANDLE_VALUE) {
+        Log("WARNING: Failed to open bundled font path for writing: " + WideToUtf8(temporaryPath.wstring()) +
+            " (error " + std::to_string(GetLastError()) + ").");
         return false;
     }
 
     DWORD written = 0;
     const BOOL wroteFile = WriteFile(fileHandle, resourceData, resourceSize, &written, nullptr);
     CloseHandle(fileHandle);
-    if (wroteFile != TRUE || written != resourceSize) {
+    if (wroteFile != TRUE || written != resourceSize ||
+        !MoveFileExW(temporaryPath.c_str(), destination.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+        DeleteFileW(temporaryPath.c_str());
         Log("WARNING: Failed to stage bundled font resource to: " + WideToUtf8(destination.wstring()));
         return false;
     }
@@ -656,13 +674,7 @@ bool ExtractBundledFontAsset(const BundledFontAsset& asset, const std::filesyste
         return false;
     }
 
-    std::error_code existsError;
-    const std::filesystem::path destination = rootPath / Utf8Path(asset.relativePath);
-    if (!overwriteExisting && std::filesystem::exists(destination, existsError) && !existsError) {
-        return true;
-    }
-
-    return WriteEmbeddedResourceToFile(asset.resourceId, destination, moduleAnchor, overwriteExisting);
+    return WriteEmbeddedResourceToFile(asset.resourceId, rootPath / Utf8Path(asset.relativePath), moduleAnchor, overwriteExisting);
 }
 
 void ExtractBundledFontAssets(const std::filesystem::path& rootPath, const void* moduleAnchor, bool overwriteExisting) {

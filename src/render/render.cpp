@@ -10109,7 +10109,21 @@ static void ResolveModeTransitionTargetBounds(const ModeConfig& mode, int fullW,
     }
 }
 
+ViewportTransitionGeometry GetViewportTransitionGeometry() {
+    std::shared_lock<std::shared_mutex> lock(g_viewportTransitionSnapshotLock);
+    return g_viewportTransitionSnapshots[g_viewportTransitionSnapshotIndex.load(std::memory_order_acquire)];
+}
+
+bool GetViewportTransitionTargetModeId(std::string& outModeId) {
+    std::shared_lock<std::shared_mutex> lock(g_viewportTransitionSnapshotLock);
+    const ViewportTransitionSnapshot& snapshot =
+        g_viewportTransitionSnapshots[g_viewportTransitionSnapshotIndex.load(std::memory_order_acquire)];
+    if (snapshot.active) { outModeId = snapshot.toModeId; }
+    return snapshot.active;
+}
+
 static void PublishViewportTransitionSnapshotLocked() {
+    std::unique_lock<std::shared_mutex> lock(g_viewportTransitionSnapshotLock);
     int nextSnapshotIndex = 1 - g_viewportTransitionSnapshotIndex.load(std::memory_order_relaxed);
     ViewportTransitionSnapshot& snapshot = g_viewportTransitionSnapshots[nextSnapshotIndex];
     snapshot.active = g_modeTransition.active;
@@ -10233,30 +10247,12 @@ void StartModeTransition(const std::string& fromModeId, const std::string& toMod
     }
     g_modeTransition.progress = 0.0f;
     g_modeTransition.moveProgress = 0.0f; // Must initialize to 0 for first frame overlay positioning
-    g_modeTransition.wmSizeSent = false;
-
-    g_modeTransition.lastSentWidth = 0;
-    g_modeTransition.lastSentHeight = 0;
 
     if (transitioningFromEyeZoom && !transitioningToEyeZoom) {
         g_isTransitioningFromEyeZoom.store(true, std::memory_order_release);
         LogCategory("animation", "[ANIMATION] Set g_isTransitioningFromEyeZoom=true BEFORE WM_SIZE to freeze snapshot");
     } else {
         g_isTransitioningFromEyeZoom.store(false, std::memory_order_release);
-    }
-
-    int wmWidth = toMode.width > 0 ? toMode.width : toWidth;
-    int wmHeight = toMode.height > 0 ? toMode.height : toHeight;
-
-    HWND hwnd = g_minecraftHwnd.load();
-    if (hwnd && wmWidth > 0 && wmHeight > 0) {
-        const bool posted = RequestWindowClientResize(hwnd, wmWidth, wmHeight, "mode_transition:start");
-        g_modeTransition.wmSizeSent = posted;
-        if (posted) {
-            g_modeTransition.lastSentWidth = wmWidth;
-            g_modeTransition.lastSentHeight = wmHeight;
-            LogCategory("animation", "[ANIMATION] WM_SIZE sent immediately: " + std::to_string(wmWidth) + "x" + std::to_string(wmHeight));
-        }
     }
 
     LogCategory("animation", "[ANIMATION] Starting mode transition (Game:" + GameTransitionTypeToString(toMode.gameTransition) +
@@ -10270,6 +10266,14 @@ void StartModeTransition(const std::string& fromModeId, const std::string& toMod
     PublishViewportTransitionSnapshotLocked();
 
     LogCategory("animation", "[ANIMATION] StartModeTransition complete - releasing g_modeTransitionMutex");
+}
+
+void RenameActiveModeTransitionMode(const std::string& oldId, const std::string& newId) {
+    std::lock_guard<std::mutex> lock(g_modeTransitionMutex);
+
+    if (EqualsIgnoreCase(g_modeTransition.fromModeId, oldId)) { g_modeTransition.fromModeId = newId; }
+    if (EqualsIgnoreCase(g_modeTransition.toModeId, oldId)) { g_modeTransition.toModeId = newId; }
+    PublishViewportTransitionSnapshotLocked();
 }
 
 void RetargetActiveModeTransition(const ModeConfig& mode) {
@@ -10509,7 +10513,7 @@ void GetAnimatedModePosition(int& outX, int& outY) {
 }
 
 ModeTransitionState GetModeTransitionState() {
-    // Lock-free read from double-buffered snapshot
+    std::shared_lock<std::shared_mutex> lock(g_viewportTransitionSnapshotLock);
     const ViewportTransitionSnapshot& snapshot =
         g_viewportTransitionSnapshots[g_viewportTransitionSnapshotIndex.load(std::memory_order_acquire)];
 

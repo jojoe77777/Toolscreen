@@ -7,6 +7,7 @@
 #include <Windows.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <filesystem>
 #include <mutex>
@@ -247,14 +248,18 @@ std::wstring LocalTimestampForFileName() {
     return buffer;
 }
 
-// Renames the damaged file out of the way so restoring a backup does not destroy it.
-std::wstring MoveDamagedFileAside(const std::wstring& path) {
+std::wstring UnusedCorruptPathFor(const std::wstring& path) {
     const std::wstring base = path + L".corrupt-" + LocalTimestampForFileName();
     std::wstring target = base;
     for (int suffix = 2; GetFileAttributesW(target.c_str()) != INVALID_FILE_ATTRIBUTES && suffix < 100; ++suffix) {
         target = base + L"-" + std::to_wstring(suffix);
     }
+    return target;
+}
 
+// Renames the damaged file out of the way so restoring a backup does not destroy it.
+std::wstring MoveDamagedFileAside(const std::wstring& path) {
+    const std::wstring target = UnusedCorruptPathFor(path);
     if (MovePathWithRetries(path, target, 0)) {
         return target;
     }
@@ -302,13 +307,26 @@ long long SnapshotTimestampFromFileName(const std::wstring& fileName) {
     }
 }
 
+// The original name of a "<name><marker><numbers>" file made by MakeTempSiblingPath, or an empty string for other files.
+std::wstring OriginalNameOfTempSibling(const std::wstring& fileName, const std::wstring& marker) {
+    const size_t at = fileName.rfind(marker);
+    if (at == std::wstring::npos || fileName.find_first_not_of(L"0123456789-", at + marker.size()) != std::wstring::npos) {
+        return std::wstring();
+    }
+    const std::wstring original = fileName.substr(0, at);
+    return original.find(L".toml") != std::wstring::npos ? original : std::wstring();
+}
+
 } // namespace
 
 std::wstring MakeTempSiblingPath(const std::wstring& finalPath, const wchar_t* suffix) {
+    // At process exit the save thread can die with its temp file still open, so the final save needs another name.
+    static std::atomic<unsigned int> s_counter{ 0 };
     const std::filesystem::path final(finalPath);
     const std::wstring filename = final.filename().wstring();
     return (final.parent_path() /
-            (filename + suffix + std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64())))
+            (filename + suffix + std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64()) + L"-" +
+             std::to_wstring(s_counter++)))
         .wstring();
 }
 
@@ -460,6 +478,52 @@ TomlFileLoadStatus LoadTomlFileWithRecovery(const std::wstring& path, const std:
     return TomlFileLoadStatus::Unrecoverable;
 }
 
+void RestoreFilesLeftAside(const std::wstring& directory) {
+    std::vector<std::pair<std::filesystem::file_time_type, std::filesystem::path>> asideFiles;
+    std::vector<std::wstring> unfinishedSaves;
+    std::error_code error;
+    for (const auto& entry : std::filesystem::directory_iterator(std::filesystem::path(directory), error)) {
+        std::error_code entryError;
+        const std::wstring name = entry.path().filename().wstring();
+        if (!OriginalNameOfTempSibling(name, L".rename-").empty() && entry.is_regular_file(entryError)) {
+            asideFiles.emplace_back(entry.last_write_time(entryError), entry.path());
+        } else if (std::wstring original = OriginalNameOfTempSibling(name, L".tmp-"); !original.empty()) {
+            unfinishedSaves.push_back(std::move(original));
+        }
+    }
+
+    std::sort(asideFiles.rbegin(), asideFiles.rend());
+    for (const auto& [modified, asidePath] : asideFiles) {
+        const std::wstring originalName = OriginalNameOfTempSibling(asidePath.filename().wstring(), L".rename-");
+        if (std::find(unfinishedSaves.begin(), unfinishedSaves.end(), originalName) == unfinishedSaves.end()) {
+            continue;
+        }
+        const std::filesystem::path original = asidePath.parent_path() / originalName;
+        if (GetFileAttributesW(original.c_str()) == INVALID_FILE_ATTRIBUTES &&
+            MovePathWithRetries(asidePath.wstring(), original.wstring(), 0)) {
+            Log("Put back " + DisplayNameFor(original.wstring()) + ", which an interrupted save had left as " +
+                WideToUtf8(asidePath.filename().wstring()) + ".");
+        }
+    }
+}
+
+bool KeepCopyOfUnloadedFile(const std::wstring& path) {
+    std::string contents;
+    const ReadResult readResult = ReadFileBytes(path, contents);
+    if (readResult == ReadResult::Missing) {
+        return true;
+    }
+    const std::wstring copyPath = UnusedCorruptPathFor(path);
+    if (readResult == ReadResult::Failed || !WriteBytesAtomically(copyPath, contents)) {
+        Log("WARNING: Could not keep a copy of " + DisplayNameFor(path) + " (error " + std::to_string(GetLastError()) + ").");
+        return false;
+    }
+    Log("Kept " + DisplayNameFor(path) + ", which could not be loaded, as " + DisplayNameFor(copyPath) + ".");
+    return true;
+}
+
+void AddUnloadedFileNotice(const std::wstring& path) { AddRecoveryNotice({ DisplayNameFor(path), std::string(), std::string() }); }
+
 void RemoveStaleConfigTempFiles(const std::wstring& directory) {
     std::error_code error;
     const auto now = std::filesystem::file_time_type::clock::now();
@@ -473,12 +537,11 @@ void RemoveStaleConfigTempFiles(const std::wstring& directory) {
         }
 
         const std::wstring name = entry.path().filename().wstring();
-        const size_t renameAt = name.find(L".rename-");
-        const bool isRenameLeftover = renameAt != std::wstring::npos && name.find(L".toml") != std::wstring::npos;
-        if (!isRenameLeftover && name.find(L".toml.tmp-") == std::wstring::npos) {
+        const std::wstring renamedFrom = OriginalNameOfTempSibling(name, L".rename-");
+        if (renamedFrom.empty() && OriginalNameOfTempSibling(name, L".tmp-").empty()) {
             continue;
         }
-        if (isRenameLeftover && !std::filesystem::exists(entry.path().parent_path() / name.substr(0, renameAt), entryError)) {
+        if (!renamedFrom.empty() && !std::filesystem::exists(entry.path().parent_path() / renamedFrom, entryError)) {
             continue;
         }
 

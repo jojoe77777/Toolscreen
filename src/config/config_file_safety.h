@@ -40,6 +40,15 @@ TomlFileLoadStatus LoadTomlFileWithRecovery(const std::wstring& path, const std:
 
 bool ParseTomlSource(const std::string& source, toml::table& outTable, std::string& error);
 
+// Moves a `*.rename-*` file back when the file it was moved aside from is missing and the save's `*.tmp-*` file is still
+// there, which means the save was interrupted before the new version was in place. Without the temp file the user deleted
+// or renamed the original later. Call this before treating a missing file as a new one.
+void RestoreFilesLeftAside(const std::wstring& directory);
+
+// Copies `path` to `<name>.corrupt-<timestamp>`. Call this before overwriting a file that could not be loaded. Returns
+// false when the copy failed; a missing file needs no copy.
+bool KeepCopyOfUnloadedFile(const std::wstring& path);
+
 // Deletes `*.tmp-*` and `*.rename-*` leftovers in `directory` from saves interrupted by a crash. Files younger than
 // a few minutes are kept because another game instance may still be writing them.
 void RemoveStaleConfigTempFiles(const std::wstring& directory);
@@ -59,3 +68,5 @@ struct ConfigRecoveryNotice {
 
 std::vector<ConfigRecoveryNotice> GetConfigRecoveryNotices();
 void ClearConfigRecoveryNotices();
+// Tells the user that `path` could not be loaded and was left in place.
+void AddUnloadedFileNotice(const std::wstring& path);

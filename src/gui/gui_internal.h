@@ -61,10 +61,26 @@ void ClearImageError(const std::string& key);
 void StartAsyncImagePicker(const std::string& pickerId, const std::wstring& initialDir);
 bool CheckAsyncImagePicker(const std::string& pickerId, std::string& outPath, std::string& outError);
 
+// Drops everything but the site name from browser overlay URLs, and their CSS, before a public upload.
+void RedactBrowserOverlaySecrets(Config& config);
+// The upload answer without the token that lets anyone delete the paste.
+std::string RedactMclogsResponse(const std::string& responseBody);
+// Cuts whole lines from the middle of a log that is too long. Most of the room goes to the newest lines.
+std::string TrimLogMiddle(const std::string& text, size_t maxLines, size_t maxBytes);
+bool BuildDebugInfoUploadText(std::string& outBundle, std::string& outError);
+// First free "<prefix> <number>" from itemCount + 1 up; isDuplicate is the matching HasDuplicate*Name.
+std::string MakeUniqueItemName(const std::string& prefix, size_t itemCount, bool (*isDuplicate)(const std::string&, size_t));
+// Renames a custom mode along with every config and runtime reference to it.
+void RenameMode(size_t modeIndex, const std::string& newId);
+// Publishes g_config after an edit to the active mode's size, then resizes the game to the published size.
+void PublishConfigAndResizeActiveMode(HWND hwnd, const char* resizeSource);
+void ApplyNinjabrainOverlayEnabledChange();
 void HelpMarker(const char* desc);
 void RenderStartupIndicatorScaleAndPreview();
 void SliderCtrlClickTip();
 void RawInputSensitivityNote();
+// Slider for one stored mouse sensitivity. Changing the value also gives it the exact rounding.
+bool MouseSensitivitySlider(const char* label, float& value, bool& exact, const char* format = "%.3fx");
 bool IsHotkeyBindingActive_UiState();
 bool Spinner(const char* id_label, int* v, int step = 1, int min_val = INT_MIN, int max_val = INT_MAX, float inputWidth = 80.0f,
              float margin = 0.0f);

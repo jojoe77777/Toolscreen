@@ -19,6 +19,7 @@
 #include <thread>
 
 static std::atomic<bool> s_isConfigSaving{ false };
+static std::atomic<bool> s_saveAfterGuiClose{ false };
 
 struct ActiveProfileSaveState {
     bool tracked = false;
@@ -94,6 +95,18 @@ void PublishGuiConfigSnapshot() {
     PublishConfigSnapshot(runtimeResolvedConfig);
 }
 
+void PublishConfigAndResizeActiveMode(HWND hwnd, const char* resizeSource) {
+    PublishGuiConfigSnapshot();
+
+    // Publishing resolves relative and expression sizes, so g_config can still hold a different size.
+    const auto snapshot = GetConfigSnapshot();
+    const ModeConfig* mode = snapshot ? GetModeFromSnapshot(*snapshot, GetPublishedCurrentModeId()) : nullptr;
+    if (!mode) { return; }
+
+    RetargetActiveModeTransition(*mode);
+    RequestWindowClientResize(hwnd, mode->width, mode->height, resizeSource);
+}
+
 bool WaitForConfigSaveIdle(int timeoutMs) {
     const auto startWait = std::chrono::steady_clock::now();
     while (s_isConfigSaving.load(std::memory_order_acquire)) {
@@ -144,7 +157,7 @@ std::string BackgroundTransitionTypeToString(BackgroundTransitionType type) {
 
 BackgroundTransitionType StringToBackgroundTransitionType(const std::string&) { return BackgroundTransitionType::Cut; }
 
-bool RemoveInvalidHotkeyModeReferences(Config& config) {
+bool RemoveMissingHotkeyModes(Config& config, bool logChanges) {
     auto modeExists = [&](const std::string& modeId) -> bool {
         if (modeId.empty()) { return false; }
         for (const auto& mode : config.modes) {
@@ -198,13 +211,26 @@ bool RemoveInvalidHotkeyModeReferences(Config& config) {
         }
     }
 
-    if (changed) {
+    if (changed && logChanges) {
         Log("Sanitized hotkey mode references: reset " + std::to_string(mainModeResetCount) + " main mode reference(s), cleared " +
             std::to_string(secondaryModeClearedCount) + " secondary mode reference(s), removed " +
             std::to_string(altModeRemovedCount) + " alt mode reference(s).");
     }
 
     return changed;
+}
+
+bool RemoveInvalidHotkeyModeReferences(Config& config) {
+    // Shared hotkeys can target a mode that only another profile has. Keep those targets in the editable config, since it
+    // is written back to the shared one; PublishConfigSnapshot drops them for readers.
+    const ActiveProfileSaveState state = GetActiveProfileSaveState();
+    if (state.tracked && !state.sections.hotkeys &&
+        std::any_of(g_profilesConfig.profiles.begin(), g_profilesConfig.profiles.end(),
+                    [](const ProfileMetadata& profile) { return profile.sections.modes && !profile.sections.hotkeys; })) {
+        return false;
+    }
+
+    return RemoveMissingHotkeyModes(config, true);
 }
 
 void CopyToClipboard(HWND hwnd, const std::string& text) {
@@ -281,7 +307,7 @@ error_case:
     outColor = { 0.0f, 0.0f, 0.0f };
 }
 
-void SaveConfig() {
+static void StartConfigSave(bool publishSnapshot) {
     PROFILE_SCOPE_CAT("Config Save", "IO Operations");
 
     static auto s_lastSaveTime = std::chrono::steady_clock::now();
@@ -289,7 +315,8 @@ void SaveConfig() {
     auto currentTime = std::chrono::steady_clock::now();
     auto timeSinceLastSave = std::chrono::duration_cast<std::chrono::milliseconds>(currentTime - s_lastSaveTime).count();
 
-    if (!g_configIsDirty.load()) return;
+    // After a failed load g_config does not hold the user's settings, so it must not replace the file they have to repair.
+    if (!g_configIsDirty.load() || g_configLoadFailed.load()) return;
     if (timeSinceLastSave < 1000) return;
     if (s_isConfigSaving.load()) return;
 
@@ -307,7 +334,7 @@ void SaveConfig() {
         const std::string activeProfileName = activeProfileState.name;
         const bool activeProfileTracked = activeProfileState.tracked;
 
-        PublishGuiConfigSnapshot();
+        if (publishSnapshot) { PublishGuiConfigSnapshot(); }
 
         g_configIsDirty = false;
         s_lastSaveTime = currentTime;
@@ -327,8 +354,10 @@ void SaveConfig() {
                     Log("ERROR: Failed to write config file: " + std::string(e.what()));
                     saveSucceeded = false;
                 }
-                if (activeProfileTracked && !SaveProfileSnapshotIfTracked(activeProfileName, profileSnapshot)) {
-                    Log("INFO: Skipped async profile save for removed or renamed profile '" + activeProfileName + "'.");
+                bool stillTracked = false;
+                if (activeProfileTracked && !SaveProfileSnapshotIfTracked(activeProfileName, profileSnapshot, &stillTracked)) {
+                    Log(stillTracked ? "ERROR: Failed to write profile '" + activeProfileName + "'."
+                                     : "INFO: Skipped async profile save for removed or renamed profile '" + activeProfileName + "'.");
                     saveSucceeded = false;
                 }
             } catch (const SE_Exception& e) {
@@ -357,6 +386,44 @@ void SaveConfig() {
     }
 }
 
+void SaveConfig() { StartConfigSave(true); }
+
+#ifdef TOOLSCREEN_GUI_INTEGRATION_TESTS
+void SetConfigSavingForTest(bool saving) { s_isConfigSaving = saving; }
+#endif
+
+void RequestSaveAfterGuiClose() { s_saveAfterGuiClose.store(true, std::memory_order_release); }
+
+void SaveConfigAfterGuiClose() {
+    if (!s_saveAfterGuiClose.load(std::memory_order_acquire) || g_showGui.load() || g_toolscreenPath.empty()) return;
+    // The last settings frame already published these edits. A new snapshot would make the Vulkan renderer rebuild its overlays
+    // during play.
+    StartConfigSave(false);
+    // It waits its turn after a recent save. Once it has started, a failure is left for the next edit or the exit save.
+    if (!g_configIsDirty.load()) { s_saveAfterGuiClose.store(false, std::memory_order_release); }
+}
+
+static std::atomic<uint64_t> s_deferredSaveRequestedMs{ 0 };
+static uint64_t s_deferredSaveDelayMs = 2000;
+
+void RequestDeferredConfigSave() { s_deferredSaveRequestedMs.store(GetTickCount64(), std::memory_order_release); }
+
+void ProcessDeferredConfigSave() {
+    uint64_t requestedMs = s_deferredSaveRequestedMs.load(std::memory_order_acquire);
+    if (requestedMs == 0 || g_showGui.load() || g_configLoadFailed.load()) return;
+    const uint64_t nowMs = GetTickCount64();
+    if (nowMs - requestedMs < s_deferredSaveDelayMs) return;
+
+    // The hotkey published its change already, see SaveConfigAfterGuiClose.
+    StartConfigSave(false);
+    // Still unsaved if another save was running or had only just finished.
+    s_deferredSaveRequestedMs.compare_exchange_strong(requestedMs, g_configIsDirty.load() ? nowMs : 0);
+}
+
+#ifdef TOOLSCREEN_GUI_INTEGRATION_TESTS
+void SetDeferredConfigSaveDelayForTest(uint64_t delayMs) { s_deferredSaveDelayMs = delayMs; }
+#endif
+
 void SaveConfigImmediate() { SaveConfigImmediate(false); }
 
 void SaveConfigImmediate(bool processExiting) {
@@ -370,11 +437,14 @@ void SaveConfigImmediate(bool processExiting) {
     if (s_isConfigSaving.load() && !processExiting) {
         Log("SaveConfigImmediate: Waiting for background save to complete...");
         if (!WaitForConfigSaveIdle(3000)) {
-            Log("SaveConfigImmediate: Timed out waiting for background save. Proceeding anyway.");
+            // Writing now could be undone by the older save finishing last. The config stays dirty for the next save.
+            Log("SaveConfigImmediate: Timed out waiting for background save. Saving later.");
+            return;
         }
     }
+    if (processExiting && s_isConfigSaving.load()) { g_configIsDirty = true; }
 
-    if (!g_configIsDirty) return;
+    if (!g_configIsDirty || g_configLoadFailed.load()) return; // see StartConfigSave
 
     if (g_toolscreenPath.empty()) {
         Log("ERROR: Cannot save config, toolscreen path is not available.");
@@ -390,14 +460,20 @@ void SaveConfigImmediate(bool processExiting) {
 
         PublishGuiConfigSnapshot();
 
-        if (!SaveConfigToTomlFile(sharedSnapshot, configPath)) {
-            Log("ERROR: Failed to write config file.");
-            return;
-        }
+        bool saveSucceeded = SaveConfigToTomlFile(sharedSnapshot, configPath);
+        if (!saveSucceeded) { Log("ERROR: Failed to write config file."); }
 
-        if (activeProfileState.tracked && !SaveProfileSnapshotIfTracked(activeProfileState.name, profileSnapshot)) {
-            Log("INFO: Skipped immediate profile save for removed or renamed profile '" + activeProfileState.name + "'.");
+        bool stillTracked = false;
+        if (activeProfileState.tracked &&
+            !SaveProfileSnapshotIfTracked(activeProfileState.name, profileSnapshot, &stillTracked, processExiting)) {
+            if (stillTracked) {
+                Log("ERROR: Failed to write profile '" + activeProfileState.name + "'.");
+                saveSucceeded = false;
+            } else {
+                Log("INFO: Skipped immediate profile save for removed or renamed profile '" + activeProfileState.name + "'.");
+            }
         }
+        if (!saveSucceeded) return;
 
         Log("Configuration saved to file (immediate).");
         g_configIsDirty = false;
@@ -527,6 +603,8 @@ void LoadConfig() {
 
     std::wstring configPath = g_toolscreenPath + L"\\config.toml";
 
+    RestoreFilesLeftAside(g_toolscreenPath);
+    RestoreFilesLeftAside(g_toolscreenPath + L"\\profiles");
     if (!std::filesystem::exists(configPath)) {
         Log("config.toml not found. Writing a default config file.");
         WriteDefaultConfig(configPath);
@@ -544,8 +622,8 @@ void LoadConfig() {
 
     RemoveStaleConfigTempFiles(g_toolscreenPath);
     RemoveStaleConfigTempFiles(g_toolscreenPath + L"\\profiles");
+    RemoveStaleConfigTempFiles(g_toolscreenPath + L"\\backups");
     ExtractBundledFontAssets(std::filesystem::path(g_toolscreenPath), &LoadConfig);
-    LoadSystemFontAssets();
 
     try {
         g_config = Config();
@@ -577,7 +655,8 @@ void LoadConfig() {
 
         MigrateToProfiles();
         EnsureProfilesConfigReady();
-        if (!LoadProfile(g_profilesConfig.activeProfile)) {
+        const bool profileLoaded = LoadProfile(g_profilesConfig.activeProfile);
+        if (!profileLoaded) {
             Log("WARNING: Failed to load active profile '" + g_profilesConfig.activeProfile + "', using base config");
         }
 
@@ -788,17 +867,19 @@ void LoadConfig() {
 
                 if (!mode.stretch.enabled || mode.stretch.x != 0 || mode.stretch.y != 0 || mode.stretch.width != targetW ||
                     mode.stretch.height != targetH) {
+                    // Recalculated from the client size at runtime, so it is not worth a save. A save here would write
+                    // this instance's whole config over changes another instance has made since.
                     mode.stretch.enabled = true;
                     mode.stretch.x = 0;
                     mode.stretch.y = 0;
                     mode.stretch.width = targetW;
                     mode.stretch.height = targetH;
-                    g_configIsDirty = true;
                 }
             }
         }
 
-        if (RemoveInvalidHotkeyModeReferences(g_config)) { g_configIsDirty = true; }
+        // Without the profile its modes only look missing.
+        if (profileLoaded && RemoveInvalidHotkeyModeReferences(g_config)) { g_configIsDirty = true; }
 
         ResetAllHotkeySecondaryModes();
 

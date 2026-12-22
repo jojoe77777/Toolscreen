@@ -285,6 +285,7 @@ std::mutex g_modeTransitionMutex;
 // Lock-free snapshot for viewport hook
 ViewportTransitionSnapshot g_viewportTransitionSnapshots[2];
 std::atomic<int> g_viewportTransitionSnapshotIndex{ 0 };
+std::shared_mutex g_viewportTransitionSnapshotLock;
 
 PendingModeSwitch g_pendingModeSwitch;
 std::mutex g_pendingModeSwitchMutex;
@@ -326,6 +327,7 @@ std::wstring g_stateFilePath;
 std::wstring g_hermesAliveFilePath;
 std::wstring g_stateOutputFilePath;
 std::atomic<bool> g_isStateOutputAvailable{ false };
+std::atomic<bool> g_isModernLoadingScreen{ false };
 std::atomic<GameStateSourceKind> g_activeGameStateSource{ GameStateSourceKind::None };
 
 std::vector<DecodedImageData> g_decodedImagesQueue;

@@ -80,6 +80,7 @@ struct MirrorInstance {
         int screenW = 0, screenH = 0;
         int finalX = 0, finalY = 0, finalW = 0, finalH = 0;
         int fbo_w = 0, fbo_h = 0;
+        bool stretched = false;
 
         float vertices[24];
         int outW = 0, outH = 0;
@@ -311,6 +312,7 @@ extern std::wstring g_stateFilePath;
 extern std::wstring g_hermesAliveFilePath;
 extern std::wstring g_stateOutputFilePath;
 extern std::atomic<bool> g_isStateOutputAvailable;
+extern std::atomic<bool> g_isModernLoadingScreen; // game_state_source::IsModernHermesLoadingScreen
 extern std::atomic<GameStateSourceKind> g_activeGameStateSource;
 extern std::atomic<bool> g_stopMonitoring;
 extern std::atomic<bool> g_stopImageMonitoring;
@@ -414,6 +416,9 @@ bool GetRecentRequestedWindowClientResizes(int& outCurrentW, int& outCurrentH, i
 bool CenterWindowedRestoreOnCurrentMonitor(HWND hwnd, const char* source = nullptr);
 void ToggleBorderlessWindowedFullscreen(HWND hwnd);
 bool IsCursorVisible();
+// True while the game leaves the cursor to the player, as in menus. Input uses this rather than IsCursorVisible: from
+// 26.4 on, Minecraft hides the cursor in menus after keyboard navigation, without grabbing it.
+bool IsGameCursorFree();
 #if defined(TOOLSCREEN_GUI_INTEGRATION_TESTS)
 void SetCursorVisibilityOverrideForTests(bool enabled, bool visible);
 #endif
@@ -461,6 +466,9 @@ GLuint CompileShader(GLenum type, const char* source);
 GLuint CreateShaderProgram(const char* vert, const char* frag);
 
 void LoadImageAsync(DecodedImageData::Type type, std::string id, std::string path, const std::wstring& toolscreenPath);
+// Drops the result of loads that are still decoding, for an image that was removed.
+void CancelImageLoad(DecodedImageData::Type type, const std::string& id);
+void CancelAllImageLoads();
 void LoadAllImages();
 
 bool MatchesConfiguredInputKeyEvent(DWORD incomingVk, DWORD incomingRawVk, DWORD configuredKey);
@@ -483,14 +491,30 @@ inline bool IsViewportRelativeAnchor(const std::string& relativeTo) {
     if (relativeTo.length() > 8 && relativeTo.substr(relativeTo.length() - 8) == "Viewport") { return true; }
     return false;
 }
+
+// Image, window and browser overlays: OpenGL counts offsets from every anchor to the right and down, but Vulkan counts them
+// inwards from right and bottom anchors. These two follow the active renderer.
+void GetOverlayScreenPosition(const std::string& relativeTo, int x, int y, int displayW, int displayH, const ModeViewportInfo& viewport,
+                              int screenW, int screenH, int& outX, int& outY);
+void MoveOverlayByScreenDelta(const std::string& relativeTo, int deltaX, int deltaY, int& x, int& y);
 void CalculateFinalScreenPos(const MirrorConfig* conf, const MirrorInstance& inst, int gameW, int gameH, int finalX, int finalY, int finalW,
-                             int finalH, int fullW, int fullH, int& outScreenX, int& outScreenY);
+                             int finalH, int fullW, int fullH, int& outScreenX, int& outScreenY, float stretchX = 1.0f, float stretchY = 1.0f);
 
 void ScreenDeltaToMirrorConfigDelta(const std::string& relativeTo,
                                     int screenDx, int screenDy,
                                     int gameW, int gameH,
                                     int finalW, int finalH,
                                     int& outConfigDx, int& outConfigDy);
+// Mirror output offsets are screen pixels, even when the game is stretched. Only capture zones use game pixels.
+void ScreenDeltaToMirrorOutputDelta(const std::string& relativeTo, int screenDx, int screenDy, int& outConfigDx, int& outConfigDy);
+
+bool IsMouseButtonVk(DWORD vk);
+// Turns the left mouse button into the right one and back. Leaves every other key as it is.
+DWORD SwapLeftRightMouseButton(DWORD vk);
+// GetAsyncKeyState reads the physical mouse buttons, but window messages and hotkeys name them after the Windows setting that
+// swaps them. This takes such a name.
+SHORT GetLogicalAsyncKeyState(DWORD vk);
+bool IsPrimaryMouseButtonDown();
 
 DWORD WINAPI FileMonitorThread(LPVOID lpParam);
 DWORD WINAPI ImageMonitorThread(LPVOID lpParam);

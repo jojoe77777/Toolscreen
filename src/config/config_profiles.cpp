@@ -5,6 +5,7 @@
 #include "common/utils.h"
 #include "features/ninjabrain_client.h"
 #include "gui/gui.h"
+#include "hooks/input_hook.h"
 #include "render/mirror_thread.h"
 #include "render/render.h"
 #include "runtime/logic_thread.h"
@@ -17,6 +18,7 @@
 #include <fstream>
 #include <iostream>
 #include <mutex>
+#include <sstream>
 #include <thread>
 
 void ApplyKeyRepeatSettings();
@@ -26,6 +28,8 @@ ProfilesConfig g_profilesConfig;
 namespace {
 
 std::mutex g_profilesMutex;
+// The active profile's file exists but could not be loaded, so it holds settings that g_config does not. Guarded by g_profilesMutex.
+bool s_activeProfileNotLoaded = false;
 
 static std::wstring GetProfilesDir() {
     return g_toolscreenPath + L"\\profiles";
@@ -40,7 +44,11 @@ static std::wstring GetProfilesConfigPath() {
 }
 
 static bool ProfileNamesEqual(const std::string& a, const std::string& b) {
-    return EqualsIgnoreCase(a, b);
+    if (a == b) return true;
+    // Ignores case the way NTFS does, so two names that are equal here share one file.
+    const std::wstring wideA = Utf8ToWide(a);
+    const std::wstring wideB = Utf8ToWide(b);
+    return CompareStringOrdinal(wideA.c_str(), -1, wideB.c_str(), -1, TRUE) == CSTR_EQUAL;
 }
 
 static void CopyColor(float dst[3], const float src[3]) {
@@ -137,16 +145,49 @@ static bool RenamePathReplacingExisting(const std::wstring& fromPath, const std:
     return false;
 }
 
-static void EnsureProfilesDirExists() {
-    std::filesystem::create_directories(std::filesystem::path(GetProfilesDir()));
+static bool EnsureProfilesDirExists() {
+    std::error_code createError;
+    std::filesystem::create_directories(std::filesystem::path(GetProfilesDir()), createError);
+    std::error_code error;
+    if (std::filesystem::is_directory(std::filesystem::path(GetProfilesDir()), error)) {
+        return true;
+    }
+    Log("WARNING: Could not create the profiles folder (error " + std::to_string(createError.value()) + ").");
+    return false;
 }
 
-static bool SaveConfigAtomically(const Config& config, const std::wstring& path) {
-    std::error_code dirError;
-    std::filesystem::create_directories(std::filesystem::path(path).parent_path(), dirError);
+// A profile file holds defaults for the sections it does not own, so it also lists the ones it does. Without the list, a
+// profile missing from profiles.toml would load those defaults over the shared settings.
+constexpr const char* kProfileSectionsKey = "profileSections";
 
-    // SaveConfigToTomlFile already writes through a temp file, keeps a .bak, and replaces `path` atomically.
-    return SaveConfigToTomlFile(config, path);
+static bool WriteProfileFile(const std::string& name, const ProfileSectionSelection& sections, const std::string& configToml) {
+    std::error_code dirError;
+    std::filesystem::create_directories(std::filesystem::path(GetProfilesDir()), dirError);
+
+    return WriteTomlFileSafely(GetProfilePath(name), [&](std::ostream& out) {
+        toml::table header;
+        header.insert(kProfileSectionsKey, ProfileSectionsToTomlArray(sections));
+        out << header << "\n" << configToml;
+        return true;
+    });
+}
+
+static bool SaveProfileFile(const std::string& name, const ProfileSectionSelection& sections, const Config& config) {
+    std::string configToml;
+    return SerializeConfigToTomlString(config, configToml) && WriteProfileFile(name, sections, configToml);
+}
+
+static bool ReadProfileFile(const std::string& name, std::string& outSource, toml::table& outTable) {
+    std::ifstream in(std::filesystem::path(GetProfilePath(name)), std::ios::binary);
+    if (!in.is_open()) {
+        return false;
+    }
+    std::ostringstream buffer;
+    buffer << in.rdbuf();
+    outSource = buffer.str();
+
+    std::string error;
+    return ParseTomlSource(outSource, outTable, error);
 }
 
 static bool WriteTomlTableAtomically(const toml::table& tbl, const std::wstring& path) {
@@ -203,7 +244,8 @@ static bool ProfileNameExistsLocked(const std::string& name, const std::string& 
 }
 
 static bool LoadProfileConfigFromPath(const std::wstring& path, Config& profileConfig) {
-    if (!std::filesystem::exists(std::filesystem::path(path))) {
+    std::error_code error;
+    if (!std::filesystem::exists(std::filesystem::path(path), error)) {
         return false;
     }
     if (!LoadConfigFromTomlFile(path, profileConfig)) {
@@ -238,10 +280,7 @@ static std::vector<std::string> ListProfilesOnDiskLocked() {
     return names;
 }
 
-static bool LoadProfilesConfigLocked() {
-    g_profilesConfig = ProfilesConfig();
-
-    ProfilesConfig loaded;
+static TomlFileLoadStatus ReadProfilesConfigFile(ProfilesConfig& loaded) {
     const auto parseProfilesConfig = [&loaded](const std::string& source, std::string& error) {
         toml::table tbl;
         if (!ParseTomlSource(source, tbl, error)) {
@@ -276,13 +315,18 @@ static bool LoadProfilesConfigLocked() {
     const TomlFileLoadStatus status = LoadTomlFileWithRecovery(GetProfilesConfigPath(), {}, parseProfilesConfig, &loadError);
     if (status != TomlFileLoadStatus::Loaded && status != TomlFileLoadStatus::Recovered) {
         if (status == TomlFileLoadStatus::Unrecoverable) {
-            Log("WARNING: profiles.toml could not be loaded (" + loadError + "); profile list will be rebuilt from the profiles folder.");
+            Log("WARNING: profiles.toml could not be loaded (" + loadError + ").");
         }
-        return false;
+        loaded = ProfilesConfig();
     }
+    return status;
+}
 
+static TomlFileLoadStatus LoadProfilesConfigLocked() {
+    ProfilesConfig loaded;
+    const TomlFileLoadStatus status = ReadProfilesConfigFile(loaded);
     g_profilesConfig = std::move(loaded);
-    return true;
+    return status;
 }
 
 static void BuildProfilesConfigToml(toml::table& tbl) {
@@ -297,7 +341,7 @@ static void BuildProfilesConfigToml(toml::table& tbl) {
         colorArr.push_back(pm.color[1]);
         colorArr.push_back(pm.color[2]);
         pt.insert("color", colorArr);
-        pt.insert("sections", ProfileSectionsToTomlArray(pm.sections));
+        pt.insert("sections", ProfileSectionsToTomlArray(pm.sectionsGuessed ? pm.sectionsOnDisk : pm.sections));
         profilesArr.push_back(pt);
     }
     tbl.insert("profile", profilesArr);
@@ -310,7 +354,7 @@ static bool SaveProfilesConfigLocked() {
 }
 
 static bool ProfilesConfigMatchesLocked(const std::vector<ProfileMetadata>& profiles, const std::string& activeProfile) {
-    if (!ProfileNamesEqual(g_profilesConfig.activeProfile, activeProfile)) {
+    if (g_profilesConfig.activeProfile != activeProfile) {
         return false;
     }
     if (g_profilesConfig.profiles.size() != profiles.size()) {
@@ -327,13 +371,62 @@ static bool ProfilesConfigMatchesLocked(const std::vector<ProfileMetadata>& prof
         if (!ProfileSectionsEqual(g_profilesConfig.profiles[i].sections, profiles[i].sections)) {
             return false;
         }
+        if (g_profilesConfig.profiles[i].sectionsGuessed != profiles[i].sectionsGuessed ||
+            !ProfileSectionsEqual(g_profilesConfig.profiles[i].sectionsOnDisk, profiles[i].sectionsOnDisk)) {
+            return false;
+        }
     }
 
     return true;
 }
 
-static bool SyncProfilesConfigWithDiskLocked(bool seedFromCurrentConfigIfEmpty) {
-    EnsureProfilesDirExists();
+// Another game instance may have rewritten profiles.toml. Takes over its list before a profile operation saves ours, so
+// its profiles, colors and sections are kept.
+static void MergeProfilesFromDiskLocked() {
+    ProfilesConfig onDisk;
+    if (ReadProfilesConfigFile(onDisk) != TomlFileLoadStatus::Loaded) {
+        return;
+    }
+
+    for (auto& pm : onDisk.profiles) {
+        std::string source;
+        toml::table tbl;
+        if (ReadProfileFile(pm.name, source, tbl) && tbl[kProfileSectionsKey].is_array()) {
+            pm.sections = ProfileSectionsFromToml(tbl.get(kProfileSectionsKey));
+        }
+    }
+
+    for (const auto& known : g_profilesConfig.profiles) {
+        const bool active = ProfileNamesEqual(known.name, g_profilesConfig.activeProfile);
+        const auto it = std::find_if(onDisk.profiles.begin(), onDisk.profiles.end(),
+                                     [&](const ProfileMetadata& pm) { return ProfileNamesEqual(pm.name, known.name); });
+        std::error_code existsError;
+        if (it == onDisk.profiles.end()) {
+            if (active || std::filesystem::exists(std::filesystem::path(GetProfilePath(known.name)), existsError)) {
+                onDisk.profiles.push_back(known);
+            }
+        } else if (active) {
+            // g_config and g_sharedConfig are already split by these sections.
+            it->name = known.name;
+            if (known.sectionsGuessed && !ProfileSectionsEqual(it->sections, known.sections)) {
+                it->sectionsGuessed = true;
+                it->sectionsOnDisk = it->sections;
+            }
+            it->sections = known.sections;
+        }
+    }
+
+    if (!ProfilesConfigMatchesLocked(onDisk.profiles, g_profilesConfig.activeProfile)) {
+        g_profilesConfig.profiles = std::move(onDisk.profiles);
+    }
+}
+
+static bool SyncProfilesConfigWithDiskLocked(bool seedFromCurrentConfigIfEmpty, bool metadataReadable) {
+    if (!EnsureProfilesDirExists()) {
+        // An untracked profile sends every edit to config.toml.
+        g_profilesConfig.profiles.clear();
+        return false;
+    }
 
     std::vector<std::string> profileNames = ListProfilesOnDiskLocked();
     if (profileNames.empty() && seedFromCurrentConfigIfEmpty) {
@@ -341,8 +434,10 @@ static bool SyncProfilesConfigWithDiskLocked(bool seedFromCurrentConfigIfEmpty) 
         defaultProfile = Config{};
         ApplyProfileFields(g_config, defaultProfile);
         defaultProfile.configVersion = g_config.configVersion;
-        if (!SaveConfigAtomically(defaultProfile, GetProfilePath(kDefaultProfileName))) {
+        MigrateConfigToCurrentVersion(defaultProfile);
+        if (!SaveProfileFile(kDefaultProfileName, ProfileSectionSelection{}, defaultProfile)) {
             Log("EnsureProfilesConfigReady: failed to seed default profile file");
+            g_profilesConfig.profiles.clear();
             return false;
         }
         profileNames.push_back(kDefaultProfileName);
@@ -358,21 +453,36 @@ static bool SyncProfilesConfigWithDiskLocked(bool seedFromCurrentConfigIfEmpty) 
     for (const auto& profileName : profileNames) {
         ProfileMetadata normalized;
         normalized.name = profileName;
+        normalized.sectionsGuessed = !metadataReadable;
         if (const ProfileMetadata* existing = FindProfileMetadataLockedConst(profileName)) {
             CopyColor(normalized.color, existing->color);
             normalized.sections = existing->sections;
         }
+
+        std::string source;
+        toml::table tbl;
+        if (ReadProfileFile(profileName, source, tbl)) {
+            if (tbl[kProfileSectionsKey].is_array()) {
+                normalized.sections = ProfileSectionsFromToml(tbl.get(kProfileSectionsKey));
+                normalized.sectionsGuessed = false;
+            } else if (normalized.sections != ProfileSectionSelection{}) {
+                // Saved by an older version, which kept the list only in profiles.toml.
+                WriteProfileFile(profileName, normalized.sections, source);
+            }
+        }
         normalizedProfiles.push_back(normalized);
     }
 
-    std::string resolvedActiveProfile = ResolveTrackedProfileNameLocked(g_profilesConfig.activeProfile);
-    if (resolvedActiveProfile.empty()) {
+    auto findOnDisk = [&](const std::string& name) {
         for (const auto& pm : normalizedProfiles) {
-            if (ProfileNamesEqual(pm.name, kDefaultProfileName)) {
-                resolvedActiveProfile = pm.name;
-                break;
-            }
+            if (ProfileNamesEqual(pm.name, name)) return pm.name;
         }
+        return std::string();
+    };
+    std::string resolvedActiveProfile = findOnDisk(g_profilesConfig.activeProfile);
+    if (resolvedActiveProfile.empty()) {
+        Log("The file of the active profile '" + g_profilesConfig.activeProfile + "' is missing, so another profile is used.");
+        resolvedActiveProfile = findOnDisk(kDefaultProfileName);
     }
     if (resolvedActiveProfile.empty()) {
         resolvedActiveProfile = normalizedProfiles.front().name;
@@ -381,7 +491,7 @@ static bool SyncProfilesConfigWithDiskLocked(bool seedFromCurrentConfigIfEmpty) 
     if (!ProfilesConfigMatchesLocked(normalizedProfiles, resolvedActiveProfile)) {
         g_profilesConfig.profiles = std::move(normalizedProfiles);
         g_profilesConfig.activeProfile = resolvedActiveProfile;
-        if (!SaveProfilesConfigLocked()) {
+        if (metadataReadable && !SaveProfilesConfigLocked()) {
             Log("EnsureProfilesConfigReady: failed to persist rebuilt profiles metadata");
         }
     }
@@ -389,11 +499,23 @@ static bool SyncProfilesConfigWithDiskLocked(bool seedFromCurrentConfigIfEmpty) 
     return true;
 }
 
-static bool SaveProfileSnapshotLocked(const std::string& name, const Config& configSnapshot) {
-    EnsureProfilesDirExists();
+static bool SaveProfileSnapshotLocked(const std::string& name, const ProfileSectionSelection& sections, const Config& configSnapshot) {
+    if (!EnsureProfilesDirExists()) {
+        return false;
+    }
+    if (s_activeProfileNotLoaded && ProfileNamesEqual(name, g_profilesConfig.activeProfile)) {
+        if (!KeepCopyOfUnloadedFile(GetProfilePath(name))) {
+            return false;
+        }
+        s_activeProfileNotLoaded = false;
+    }
     Config normalizedSnapshot = configSnapshot;
     normalizedSnapshot.configVersion = GetConfigVersion();
-    return SaveConfigAtomically(normalizedSnapshot, GetProfilePath(name));
+    if (const ProfileMetadata* tracked = FindProfileMetadataLockedConst(name); tracked && tracked->sectionsGuessed) {
+        // The next launch would trust a list in the file over the one in profiles.toml, so do not write a guess.
+        return SaveConfigToTomlFile(normalizedSnapshot, GetProfilePath(name));
+    }
+    return SaveProfileFile(name, sections, normalizedSnapshot);
 }
 
 } // namespace
@@ -463,10 +585,12 @@ void ApplyProfileFields(const Config& src, Config& dst, const ProfileSectionSele
         dst.allowCursorEscape = src.allowCursorEscape;
         dst.confineCursor = src.confineCursor;
         dst.mouseSensitivity = src.mouseSensitivity;
+        dst.mouseSensitivityExact = src.mouseSensitivityExact;
         dst.windowsMouseSpeed = src.windowsMouseSpeed;
         dst.useSystemKeyRepeat = src.useSystemKeyRepeat;
         dst.keyRepeatStartDelay = src.keyRepeatStartDelay;
         dst.keyRepeatDelay = src.keyRepeatDelay;
+        dst.keyRepeatLegacyAuto = src.keyRepeatLegacyAuto;
     }
     if (sections.captureWindow) {
         dst.autoBorderless = src.autoBorderless;
@@ -483,6 +607,7 @@ void ApplyProfileFields(const Config& src, Config& dst, const ProfileSectionSele
     if (sections.settings) {
         dst.debug = src.debug;
         dst.fpsLimit = src.fpsLimit;
+        dst.fpsLimitOnVulkan = src.fpsLimitOnVulkan;
         dst.fpsLimitSleepThreshold = src.fpsLimitSleepThreshold;
         dst.disableHookChaining = src.disableHookChaining;
     }
@@ -519,6 +644,8 @@ static void ApplyProfileSwitchRuntimeConfig(const Config& previousConfig) {
     }
 
     RequestDynamicGuiFontRefresh(true);
+    SetOverlayTextFontSize(g_config.eyezoom.textFontSize);
+    InvalidateRebindIndicatorTexture();
 
     ApplyKeyRepeatSettings();
 
@@ -566,23 +693,38 @@ void SaveProfile(const std::string& name) {
     ExtractProfileConfig(g_config, metadata.sections, profileConfig);
 
     std::lock_guard<std::mutex> lock(g_profilesMutex);
-    if (!SaveProfileSnapshotLocked(resolvedName, profileConfig)) {
+    if (!SaveProfileSnapshotLocked(resolvedName, metadata.sections, profileConfig)) {
         Log("SaveProfile: failed to write profile '" + resolvedName + "'");
     }
 }
 
 bool SaveProfileSnapshot(const std::string& name, const Config& configSnapshot) {
     std::lock_guard<std::mutex> lock(g_profilesMutex);
-    return SaveProfileSnapshotLocked(name, configSnapshot);
+    ProfileMetadata metadata;
+    (void)TryGetProfileMetadataLocked(name, metadata);
+    return SaveProfileSnapshotLocked(name, metadata.sections, configSnapshot);
 }
 
-bool SaveProfileSnapshotIfTracked(const std::string& name, const Config& configSnapshot) {
-    std::lock_guard<std::mutex> lock(g_profilesMutex);
-    const std::string trackedName = ResolveTrackedProfileNameLocked(name);
-    if (trackedName.empty()) {
+#ifdef TOOLSCREEN_GUI_INTEGRATION_TESTS
+std::unique_lock<std::mutex> LockProfilesForTest() { return std::unique_lock<std::mutex>(g_profilesMutex); }
+#endif
+
+bool SaveProfileSnapshotIfTracked(const std::string& name, const Config& configSnapshot, bool* outTracked, bool processExiting) {
+    std::unique_lock<std::mutex> lock(g_profilesMutex, std::defer_lock);
+    if (processExiting) {
+        // A save thread that Windows ended may still own the lock, and nothing else runs any more.
+        (void)lock.try_lock();
+    } else {
+        lock.lock();
+    }
+
+    ProfileMetadata metadata;
+    const bool tracked = TryGetProfileMetadataLocked(name, metadata);
+    if (outTracked) *outTracked = tracked;
+    if (!tracked) {
         return false;
     }
-    return SaveProfileSnapshotLocked(trackedName, configSnapshot);
+    return SaveProfileSnapshotLocked(metadata.name, metadata.sections, configSnapshot);
 }
 
 bool LoadProfile(const std::string& name) {
@@ -598,8 +740,19 @@ bool LoadProfile(const std::string& name) {
     }
 
     Config profileConfig;
-    if (!LoadProfileConfigFromPath(path, profileConfig)) {
+    const bool loaded = LoadProfileConfigFromPath(path, profileConfig);
+    {
+        std::lock_guard<std::mutex> lock(g_profilesMutex);
+        if (ProfileNamesEqual(metadata.name, g_profilesConfig.activeProfile)) {
+            s_activeProfileNotLoaded = !loaded;
+        }
+    }
+    if (!loaded) {
         Log("LoadProfile: failed to parse profile '" + name + "', using current config");
+        std::error_code error;
+        if (std::filesystem::exists(std::filesystem::path(path), error)) {
+            AddUnloadedFileNotice(path);
+        }
         return false;
     }
 
@@ -611,7 +764,8 @@ bool LoadProfile(const std::string& name) {
 
 bool LoadProfilesConfig() {
     std::lock_guard<std::mutex> lock(g_profilesMutex);
-    return LoadProfilesConfigLocked();
+    const TomlFileLoadStatus status = LoadProfilesConfigLocked();
+    return status == TomlFileLoadStatus::Loaded || status == TomlFileLoadStatus::Recovered;
 }
 
 void SaveProfilesConfig() {
@@ -623,11 +777,19 @@ void SaveProfilesConfig() {
 
 bool EnsureProfilesConfigReady() {
     std::lock_guard<std::mutex> lock(g_profilesMutex);
-    LoadProfilesConfigLocked();
-    return SyncProfilesConfigWithDiskLocked(true);
+    // A profiles.toml that exists but could not be read, such as one another program has locked, still holds the active
+    // profile and the colors. Rebuild the list in memory only.
+    const bool readable = LoadProfilesConfigLocked() != TomlFileLoadStatus::Unrecoverable;
+    return SyncProfilesConfigWithDiskLocked(true, readable);
 }
 
 void SwitchProfile(const std::string& newProfileName) {
+    // A save that is still writing would put its older snapshot over the profile saved below.
+    if (!WaitForConfigSaveIdle(3000)) {
+        Log("SwitchProfile: a config save is still running, not switching to '" + newProfileName + "'");
+        return;
+    }
+
     const Config previousConfig = g_config;
     Config oldProfileConfig;
     Config newProfileConfig;
@@ -641,6 +803,7 @@ void SwitchProfile(const std::string& newProfileName) {
 
     {
         std::lock_guard<std::mutex> lock(g_profilesMutex);
+        MergeProfilesFromDiskLocked();
         resolvedNewProfileName = ResolveTrackedProfileNameLocked(newProfileName);
         if (resolvedNewProfileName.empty()) {
             resolvedNewProfileName = newProfileName;
@@ -665,11 +828,15 @@ void SwitchProfile(const std::string& newProfileName) {
             ExtractProfileConfig(g_config, previousProfileMetadata.sections, oldProfileConfig);
         }
 
-        if (!previousProfileName.empty() && !SaveProfileSnapshotLocked(previousProfileName, oldProfileConfig)) {
+        // Without edits there is nothing to put in the place of a file that could not be loaded.
+        const bool leaveFileAlone = s_activeProfileNotLoaded && !pendingConfigSave;
+        if (!previousProfileName.empty() && !leaveFileAlone &&
+            !SaveProfileSnapshotLocked(previousProfileName, previousProfileMetadata.sections, oldProfileConfig)) {
             failedToSavePreviousProfile = true;
         }
 
         g_profilesConfig.activeProfile = resolvedNewProfileName;
+        s_activeProfileNotLoaded = false;
         if (!SaveProfilesConfigLocked()) {
             failedToSaveProfilesMetadata = true;
         }
@@ -713,6 +880,34 @@ void SwitchProfile(const std::string& newProfileName) {
         g_hasTexturesToDelete.store(true, std::memory_order_release);
     }
 
+    CancelAllImageLoads();
+
+    // Something that has another picture in this profile must not keep the old one if the new one cannot be loaded. An entry
+    // without a picture removes it.
+    {
+        std::lock_guard<std::mutex> lock(g_decodedImagesMutex);
+        const auto removePicture = [](DecodedImageData::Type type, const std::string& id) {
+            DecodedImageData removed;
+            removed.type = type;
+            removed.id = id;
+            g_decodedImagesQueue.push_back(std::move(removed));
+        };
+        for (const auto& mode : g_config.modes) {
+            for (const auto& previousMode : previousConfig.modes) {
+                if (previousMode.id == mode.id && previousMode.background.image != mode.background.image) {
+                    removePicture(DecodedImageData::Type::Background, mode.id);
+                }
+            }
+        }
+        for (const auto& image : g_config.images) {
+            for (const auto& previousImage : previousConfig.images) {
+                if (previousImage.name == image.name && previousImage.path != image.path) {
+                    removePicture(DecodedImageData::Type::UserImage, image.name);
+                }
+            }
+        }
+    }
+
     g_allImagesLoaded = false;
     g_pendingImageLoad = true;
 
@@ -725,10 +920,18 @@ void SwitchProfile(const std::string& newProfileName) {
         g_currentModeId = g_config.defaultMode;
         PublishCurrentModeIdBuffer(g_config.defaultMode);
     }
+    ClearTempSensitivityOverride();
+
+    // This path skips SwitchToMode, so the game has to be told about the new mode's size here.
+    if (const auto snapshot = GetConfigSnapshot()) {
+        if (const ModeConfig* mode = GetModeFromSnapshotOrFallback(*snapshot, g_config.defaultMode)) {
+            RequestWindowClientResize(g_minecraftHwnd.load(std::memory_order_relaxed), mode->width, mode->height, "profile_switch");
+        }
+    }
 
     WriteCurrentModeToFile(g_config.defaultMode);
     ApplyProfileSwitchRuntimeConfig(previousConfig);
-    g_configIsDirty.store(pendingConfigSave, std::memory_order_release);
+    if (pendingConfigSave) { g_configIsDirty.store(true, std::memory_order_release); }
 }
 
 bool CreateNewProfile(const std::string& name) {
@@ -738,8 +941,9 @@ bool CreateNewProfile(const std::string& name) {
     ExtractProfileConfig(g_config, ProfileSectionSelection{}, profileConfig);
 
     std::lock_guard<std::mutex> lock(g_profilesMutex);
+    MergeProfilesFromDiskLocked();
     if (ProfileNameExistsLocked(name)) return false;
-    if (!SaveProfileSnapshotLocked(name, profileConfig)) return false;
+    if (!SaveProfileSnapshotLocked(name, ProfileSectionSelection{}, profileConfig)) return false;
 
     ProfileMetadata pm;
     pm.name = name;
@@ -758,6 +962,7 @@ bool DuplicateProfile(const std::string& srcName, const std::string& dstName) {
     if (!IsValidProfileName(dstName)) return false;
 
     std::lock_guard<std::mutex> lock(g_profilesMutex);
+    MergeProfilesFromDiskLocked();
     if (ProfileNameExistsLocked(dstName)) return false;
 
     const std::string resolvedSourceName = ResolveTrackedProfileNameLocked(srcName);
@@ -769,7 +974,7 @@ bool DuplicateProfile(const std::string& srcName, const std::string& dstName) {
     if (ProfileNamesEqual(trackedSourceName, g_profilesConfig.activeProfile)) {
         Config activeSnapshot;
         ExtractProfileConfig(g_config, sourceMetadata.sections, activeSnapshot);
-        if (!SaveProfileSnapshotLocked(trackedSourceName, activeSnapshot)) {
+        if (!SaveProfileSnapshotLocked(trackedSourceName, sourceMetadata.sections, activeSnapshot)) {
             return false;
         }
     }
@@ -780,16 +985,14 @@ bool DuplicateProfile(const std::string& srcName, const std::string& dstName) {
         return false;
     }
 
-    if (!SaveProfileSnapshotLocked(dstName, sourceConfig)) {
+    ProfileMetadata pm;
+    pm.name = dstName;
+    CopyColor(pm.color, sourceMetadata.color);
+    pm.sections = sourceMetadata.sectionsGuessed ? sourceMetadata.sectionsOnDisk : sourceMetadata.sections;
+    if (!SaveProfileSnapshotLocked(dstName, pm.sections, sourceConfig)) {
         return false;
     }
 
-    ProfileMetadata pm;
-    pm.name = dstName;
-    if (const ProfileMetadata* existing = FindProfileMetadataLockedConst(trackedSourceName)) {
-        CopyColor(pm.color, existing->color);
-        pm.sections = existing->sections;
-    }
     g_profilesConfig.profiles.push_back(pm);
     if (!SaveProfilesConfigLocked()) {
         g_profilesConfig.profiles.pop_back();
@@ -803,6 +1006,7 @@ bool DuplicateProfile(const std::string& srcName, const std::string& dstName) {
 
 void DeleteProfile(const std::string& name) {
     std::lock_guard<std::mutex> lock(g_profilesMutex);
+    MergeProfilesFromDiskLocked();
     const std::string trackedName = ResolveTrackedProfileNameLocked(name);
     if (trackedName.empty()) return;
     if (g_profilesConfig.profiles.size() <= 1) return;
@@ -840,6 +1044,7 @@ bool UpdateProfileMetadata(const std::string& currentName, const std::string& ne
     if (!IsValidProfileName(newName)) return false;
 
     std::lock_guard<std::mutex> lock(g_profilesMutex);
+    MergeProfilesFromDiskLocked();
     ProfileMetadata* existing = FindProfileMetadataLocked(currentName);
     if (!existing) return false;
     if (ProfileNameExistsLocked(newName, existing->name)) return false;
@@ -866,6 +1071,9 @@ bool UpdateProfileMetadata(const std::string& currentName, const std::string& ne
     existing->name = newName;
     CopyColor(existing->color, color);
     existing->sections = sections;
+    if (sectionsChanged) {
+        existing->sectionsGuessed = false;
+    }
     if (wasActive) {
         g_profilesConfig.activeProfile = newName;
     }
@@ -883,21 +1091,11 @@ bool UpdateProfileMetadata(const std::string& currentName, const std::string& ne
         return false;
     }
 
-    if (wasActive && sectionsChanged && !SaveProfileSnapshotLocked(newName, updatedProfileSnapshot)) {
-        if (renameRequested) {
-            RenamePathReplacingExisting(GetProfilePath(newName), GetProfilePath(previousMetadata.name));
-        }
-        *existing = previousMetadata;
-        g_profilesConfig.activeProfile = previousActiveProfile;
-        SaveProfilesConfigLocked();
-        return false;
-    }
-
+    const std::wstring oldBackup = GetTomlBackupPath(GetProfilePath(previousMetadata.name));
+    const std::wstring newBackup = GetTomlBackupPath(GetProfilePath(newName));
     if (renameRequested) {
         // Keep the profile's backup with it. A stale .bak left under the old name could otherwise be restored into
-        // an unrelated profile created later with that name.
-        const std::wstring oldBackup = GetTomlBackupPath(GetProfilePath(previousMetadata.name));
-        const std::wstring newBackup = GetTomlBackupPath(GetProfilePath(newName));
+        // an unrelated profile created later with that name. Move it before the save below, which writes a newer one.
         std::error_code backupError;
         if (!std::filesystem::exists(std::filesystem::path(oldBackup), backupError)) {
             std::filesystem::remove(std::filesystem::path(newBackup), backupError);
@@ -905,6 +1103,17 @@ bool UpdateProfileMetadata(const std::string& currentName, const std::string& ne
             std::filesystem::remove(std::filesystem::path(oldBackup), backupError);
             std::filesystem::remove(std::filesystem::path(newBackup), backupError);
         }
+    }
+
+    if (wasActive && sectionsChanged && !SaveProfileSnapshotLocked(newName, sections, updatedProfileSnapshot)) {
+        if (renameRequested) {
+            RenamePathReplacingExisting(newBackup, oldBackup);
+            RenamePathReplacingExisting(GetProfilePath(newName), GetProfilePath(previousMetadata.name));
+        }
+        *existing = previousMetadata;
+        g_profilesConfig.activeProfile = previousActiveProfile;
+        SaveProfilesConfigLocked();
+        return false;
     }
 
     if (wasActive && sectionsChanged) {
@@ -920,6 +1129,7 @@ bool RenameProfile(const std::string& oldName, const std::string& newName) {
     ProfileSectionSelection sections;
     {
         std::lock_guard<std::mutex> lock(g_profilesMutex);
+        MergeProfilesFromDiskLocked();
         const ProfileMetadata* existing = FindProfileMetadataLockedConst(oldName);
         if (!existing) return false;
         CopyColor(color, existing->color);
@@ -930,17 +1140,17 @@ bool RenameProfile(const std::string& oldName, const std::string& newName) {
 
 bool MigrateToProfiles() {
     std::lock_guard<std::mutex> lock(g_profilesMutex);
-    if (std::filesystem::exists(std::filesystem::path(GetProfilesDir()))) return false;
+    std::error_code error;
+    if (std::filesystem::exists(std::filesystem::path(GetProfilesDir()), error)) return false;
 
-    EnsureProfilesDirExists();
-    if (!std::filesystem::exists(std::filesystem::path(GetProfilesDir()))) {
+    if (!EnsureProfilesDirExists()) {
         Log("MigrateToProfiles: failed to create profiles directory");
         return false;
     }
 
     Config defaultProfile;
     ExtractProfileConfig(g_config, ProfileSectionSelection{}, defaultProfile);
-    if (!SaveProfileSnapshotLocked(kDefaultProfileName, defaultProfile)) {
+    if (!SaveProfileSnapshotLocked(kDefaultProfileName, ProfileSectionSelection{}, defaultProfile)) {
         Log("MigrateToProfiles: failed to save default profile");
         return false;
     }

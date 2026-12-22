@@ -140,6 +140,9 @@ bool LoadTranslation(const std::string& lang) {
         }
 
         g_translationJson = std::move(loadedTranslationJson);
+        // The GUI still draws the text pointers it got earlier in this frame, so keep the replaced texts until the next load.
+        static decltype(g_translationCache) previousTexts;
+        previousTexts = std::move(g_translationCache);
         g_translationCache.clear();
         g_translationGeneration.fetch_add(1, std::memory_order_release);
     } catch (const std::exception& e) {
@@ -147,6 +150,13 @@ bool LoadTranslation(const std::string& lang) {
         return false;
     }
     return true;
+}
+
+bool LoadTranslationOrEnglish(const std::string& lang) {
+    if (LoadTranslation(lang)) { return true; }
+    Log("Using English instead of the unsupported language '" + lang + "'.");
+    LoadTranslation(kPrimaryLocale);
+    return false;
 }
 
 uint64_t GetTranslationGeneration() {

@@ -41,6 +41,7 @@ std::array<unsigned char, 16> MakeAliveBytes(uint64_t pid, uint64_t heartbeatMs)
 using game_state_source::DeriveStateFromHermesJson;
 using game_state_source::DeriveStateFromStateOutputText;
 using game_state_source::EvaluateHermesAlive;
+using game_state_source::IsModernHermesLoadingScreen;
 using game_state_source::Select;
 
 void StateOutputNormalizesUnpaused() {
@@ -92,6 +93,15 @@ void HermesTitleWhenNoWorld() {
 void HermesLoadingScreenGenerating() {
     CheckOptEq(DeriveStateFromHermesJson(R"({"world":{},"screen":{"class":"net.minecraft.class_3928"}})"),
                std::string("generating"), "loading screen");
+}
+
+void HermesModernLoadingScreen() {
+    const std::string modern = R"({"world":{},"screen":{"class":"net.minecraft.client.gui.screens.LevelLoadingScreen"}})";
+    CheckTrue(IsModernHermesLoadingScreen(modern), "26.1+ loading screen");
+    CheckOptEq(DeriveStateFromHermesJson(modern), std::string("inworld,cursor_free"), "26.1+ loading screen keeps its state");
+    CheckTrue(!IsModernHermesLoadingScreen(R"({"world":{},"screen":{"class":"net.minecraft.class_3928"}})"), "older loading screen");
+    CheckTrue(!IsModernHermesLoadingScreen(R"({"world":{},"screen":null})"), "no screen");
+    CheckTrue(!IsModernHermesLoadingScreen("{not json"), "invalid json");
 }
 
 void HermesSeedQueueWall() {
@@ -153,6 +163,18 @@ struct TestCase {
     std::function<void()> run;
 };
 
+void StateFileFromThisRun() {
+    using game_state_source::IsStateFileFromThisRun;
+    constexpr uint64_t kSecond = 10'000'000;
+    constexpr uint64_t kStart = 1000 * kSecond;
+    uint64_t oldTime = 0;
+    CheckTrue(IsStateFileFromThisRun(kStart + kSecond, kStart, oldTime), "written after the start");
+    CheckTrue(IsStateFileFromThisRun(kStart - kSecond, kStart, oldTime), "rounded down on a FAT drive");
+    CheckTrue(!IsStateFileFromThisRun(kStart - 60 * kSecond, kStart, oldTime), "left over from an earlier run");
+    CheckTrue(!IsStateFileFromThisRun(kStart - 60 * kSecond, kStart, oldTime), "still left over");
+    CheckTrue(IsStateFileFromThisRun(kStart - 50 * kSecond, kStart, oldTime), "rewritten on a drive with a slow clock");
+}
+
 const std::vector<TestCase>& Registry() {
     static const std::vector<TestCase> cases = {
         {"stateoutput_normalizes_unpaused", &StateOutputNormalizesUnpaused},
@@ -165,6 +187,7 @@ const std::vector<TestCase>& Registry() {
         {"hermes_inworld_free_when_screen", &HermesInworldFreeWhenScreen},
         {"hermes_title_when_no_world", &HermesTitleWhenNoWorld},
         {"hermes_loading_screen_generating", &HermesLoadingScreenGenerating},
+        {"hermes_modern_loading_screen", &HermesModernLoadingScreen},
         {"hermes_seedqueue_wall", &HermesSeedQueueWall},
         {"hermes_invalid_json_nullopt", &HermesInvalidJsonNullopt},
         {"select_prefers_hermes", &SelectPrefersHermes},
@@ -176,6 +199,7 @@ const std::vector<TestCase>& Registry() {
         {"alive_future_skew_within_threshold_true", &AliveFutureSkewWithinThresholdTrue},
         {"alive_corrupt_heartbeat_false", &AliveCorruptHeartbeatFalse},
         {"alive_negative_current_time_false", &AliveNegativeCurrentTimeFalse},
+        {"state_file_from_this_run", &StateFileFromThisRun},
     };
     return cases;
 }

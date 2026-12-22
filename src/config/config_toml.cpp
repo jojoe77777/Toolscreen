@@ -373,6 +373,8 @@ void ModeConfigFromTomlInternal(const toml::table& tbl, ModeConfig& cfg, const s
     cfg.bounceIntensity = GetOr(transitionSrc, "bounceIntensity", ConfigDefaults::MODE_BOUNCE_INTENSITY);
     cfg.bounceDurationMs = GetOr(transitionSrc, "bounceDurationMs", ConfigDefaults::MODE_BOUNCE_DURATION_MS);
     cfg.relativeStretching = GetOr(transitionSrc, "relativeStretching", ConfigDefaults::MODE_RELATIVE_STRETCHING);
+    cfg.mirrorsIgnoreStretching = GetOr(transitionSrc, "mirrorsIgnoreStretching", cfg.relativeStretching);
+    cfg.oldMirrorTransitions = GetOr(transitionSrc, "oldMirrorTransitions", cfg.gameTransition == GameTransitionType::Bounce);
     cfg.skipAnimateX = GetOr(transitionSrc, "skipAnimateX", false);
     cfg.skipAnimateY = GetOr(transitionSrc, "skipAnimateY", false);
 
@@ -383,6 +385,10 @@ void ModeConfigFromTomlInternal(const toml::table& tbl, ModeConfig& cfg, const s
     cfg.separateXYSensitivity = GetOr(tbl, "separateXYSensitivity", ConfigDefaults::MODE_SEPARATE_XY_SENSITIVITY);
     cfg.modeSensitivityX = GetOr(tbl, "modeSensitivityX", ConfigDefaults::MODE_SENSITIVITY_X);
     cfg.modeSensitivityY = GetOr(tbl, "modeSensitivityY", ConfigDefaults::MODE_SENSITIVITY_Y);
+    // 1.0 is never scaled, so only other values saved by older versions need the old rounding.
+    cfg.modeSensitivityExact = GetOr(tbl, "modeSensitivityExact", cfg.modeSensitivity == 1.0f);
+    cfg.modeSensitivityXExact = GetOr(tbl, "modeSensitivityXExact", cfg.modeSensitivityX == 1.0f);
+    cfg.modeSensitivityYExact = GetOr(tbl, "modeSensitivityYExact", cfg.modeSensitivityY == 1.0f);
 
     cfg.slideMirrorsIn = GetOr(transitionSrc, "slideMirrorsIn", false);
 }
@@ -489,7 +495,8 @@ Color ColorFromTomlArray(const toml::array* arr, Color defaultColor = { 0.0f, 0.
             return fallback01;
         }
 
-        if (auto vInt = (*arr)[idx].value<int64_t>()) {
+        // value<int64_t>() would also accept the float 1.0 and read it as 1 of 255.
+        if (auto vInt = (*arr)[idx].value_exact<int64_t>()) {
             return static_cast<float>(*vInt) / 255.0f;
         }
 
@@ -554,6 +561,14 @@ bool IsValidAppearanceCustomColorKey(const std::string& key) {
         "ResizeGripHovered",
         "ResizeGripActive",
         "TableHeaderBg",
+        "InputTextCursor",
+        "TabDimmed",
+        "TabDimmedSelected",
+        "TextLink",
+        "TableBorderStrong",
+        "TableBorderLight",
+        "TableRowBgAlt",
+        "NavCursor",
     };
 
     return validKeys.find(key) != validKeys.end();
@@ -695,6 +710,7 @@ void BackgroundConfigToToml(const BackgroundConfig& cfg, toml::table& out) {
     gradientCfg.gradientAnimationSpeed = cfg.gradientAnimationSpeed;
     gradientCfg.gradientColorFade = cfg.gradientColorFade;
     GradientConfigToToml(gradientCfg, out);
+    out.insert("gradientFromTop", cfg.gradientFromTop);
 }
 
 void BackgroundConfigFromToml(const toml::table& tbl, BackgroundConfig& cfg) {
@@ -718,6 +734,7 @@ void BackgroundConfigFromToml(const toml::table& tbl, BackgroundConfig& cfg) {
     cfg.gradientAnimation = gradientCfg.gradientAnimation;
     cfg.gradientAnimationSpeed = gradientCfg.gradientAnimationSpeed;
     cfg.gradientColorFade = gradientCfg.gradientColorFade;
+    cfg.gradientFromTop = GetOr(tbl, "gradientFromTop", cfg.selectedMode == "gradient");
 }
 
 
@@ -895,6 +912,7 @@ MirrorBorderShape StringToMirrorBorderShape(const std::string& str) {
 void MirrorBorderConfigToToml(const MirrorBorderConfig& cfg, toml::table& out) {
     out.insert("type", MirrorBorderTypeToString(cfg.type));
     out.insert("dynamicThickness", cfg.dynamicThickness);
+    out.insert("vulkanUnpadded", cfg.vulkanUnpadded);
     out.insert("staticShape", MirrorBorderShapeToString(cfg.staticShape));
     out.insert("staticColor", ColorToTomlArray(cfg.staticColor));
     out.insert("staticThickness", cfg.staticThickness);
@@ -908,6 +926,7 @@ void MirrorBorderConfigToToml(const MirrorBorderConfig& cfg, toml::table& out) {
 void MirrorBorderConfigFromToml(const toml::table& tbl, MirrorBorderConfig& cfg) {
     cfg.type = StringToMirrorBorderType(GetStringOr(tbl, "type", ConfigDefaults::MIRROR_BORDER_TYPE));
     cfg.dynamicThickness = GetOr(tbl, "dynamicThickness", ConfigDefaults::MIRROR_BORDER_DYNAMIC_THICKNESS);
+    cfg.vulkanUnpadded = GetOr(tbl, "vulkanUnpadded", cfg.type == MirrorBorderType::Dynamic && cfg.dynamicThickness > 0);
     cfg.staticShape = StringToMirrorBorderShape(GetStringOr(tbl, "staticShape", ConfigDefaults::MIRROR_BORDER_STATIC_SHAPE));
     cfg.staticColor = ColorFromTomlArray(GetArray(tbl, "staticColor"), { 1.0f, 1.0f, 1.0f });
     cfg.staticThickness = GetOr(tbl, "staticThickness", ConfigDefaults::MIRROR_BORDER_STATIC_THICKNESS);
@@ -922,6 +941,7 @@ void MirrorConfigToToml(const MirrorConfig& cfg, toml::table& out) {
     out.insert("name", cfg.name);
     out.insert("captureWidth", ClampMirrorCaptureDimension(cfg.captureWidth));
     out.insert("captureHeight", ClampMirrorCaptureDimension(cfg.captureHeight));
+    out.insert("clampCaptureToFrame", cfg.clampCaptureToFrame);
 
     toml::array inputArr;
     for (const auto& input : cfg.input) {
@@ -939,6 +959,7 @@ void MirrorConfigToToml(const MirrorConfig& cfg, toml::table& out) {
     MirrorColorsToToml(cfg.colors, colorsTbl);
     out.insert("colors", colorsTbl);
 
+    out.insert("hideWhenOutputTransparent", cfg.hideWhenOutputTransparent);
     out.insert("colorSensitivity", std::round(cfg.colorSensitivity * 1000.0f) / 1000.0f);
 
     toml::table borderTbl;
@@ -963,6 +984,7 @@ void MirrorConfigFromToml(const toml::table& tbl, MirrorConfig& cfg) {
     cfg.name = GetStringOr(tbl, "name", "");
     cfg.captureWidth = ClampMirrorCaptureDimension(GetOr(tbl, "captureWidth", ConfigDefaults::MIRROR_CAPTURE_WIDTH));
     cfg.captureHeight = ClampMirrorCaptureDimension(GetOr(tbl, "captureHeight", ConfigDefaults::MIRROR_CAPTURE_HEIGHT));
+    cfg.clampCaptureToFrame = GetOr(tbl, "clampCaptureToFrame", true);
 
     cfg.input.clear();
     if (auto arr = GetArray(tbl, "input")) {
@@ -979,6 +1001,8 @@ void MirrorConfigFromToml(const toml::table& tbl, MirrorConfig& cfg) {
 
     if (auto t = GetTable(tbl, "colors")) { MirrorColorsFromToml(*t, cfg.colors); }
 
+    // Older versions drew nothing at all for an output alpha this low.
+    cfg.hideWhenOutputTransparent = GetOr(tbl, "hideWhenOutputTransparent", cfg.colors.output.a <= 0.001f);
     cfg.colorSensitivity = GetOr(tbl, "colorSensitivity", ConfigDefaults::MIRROR_COLOR_SENSITIVITY);
 
     if (auto t = GetTable(tbl, "border")) {
@@ -986,6 +1010,7 @@ void MirrorConfigFromToml(const toml::table& tbl, MirrorConfig& cfg) {
     } else {
         cfg.border.type = MirrorBorderType::Dynamic;
         cfg.border.dynamicThickness = GetOr(tbl, "borderThickness", ConfigDefaults::MIRROR_BORDER_DYNAMIC_THICKNESS);
+        cfg.border.vulkanUnpadded = cfg.border.dynamicThickness > 0;
     }
 
     cfg.fps = GetOr(tbl, "fps", ConfigDefaults::MIRROR_FPS);
@@ -1106,6 +1131,8 @@ void BorderConfigToToml(const BorderConfig& cfg, toml::table& out) {
     out.insert("color", ColorToTomlArray(cfg.color));
     out.insert("width", cfg.width);
     out.insert("radius", cfg.radius);
+    out.insert("vulkanOldPlacement", cfg.vulkanOldPlacement);
+    out.insert("openGlOldCorners", cfg.openGlOldCorners);
 }
 
 void BorderConfigFromToml(const toml::table& tbl, BorderConfig& cfg) {
@@ -1113,17 +1140,21 @@ void BorderConfigFromToml(const toml::table& tbl, BorderConfig& cfg) {
     cfg.color = ColorFromTomlArray(GetArray(tbl, "color"), { 1.0f, 1.0f, 1.0f });
     cfg.width = GetOr(tbl, "width", ConfigDefaults::BORDER_WIDTH);
     cfg.radius = GetOr(tbl, "radius", ConfigDefaults::BORDER_RADIUS);
+    cfg.vulkanOldPlacement = GetOr(tbl, "vulkanOldPlacement", cfg.enabled && cfg.width > 0);
+    cfg.openGlOldCorners = GetOr(tbl, "openGlOldCorners", cfg.enabled && cfg.width > 0 && cfg.radius > 0);
 }
 
 void ColorKeyConfigToToml(const ColorKeyConfig& cfg, toml::table& out) {
     out.is_inline(true);
     out.insert("color", ColorToTomlArray(cfg.color));
     out.insert("sensitivity", cfg.sensitivity);
+    out.insert("vulkanEncoded", cfg.vulkanEncoded);
 }
 
 void ColorKeyConfigFromToml(const toml::table& tbl, ColorKeyConfig& cfg) {
     cfg.color = ColorFromTomlArray(GetArray(tbl, "color"), { 0.0f, 0.0f, 0.0f });
     cfg.sensitivity = GetOr(tbl, "sensitivity", ConfigDefaults::COLOR_KEY_SENSITIVITY);
+    cfg.vulkanEncoded = GetOr(tbl, "vulkanEncoded", true);
 }
 
 void ImageConfigToToml(const ImageConfig& cfg, toml::table& out) {
@@ -1243,8 +1274,10 @@ void WindowOverlayConfigToToml(const WindowOverlayConfig& cfg, toml::table& out)
     out.insert("pixelatedScaling", cfg.pixelatedScaling);
     out.insert("onlyOnMyScreen", cfg.onlyOnMyScreen);
     out.insert("fps", cfg.fps);
+    out.insert("fpsExact", cfg.fpsExact);
     out.insert("searchInterval", cfg.searchInterval);
     out.insert("captureMethod", cfg.captureMethod);
+    out.insert("captureWindowFrame", cfg.captureWindowFrame);
     out.insert("forceUpdate", cfg.forceUpdate);
     out.insert("enableInteraction", cfg.enableInteraction);
 
@@ -1292,6 +1325,7 @@ void WindowOverlayConfigFromToml(const toml::table& tbl, WindowOverlayConfig& cf
     cfg.pixelatedScaling = GetOr(tbl, "pixelatedScaling", ConfigDefaults::IMAGE_PIXELATED_SCALING);
     cfg.onlyOnMyScreen = GetOr(tbl, "onlyOnMyScreen", ConfigDefaults::IMAGE_ONLY_ON_MY_SCREEN);
     cfg.fps = GetOr(tbl, "fps", ConfigDefaults::WINDOW_OVERLAY_FPS);
+    cfg.fpsExact = GetOr(tbl, "fpsExact", false);
     cfg.searchInterval = GetOr(tbl, "searchInterval", ConfigDefaults::WINDOW_OVERLAY_SEARCH_INTERVAL);
     cfg.captureMethod = GetStringOr(tbl, "captureMethod", ConfigDefaults::WINDOW_OVERLAY_CAPTURE_METHOD);
     cfg.forceUpdate = GetOr(tbl, "forceUpdate", ConfigDefaults::WINDOW_OVERLAY_FORCE_UPDATE);
@@ -1301,6 +1335,9 @@ void WindowOverlayConfigFromToml(const toml::table& tbl, WindowOverlayConfig& cf
         cfg.captureMethod == "PrintWindow_Default") {
         cfg.captureMethod = "Windows 10+";
     }
+
+    // Older versions captured the title bar too, so an overlay saved by them may be sized or cropped around it.
+    cfg.captureWindowFrame = GetOr(tbl, "captureWindowFrame", cfg.captureMethod != "BitBlt");
 
     if (auto t = GetTable(tbl, "border")) { BorderConfigFromToml(*t, cfg.border); }
 }
@@ -1492,6 +1529,8 @@ void ModeConfigToToml(const ModeConfig& cfg, toml::table& out) {
     transitionTbl.insert("bounceIntensity", cfg.bounceIntensity);
     transitionTbl.insert("bounceDurationMs", cfg.bounceDurationMs);
     transitionTbl.insert("relativeStretching", cfg.relativeStretching);
+    transitionTbl.insert("mirrorsIgnoreStretching", cfg.mirrorsIgnoreStretching);
+    transitionTbl.insert("oldMirrorTransitions", cfg.oldMirrorTransitions);
     transitionTbl.insert("skipAnimateX", cfg.skipAnimateX);
     transitionTbl.insert("skipAnimateY", cfg.skipAnimateY);
     transitionTbl.insert("slideMirrorsIn", cfg.slideMirrorsIn);
@@ -1506,6 +1545,9 @@ void ModeConfigToToml(const ModeConfig& cfg, toml::table& out) {
     out.insert("separateXYSensitivity", cfg.separateXYSensitivity);
     out.insert("modeSensitivityX", cfg.modeSensitivityX);
     out.insert("modeSensitivityY", cfg.modeSensitivityY);
+    out.insert("modeSensitivityExact", cfg.modeSensitivityExact);
+    out.insert("modeSensitivityXExact", cfg.modeSensitivityXExact);
+    out.insert("modeSensitivityYExact", cfg.modeSensitivityYExact);
 
 }
 
@@ -1517,6 +1559,7 @@ void HotkeyConditionsToToml(const HotkeyConditions& cfg, toml::table& out) {
     toml::array gameStateArr;
     for (const auto& state : cfg.gameState) { gameStateArr.push_back(state); }
     out.insert("gameState", gameStateArr);
+    out.insert("ignoreStatesWithoutSource", cfg.ignoreStatesWithoutSource);
 
     toml::array exclusionsArr;
     for (const auto& excl : cfg.exclusions) { exclusionsArr.push_back(static_cast<int64_t>(excl)); }
@@ -1530,6 +1573,11 @@ void HotkeyConditionsFromToml(const toml::table& tbl, HotkeyConditions& cfg) {
             if (auto val = elem.value<std::string>()) { cfg.gameState.push_back(*val); }
         }
     }
+    // The cursor states need no source, so a hotkey that uses only those behaves the same either way.
+    const bool needsSource = std::any_of(cfg.gameState.begin(), cfg.gameState.end(), [](const std::string& state) {
+        return state != "any,cursor_free" && state != "any,cursor_grabbed";
+    });
+    cfg.ignoreStatesWithoutSource = GetOr(tbl, "ignoreStatesWithoutSource", !needsSource);
 
     cfg.exclusions.clear();
     if (auto arr = GetArray(tbl, "exclusions")) {
@@ -1556,6 +1604,11 @@ void AltSecondaryModeFromToml(const toml::table& tbl, AltSecondaryMode& cfg) {
     cfg.mode = GetStringOr(tbl, "mode", "");
 }
 
+bool HotkeyConfig::HasMouseButtonAltMode() const {
+    return std::any_of(altSecondaryModes.begin(), altSecondaryModes.end(),
+                       [](const AltSecondaryMode& alt) { return !alt.keys.empty() && IsMouseButtonVk(alt.keys.back()); });
+}
+
 void HotkeyConfigToToml(const HotkeyConfig& cfg, toml::table& out) {
     toml::array keysArr;
     for (const auto& key : cfg.keys) { keysArr.push_back(static_cast<int64_t>(key)); }
@@ -1578,9 +1631,11 @@ void HotkeyConfigToToml(const HotkeyConfig& cfg, toml::table& out) {
 
     out.insert("debounce", cfg.debounce);
     out.insert("triggerOnRelease", cfg.triggerOnRelease);
+    out.insert("cancelReleaseOnAnyKey", cfg.cancelReleaseOnAnyKey);
     out.insert("triggerOnHold", cfg.triggerOnHold);
 
     out.insert("blockKeyFromGame", cfg.blockKeyFromGame);
+    out.insert("blockGrabbedMouseButton", cfg.blockGrabbedMouseButton);
     out.insert("allowExitToFullscreenRegardlessOfGameState", cfg.allowExitToFullscreenRegardlessOfGameState);
 }
 
@@ -1610,9 +1665,12 @@ void HotkeyConfigFromToml(const toml::table& tbl, HotkeyConfig& cfg) {
 
     cfg.debounce = GetOr(tbl, "debounce", ConfigDefaults::HOTKEY_DEBOUNCE);
     cfg.triggerOnRelease = GetOr(tbl, "triggerOnRelease", false);
+    cfg.cancelReleaseOnAnyKey = GetOr(tbl, "cancelReleaseOnAnyKey", !cfg.triggerOnRelease);
     cfg.triggerOnHold = GetOr(tbl, "triggerOnHold", false);
 
     cfg.blockKeyFromGame = GetOr(tbl, "blockKeyFromGame", false);
+    const bool hasMouseButton = cfg.HasMouseButtonAltMode() || (!cfg.keys.empty() && IsMouseButtonVk(cfg.keys.back()));
+    cfg.blockGrabbedMouseButton = GetOr(tbl, "blockGrabbedMouseButton", !hasMouseButton);
     cfg.allowExitToFullscreenRegardlessOfGameState = GetOr(tbl, "allowExitToFullscreenRegardlessOfGameState", false);
     // Note: currentSecondaryMode is now tracked separately via thread-safe
 }
@@ -1626,6 +1684,9 @@ void SensitivityHotkeyConfigToToml(const SensitivityHotkeyConfig& cfg, toml::tab
     out.insert("separateXY", cfg.separateXY);
     out.insert("sensitivityX", cfg.sensitivityX);
     out.insert("sensitivityY", cfg.sensitivityY);
+    out.insert("sensitivityExact", cfg.sensitivityExact);
+    out.insert("sensitivityXExact", cfg.sensitivityXExact);
+    out.insert("sensitivityYExact", cfg.sensitivityYExact);
 
     toml::table conditionsTbl;
     HotkeyConditionsToToml(cfg.conditions, conditionsTbl);
@@ -1647,6 +1708,9 @@ void SensitivityHotkeyConfigFromToml(const toml::table& tbl, SensitivityHotkeyCo
     cfg.separateXY = GetOr(tbl, "separateXY", false);
     cfg.sensitivityX = GetOr(tbl, "sensitivityX", 1.0f);
     cfg.sensitivityY = GetOr(tbl, "sensitivityY", 1.0f);
+    cfg.sensitivityExact = GetOr(tbl, "sensitivityExact", cfg.sensitivity == 1.0f);
+    cfg.sensitivityXExact = GetOr(tbl, "sensitivityXExact", cfg.sensitivityX == 1.0f);
+    cfg.sensitivityYExact = GetOr(tbl, "sensitivityYExact", cfg.sensitivityY == 1.0f);
 
     if (auto t = GetTable(tbl, "conditions")) { HotkeyConditionsFromToml(*t, cfg.conditions); }
 
@@ -1750,6 +1814,7 @@ void CursorTrailConfigToToml(const CursorTrailConfig& cfg, toml::table& out) {
     out.insert("onlyOnObs", cfg.onlyOnObs);
     out.insert("lifetimeMs", cfg.lifetimeMs);
     out.insert("stampSpacingPx", cfg.stampSpacingPx);
+    out.insert("carryStampSpacing", cfg.carryStampSpacing);
     out.insert("spriteSizePx", cfg.spriteSizePx);
     out.insert("tailSizeScale", cfg.tailSizeScale);
     out.insert("useVelocitySize", cfg.useVelocitySize);
@@ -1758,6 +1823,7 @@ void CursorTrailConfigToToml(const CursorTrailConfig& cfg, toml::table& out) {
     out.insert("useGradient", cfg.useGradient);
     out.insert("tailColor", ColorToTomlArray(cfg.tailColor));
     out.insert("opacity", cfg.opacity);
+    out.insert("linearFade", cfg.linearFade);
     out.insert("blendMode", cfg.blendMode);
     out.insert("spritePath", cfg.spritePath);
 }
@@ -1784,6 +1850,14 @@ void CursorTrailConfigFromToml(const toml::table& tbl, CursorTrailConfig& cfg) {
     cfg.opacity = std::clamp(GetOr(tbl, "opacity", ConfigDefaults::CURSOR_TRAIL_OPACITY), 0.0f, 1.0f);
     cfg.blendMode = GetStringOr(tbl, "blendMode", ConfigDefaults::CURSOR_TRAIL_BLEND_MODE);
     cfg.spritePath = GetStringOr(tbl, "spritePath", ConfigDefaults::CURSOR_TRAIL_SPRITE_PATH);
+
+    // Older versions saved every key above but not these two. A trail that was in use or tuned keeps its old look.
+    const bool defaultSpacing = cfg.stampSpacingPx == ConfigDefaults::CURSOR_TRAIL_STAMP_SPACING_PX;
+    const bool defaultLook = cfg.lifetimeMs == ConfigDefaults::CURSOR_TRAIL_LIFETIME_MS &&
+                             cfg.spriteSizePx == ConfigDefaults::CURSOR_TRAIL_SPRITE_SIZE_PX &&
+                             cfg.opacity == ConfigDefaults::CURSOR_TRAIL_OPACITY && cfg.spritePath == ConfigDefaults::CURSOR_TRAIL_SPRITE_PATH;
+    cfg.carryStampSpacing = GetOr(tbl, "carryStampSpacing", !cfg.enabled && defaultSpacing);
+    cfg.linearFade = GetOr(tbl, "linearFade", cfg.enabled || !defaultLook);
 }
 
 void EyeZoomConfigToToml(const EyeZoomConfig& cfg, toml::table& out) {
@@ -1812,6 +1886,7 @@ void EyeZoomConfigToToml(const EyeZoomConfig& cfg, toml::table& out) {
     out.insert("textColor", ColorToTomlArray(cfg.textColor));
     out.insert("textColorOpacity", cfg.textColorOpacity);
     out.insert("slideZoomIn", cfg.slideZoomIn);
+    out.insert("openGlAlwaysSlideZoomIn", cfg.openGlAlwaysSlideZoomIn);
     out.insert("slideMirrorsIn", cfg.slideMirrorsIn);
     out.insert("activeOverlayIndex", cfg.activeOverlayIndex);
 
@@ -1918,6 +1993,7 @@ void EyeZoomConfigFromToml(const toml::table& tbl, EyeZoomConfig& cfg) {
     cfg.textColor = ColorFromTomlArray(GetArray(tbl, "textColor"), { 1.0f, 1.0f, 1.0f });
     cfg.textColorOpacity = GetOr(tbl, "textColorOpacity", 1.0f);
     cfg.slideZoomIn = GetOr(tbl, "slideZoomIn", false);
+    cfg.openGlAlwaysSlideZoomIn = GetOr(tbl, "openGlAlwaysSlideZoomIn", !cfg.slideZoomIn);
     cfg.slideMirrorsIn = GetOr(tbl, "slideMirrorsIn", false);
     cfg.activeOverlayIndex = GetOr(tbl, "activeOverlayIndex", -1);
 
@@ -1954,6 +2030,9 @@ void KeyRebindToToml(const KeyRebind& cfg, toml::table& out) {
     if (cursorState != kKeyRebindCursorStateAny) {
         out.insert("cursorState", cursorState);
     }
+    out.insert("sourceCountsForHotkeys", cfg.sourceCountsForHotkeys);
+    out.insert("legacyPauseScanCode", cfg.legacyPauseScanCode);
+    out.insert("scrollsAgainOnRelease", cfg.scrollsAgainOnRelease);
     out.insert("triggerOutputDisabled", cfg.triggerOutputDisabled);
     out.insert("useCustomOutput", cfg.useCustomOutput);
     out.insert("baseOutputDisabled", cfg.baseOutputDisabled);
@@ -2047,6 +2126,25 @@ static bool TryParseUnicodeCodepointString(const std::string& in, uint32_t& outC
     return false;
 }
 
+static bool IsModifierVk(DWORD vk) {
+    switch (vk) {
+    case VK_SHIFT:
+    case VK_LSHIFT:
+    case VK_RSHIFT:
+    case VK_CONTROL:
+    case VK_LCONTROL:
+    case VK_RCONTROL:
+    case VK_MENU:
+    case VK_LMENU:
+    case VK_RMENU:
+    case VK_LWIN:
+    case VK_RWIN:
+        return true;
+    default:
+        return false;
+    }
+}
+
 void KeyRebindFromToml(const toml::table& tbl, KeyRebind& cfg) {
     cfg.fromKey = static_cast<DWORD>(GetOr<int64_t>(tbl, "fromKey", 0));
     cfg.toKey = static_cast<DWORD>(GetOr<int64_t>(tbl, "toKey", 0));
@@ -2096,6 +2194,14 @@ void KeyRebindFromToml(const toml::table& tbl, KeyRebind& cfg) {
     }
     cfg.shiftLayerOutputShifted =
         GetOr(tbl, "shiftLayerOutputShifted", ConfigDefaults::KEY_REBIND_SHIFT_LAYER_OUTPUT_SHIFTED);
+    cfg.sourceCountsForHotkeys = GetOr(tbl, "sourceCountsForHotkeys", !IsModifierVk(cfg.fromKey));
+    cfg.legacyPauseScanCode =
+        GetOr(tbl, "legacyPauseScanCode",
+              cfg.toKey == VK_PAUSE || cfg.customOutputVK == VK_PAUSE || cfg.shiftLayerOutputVK == VK_PAUSE);
+    cfg.scrollsAgainOnRelease =
+        GetOr(tbl, "scrollsAgainOnRelease",
+              IsKeyRebindMouseWheelPseudoVk(cfg.toKey) || IsKeyRebindMouseWheelPseudoVk(cfg.customOutputVK) ||
+                  IsKeyRebindMouseWheelPseudoVk(cfg.shiftLayerOutputVK));
 }
 
 void KeyRebindsConfigToToml(const KeyRebindsConfig& cfg, toml::table& out) {
@@ -2104,6 +2210,7 @@ void KeyRebindsConfigToToml(const KeyRebindsConfig& cfg, toml::table& out) {
     out.insert("allowSystemAltTab", cfg.allowSystemAltTab);
     out.insert("indicatorMode", cfg.indicatorMode);
     out.insert("indicatorPosition", cfg.indicatorPosition);
+    out.insert("indicatorTopLeftAtBottomRight", cfg.indicatorTopLeftAtBottomRight);
     if (!cfg.indicatorImageEnabled.empty()) out.insert("indicatorImageEnabled", cfg.indicatorImageEnabled);
     if (!cfg.indicatorImageDisabled.empty()) out.insert("indicatorImageDisabled", cfg.indicatorImageDisabled);
     out.insert("allowSystemAltF4", cfg.allowSystemAltF4);
@@ -2139,6 +2246,8 @@ void KeyRebindsConfigFromToml(const toml::table& tbl, KeyRebindsConfig& cfg) {
         cfg.indicatorMode = ConfigDefaults::KEY_REBINDS_INDICATOR_MODE;
     }
     cfg.indicatorPosition = GetOr(tbl, "indicatorPosition", ConfigDefaults::KEY_REBINDS_INDICATOR_POSITION);
+    cfg.indicatorTopLeftAtBottomRight =
+        GetOr(tbl, "indicatorTopLeftAtBottomRight", cfg.indicatorMode != 0 && cfg.indicatorPosition == 0);
     cfg.indicatorImageEnabled = GetStringOr(tbl, "indicatorImageEnabled", "");
     cfg.indicatorImageDisabled = GetStringOr(tbl, "indicatorImageDisabled", "");
     cfg.allowSystemAltF4 = GetOr(tbl, "allowSystemAltF4", ConfigDefaults::KEY_REBINDS_ALLOW_SYSTEM_ALT_F4);
@@ -2258,11 +2367,13 @@ void ConfigToToml(const Config& config, toml::table& out) {
     out.insert("fontPath", config.fontPath);
     out.insert("lang", config.lang);
     out.insert("fpsLimit", config.fpsLimit);
+    out.insert("fpsLimitOnVulkan", config.fpsLimitOnVulkan);
     out.insert("fpsLimitSleepThreshold", config.fpsLimitSleepThreshold);
     out.insert("mirrorMatchColorspace", MirrorGammaModeToString(config.mirrorGammaMode));
     out.insert("allowCursorEscape", config.allowCursorEscape);
     out.insert("confineCursor", config.confineCursor);
     out.insert("mouseSensitivity", config.mouseSensitivity);
+    out.insert("mouseSensitivityExact", config.mouseSensitivityExact);
     out.insert("windowsMouseSpeed", config.windowsMouseSpeed);
     out.insert("hideAnimationsInGame", config.hideAnimationsInGame);
     out.insert("captureFakeCursor", config.captureFakeCursor);
@@ -2270,6 +2381,7 @@ void ConfigToToml(const Config& config, toml::table& out) {
     out.insert("obsFramerate", config.obsFramerate);
     out.insert("keyRepeatStartDelay", ClampKeyRepeatStartDelayConfigValue(config.keyRepeatStartDelay));
     out.insert("keyRepeatDelay", ClampKeyRepeatDelayConfigValue(config.keyRepeatDelay, true));
+    out.insert("keyRepeatLegacyAuto", config.keyRepeatLegacyAuto);
     out.insert("basicModeEnabled", config.basicModeEnabled);
     out.insert("restoreWindowedModeOnFullscreenExit", config.restoreWindowedModeOnFullscreenExit);
     out.insert("disableFullscreenPrompt", config.disableFullscreenPrompt);
@@ -2282,6 +2394,7 @@ void ConfigToToml(const Config& config, toml::table& out) {
     toml::array guiHotkeyArr;
     for (const auto& key : config.guiHotkey) { guiHotkeyArr.push_back(static_cast<int64_t>(key)); }
     out.insert("guiHotkey", guiHotkeyArr);
+    out.insert("hotkeysFollowSwappedMouseButtons", true);
 
     toml::array borderlessHotkeyArr;
     for (const auto& key : config.borderlessHotkey) { borderlessHotkeyArr.push_back(static_cast<int64_t>(key)); }
@@ -2526,6 +2639,32 @@ void ConfigToToml(const Config& config, toml::table& out) {
     out.insert("sensitivityHotkey", sensitivityHotkeysArr);
 }
 
+// Older versions took a held or excluded mouse button for the physical one, even while Windows swaps the buttons. This names
+// the button they meant. The last key of a hotkey comes from window messages, so its name was always right.
+static void RenameSwappedMouseButtonsInHotkeys(Config& config) {
+    const auto renameHeldKeys = [](std::vector<DWORD>& keys) {
+        for (size_t i = 0; i + 1 < keys.size(); ++i) { keys[i] = SwapLeftRightMouseButton(keys[i]); }
+    };
+    const auto renameExclusions = [](std::vector<DWORD>& keys) {
+        for (DWORD& key : keys) { key = SwapLeftRightMouseButton(key); }
+    };
+    for (HotkeyConfig& hotkey : config.hotkeys) {
+        renameHeldKeys(hotkey.keys);
+        for (AltSecondaryMode& alt : hotkey.altSecondaryModes) { renameHeldKeys(alt.keys); }
+        renameExclusions(hotkey.conditions.exclusions);
+    }
+    for (SensitivityHotkeyConfig& hotkey : config.sensitivityHotkeys) {
+        renameHeldKeys(hotkey.keys);
+        renameExclusions(hotkey.conditions.exclusions);
+    }
+    renameHeldKeys(config.guiHotkey);
+    renameHeldKeys(config.borderlessHotkey);
+    renameHeldKeys(config.imageOverlaysHotkey);
+    renameHeldKeys(config.windowOverlaysHotkey);
+    renameHeldKeys(config.ninjabrainOverlayHotkey);
+    renameHeldKeys(config.keyRebinds.toggleHotkey);
+}
+
 void ConfigFromToml(const toml::table& tbl, Config& config) {
     config.configVersion = GetOr(tbl, "configVersion", ConfigDefaults::DEFAULT_CONFIG_VERSION);
     const int originalConfigVersion = config.configVersion;
@@ -2534,6 +2673,7 @@ void ConfigFromToml(const toml::table& tbl, Config& config) {
     config.fontPath = GetStringOr(tbl, "fontPath", ConfigDefaults::CONFIG_DEFAULT_GUI_FONT_PATH);
     config.lang = GetStringOr(tbl, "lang", ConfigDefaults::CONFIG_LANG);
     config.fpsLimit = GetOr(tbl, "fpsLimit", ConfigDefaults::CONFIG_FPS_LIMIT);
+    config.fpsLimitOnVulkan = GetOr(tbl, "fpsLimitOnVulkan", config.fpsLimit == 0);
     config.fpsLimitSleepThreshold = GetOr(tbl, "fpsLimitSleepThreshold", ConfigDefaults::CONFIG_FPS_LIMIT_SLEEP_THRESHOLD);
     bool hasGlobalMirrorMatchColorspace = tbl.contains("mirrorMatchColorspace");
     config.mirrorGammaMode = StringToMirrorGammaMode(
@@ -2541,6 +2681,7 @@ void ConfigFromToml(const toml::table& tbl, Config& config) {
     config.allowCursorEscape = GetOr(tbl, "allowCursorEscape", ConfigDefaults::CONFIG_ALLOW_CURSOR_ESCAPE);
     config.confineCursor = GetOr(tbl, "confineCursor", false);
     config.mouseSensitivity = GetOr(tbl, "mouseSensitivity", ConfigDefaults::CONFIG_MOUSE_SENSITIVITY);
+    config.mouseSensitivityExact = GetOr(tbl, "mouseSensitivityExact", config.mouseSensitivity == 1.0f);
     config.windowsMouseSpeed = GetOr(tbl, "windowsMouseSpeed", ConfigDefaults::CONFIG_WINDOWS_MOUSE_SPEED);
     config.hideAnimationsInGame = GetOr(tbl, "hideAnimationsInGame", ConfigDefaults::CONFIG_HIDE_ANIMATIONS_IN_GAME);
     config.captureFakeCursor = GetOr(tbl, "captureFakeCursor", ConfigDefaults::CONFIG_CAPTURE_FAKE_CURSOR);
@@ -2555,6 +2696,8 @@ void ConfigFromToml(const toml::table& tbl, Config& config) {
     }
     config.keyRepeatStartDelay = ClampKeyRepeatStartDelayConfigValue(keyRepeatStartDelay);
     config.keyRepeatDelay = ClampKeyRepeatDelayConfigValue(keyRepeatDelay, true);
+    config.keyRepeatLegacyAuto =
+        GetOr(tbl, "keyRepeatLegacyAuto", (config.keyRepeatStartDelay < 0) != (config.keyRepeatDelay < 0));
     config.basicModeEnabled = GetOr(tbl, "basicModeEnabled", ConfigDefaults::CONFIG_BASIC_MODE_ENABLED);
     config.restoreWindowedModeOnFullscreenExit =
         GetOr(tbl, "restoreWindowedModeOnFullscreenExit", ConfigDefaults::CONFIG_RESTORE_WINDOWED_MODE_ON_FULLSCREEN_EXIT);
@@ -2619,7 +2762,11 @@ void ConfigFromToml(const toml::table& tbl, Config& config) {
 
     if (auto t = GetTable(tbl, "debug")) { DebugGlobalConfigFromToml(*t, config.debug); }
 
-    if (auto t = GetTable(tbl, "eyezoom")) { EyeZoomConfigFromToml(*t, config.eyezoom); }
+    if (auto t = GetTable(tbl, "eyezoom")) {
+        EyeZoomConfigFromToml(*t, config.eyezoom);
+    } else {
+        config.eyezoom.openGlAlwaysSlideZoomIn = !config.eyezoom.slideZoomIn;
+    }
 
     // NinjabrainBot overlay config
     if (auto nb = tbl.get_as<toml::table>("ninjabrainOverlay")) {
@@ -2992,6 +3139,9 @@ void ConfigFromToml(const toml::table& tbl, Config& config) {
             }
         }
     }
+    if (!GetOr(tbl, "hotkeysFollowSwappedMouseButtons", false) && GetSystemMetrics(SM_SWAPBUTTON) != 0) {
+        RenameSwappedMouseButtonsInHotkeys(config);
+    }
 
     if (originalConfigVersion < 5) {
         for (auto& wo : config.windowOverlays) {
@@ -3015,11 +3165,13 @@ const std::vector<std::string>& GetConfigTomlOrderedKeys() {
         "fontPath",
         "lang",
         "fpsLimit",
+        "fpsLimitOnVulkan",
         "fpsLimitSleepThreshold",
         "mirrorMatchColorspace",
         "allowCursorEscape",
         "confineCursor",
         "mouseSensitivity",
+        "mouseSensitivityExact",
         "windowsMouseSpeed",
         "hideAnimationsInGame",
         "captureFakeCursor",
@@ -3029,12 +3181,14 @@ const std::vector<std::string>& GetConfigTomlOrderedKeys() {
         "modifiersInterruptKeyRepeat",
         "keyRepeatStartDelay",
         "keyRepeatDelay",
+        "keyRepeatLegacyAuto",
         "basicModeEnabled",
         "restoreWindowedModeOnFullscreenExit",
         "disableFullscreenPrompt",
         "startupIndicatorMode",
         "startupIndicatorImagePath",
         "startupIndicatorScale",
+        "hotkeysFollowSwappedMouseButtons",
         "guiHotkey",
         "borderlessHotkey",
         "autoBorderless",
@@ -3081,6 +3235,8 @@ const std::vector<std::string>& GetModeTomlKeys() {
         "bounceIntensity",
         "bounceDurationMs",
         "relativeStretching",
+        "mirrorsIgnoreStretching",
+        "oldMirrorTransitions",
         "skipAnimateX",
         "skipAnimateY",
         "border",
@@ -3089,6 +3245,9 @@ const std::vector<std::string>& GetModeTomlKeys() {
         "separateXYSensitivity",
         "modeSensitivityX",
         "modeSensitivityY",
+        "modeSensitivityExact",
+        "modeSensitivityXExact",
+        "modeSensitivityYExact",
     };
     return keys;
 }
@@ -3098,9 +3257,11 @@ const std::vector<std::string>& GetMirrorTomlKeys() {
         "name",
         "captureWidth",
         "captureHeight",
+        "clampCaptureToFrame",
         "input",
         "output",
         "colors",
+        "hideWhenOutputTransparent",
         "colorSensitivity",
         "border",
         "fps",
@@ -3165,8 +3326,10 @@ const std::vector<std::string>& GetWindowOverlayTomlKeys() {
         "pixelatedScaling",
         "onlyOnMyScreen",
         "fps",
+        "fpsExact",
         "searchInterval",
         "captureMethod",
+        "captureWindowFrame",
         "forceUpdate",
         "enableInteraction",
         "border",
@@ -3217,8 +3380,10 @@ const std::vector<std::string>& GetHotkeyTomlKeys() {
         "debounce",
         "allowExitToFullscreenRegardlessOfGameState",
         "blockKeyFromGame",
+        "blockGrabbedMouseButton",
         "triggerOnHold",
         "triggerOnRelease",
+        "cancelReleaseOnAnyKey",
     };
     return keys;
 }

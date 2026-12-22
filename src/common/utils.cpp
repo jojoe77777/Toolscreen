@@ -5,6 +5,7 @@
 #include "hooks/input_hook.h"
 #include "runtime/logic_thread.h"
 #include "render/mirror_thread.h"
+#include "render/render_backend.h"
 #include "profiler.h"
 #include "resize_perf.h"
 
@@ -13,6 +14,8 @@
 #include <optional>
 
 extern std::atomic<GLuint> g_cachedGameTextureId;
+extern std::atomic<void*> g_lastSdlCursorWindow;
+extern std::atomic<bool> g_nativeCursorGrabbed;
 
 #include "third_party/stb_image.h"
 #include <DbgHelp.h>
@@ -372,21 +375,34 @@ static std::vector<DeflateToken> BuildLz77Tokens(const std::vector<uint8_t>& dat
     tokens.reserve(data.size());
 
     const size_t n = data.size();
+
+    // Links every position to the previous one that has the same hash of its next 3 bytes.
+    constexpr size_t kWindowSize = 32768;
+    constexpr size_t kNoPosition = (std::numeric_limits<size_t>::max)();
+    std::vector<size_t> newestByHash(kWindowSize, kNoPosition);
+    std::vector<size_t> previousByPosition(kWindowSize, kNoPosition);
+    const auto hashAt = [&](size_t position) {
+        return ((static_cast<size_t>(data[position]) << 10) ^ (static_cast<size_t>(data[position + 1]) << 5) ^ data[position + 2]) %
+               kWindowSize;
+    };
+    const auto remember = [&](size_t position) {
+        if (position + 3 > n) return;
+        size_t& newest = newestByHash[hashAt(position)];
+        previousByPosition[position % kWindowSize] = newest;
+        newest = position;
+    };
+
     size_t i = 0;
     while (i < n) {
         size_t bestLen = 0;
         size_t bestDist = 0;
 
         if (i + 3 <= n) {
-            const size_t windowStart = (i > 32768) ? (i - 32768) : 0;
-            size_t attempts = 0;
+            const size_t maxLen = std::min<size_t>(258, n - i);
+            size_t j = newestByHash[hashAt(i)];
 
-            for (size_t j = i; j > windowStart && attempts < 2048;) {
-                --j;
-                if (data[j] != data[i]) continue;
-
-                const size_t maxLen = std::min<size_t>(258, n - i);
-                size_t len = 1;
+            for (int attempts = 0; attempts < 64 && j != kNoPosition && i - j <= kWindowSize; attempts++) {
+                size_t len = 0;
                 while (len < maxLen && data[j + len] == data[i + len]) len++;
 
                 if (len >= 3 && len > bestLen) {
@@ -394,7 +410,7 @@ static std::vector<DeflateToken> BuildLz77Tokens(const std::vector<uint8_t>& dat
                     bestDist = i - j;
                     if (len == 258) break;
                 }
-                attempts++;
+                j = previousByPosition[j % kWindowSize];
             }
         }
 
@@ -404,12 +420,13 @@ static std::vector<DeflateToken> BuildLz77Tokens(const std::vector<uint8_t>& dat
             t.length = static_cast<uint16_t>(bestLen);
             t.distance = static_cast<uint16_t>(bestDist);
             tokens.push_back(t);
-            i += bestLen;
+            for (size_t end = i + bestLen; i < end; i++) remember(i);
         } else {
             DeflateToken t;
             t.isMatch = false;
             t.literal = data[i];
             tokens.push_back(t);
+            remember(i);
             i++;
         }
     }
@@ -1064,7 +1081,7 @@ static std::mutex g_logArchiveQueueMutex;
 static std::vector<std::wstring> g_pendingLogArchives;
 
 // Background writer thread
-static std::thread g_logThread;
+static std::thread& g_logThread = *new std::thread; // never destroyed, see g_monitorThread
 static std::atomic<bool> g_logThreadRunning{ false };
 
 static void LogThreadMain();
@@ -1124,10 +1141,7 @@ static void LogThreadMain() {
 // Internal: Write all pending log entries to file (called by background thread or FlushLogs).
 // With a lock timeout, gives up (leaving entries queued) instead of waiting longer for the file lock.
 static void WriteLogsToFile(int lockTimeoutMs) {
-    size_t readPos = g_logReadIndex.load(std::memory_order_relaxed);
-    size_t claimPos = g_logClaimIndex.load(std::memory_order_acquire);
-
-    if (readPos == claimPos) return;
+    if (g_logReadIndex.load(std::memory_order_relaxed) == g_logClaimIndex.load(std::memory_order_acquire)) return;
 
     // Lock only during actual file I/O (not during Log() calls)
     std::unique_lock<std::mutex> lock(g_logFileMutex, std::defer_lock);
@@ -1141,6 +1155,10 @@ static void WriteLogsToFile(int lockTimeoutMs) {
         }
     }
     if (!logFile.is_open()) return;
+
+    // Another thread may have written entries while this one waited for the lock.
+    size_t readPos = g_logReadIndex.load(std::memory_order_relaxed);
+    const size_t claimPos = g_logClaimIndex.load(std::memory_order_acquire);
 
     while (readPos != claimPos) {
         LogEntry& entry = g_logBuffer[readPos % LOG_BUFFER_SIZE];
@@ -1334,6 +1352,8 @@ void LogException(const std::string& context, DWORD exceptionCode, EXCEPTION_POI
     }
 }
 
+static std::atomic<LPTOP_LEVEL_EXCEPTION_FILTER> g_previousUnhandledExceptionFilter{ nullptr };
+
 LONG WINAPI CustomUnhandledExceptionFilter(EXCEPTION_POINTERS* exceptionInfo) {
     FlushLogsBestEffort(500);
 
@@ -1421,6 +1441,10 @@ LONG WINAPI CustomUnhandledExceptionFilter(EXCEPTION_POINTERS* exceptionInfo) {
     std::cerr << "[Toolscreen] EXCEPTION LOGGED - Check log file" << std::endl;
     std::cerr.flush();
 
+#if defined(_M_ARM64)
+    // Java writes its crash report from this filter on ARM64. On x64 it does not need the filter.
+    if (const auto previousFilter = g_previousUnhandledExceptionFilter.load()) { return previousFilter(exceptionInfo); }
+#endif
     return EXCEPTION_CONTINUE_SEARCH;
 }
 
@@ -1498,7 +1522,8 @@ void InstallGlobalExceptionHandlers() {
 
     signal(SIGABRT, SignalHandler);
 
-    SetUnhandledExceptionFilter(CustomUnhandledExceptionFilter);
+    const LPTOP_LEVEL_EXCEPTION_FILTER previousFilter = SetUnhandledExceptionFilter(CustomUnhandledExceptionFilter);
+    if (previousFilter != CustomUnhandledExceptionFilter) { g_previousUnhandledExceptionFilter = previousFilter; }
 
     // Install SEH to C++ exception translator
     _set_se_translator(SEHTranslator);
@@ -1526,13 +1551,29 @@ std::wstring GetToolscreenPath() {
 void WriteCurrentModeToFile(const std::string& modeId) {
     if (g_modeFilePath.empty()) return;
 
-    std::string modeIdCopy = modeId;
-    std::wstring filePathCopy = g_modeFilePath;
+    static std::mutex latestMutex;
+    static std::mutex writeMutex;
+    static std::string latestModeId;
+    static std::wstring latestFilePath;
+    {
+        std::lock_guard<std::mutex> lock(latestMutex);
+        latestModeId = modeId;
+        latestFilePath = g_modeFilePath;
+    }
 
     // Fire-and-forget async write - never blocks the calling thread
     // NOTE: Do NOT use PROFILE_SCOPE inside short-lived detached threads; the
     // extra per-thread profiling buffer is unnecessary for this tiny write.
-    std::thread([modeIdCopy, filePathCopy]() {
+    std::thread([]() {
+        // Each thread writes the newest mode, so quick switches cannot leave an older one in the file.
+        std::lock_guard<std::mutex> writeLock(writeMutex);
+        std::string modeIdCopy;
+        std::wstring filePathCopy;
+        {
+            std::lock_guard<std::mutex> lock(latestMutex);
+            modeIdCopy = latestModeId;
+            filePathCopy = latestFilePath;
+        }
         // Open via std::filesystem::path so wide Win32 APIs are used.
         std::ofstream modeFile(std::filesystem::path(filePathCopy), std::ios_base::out | std::ios_base::trunc);
         if (modeFile.is_open()) {
@@ -1549,6 +1590,13 @@ bool SwitchToMode(const std::string& newModeId, const std::string& source, bool 
 
     if (newModeId.empty()) {
         Log("ERROR: Attempted to switch to empty mode ID");
+        return false;
+    }
+
+    // A shared hotkey can target a mode that only another profile has.
+    if (const auto snapshot = GetConfigSnapshot(); snapshot && !EqualsIgnoreCase(newModeId, snapshot->defaultMode) &&
+                                                   !GetModeFromSnapshot(*snapshot, newModeId)) {
+        Log("Ignored switch to mode '" + newModeId + "': the active profile does not have it.");
         return false;
     }
 
@@ -1768,6 +1816,13 @@ bool SwitchToMode(const std::string& newModeId, const std::string& source, bool 
     g_currentModeId = newModeId;
     PublishCurrentModeIdBuffer(newModeId);
     LogCategory("mode_switch", "[MODE_SWITCH] Published new active mode after transition setup: " + newModeId);
+
+    // The window thread replaces this size with that of the published mode, so post it only after publishing the new one.
+    const int wmWidth = toModeCopy.width > 0 ? toModeCopy.width : toWidth;
+    const int wmHeight = toModeCopy.height > 0 ? toModeCopy.height : toHeight;
+    if (RequestWindowClientResize(g_minecraftHwnd.load(), wmWidth, wmHeight, "mode_transition:start")) {
+        LogCategory("animation", "[ANIMATION] WM_SIZE sent immediately: " + std::to_string(wmWidth) + "x" + std::to_string(wmHeight));
+    }
 
     modeLock.unlock();
     LogCategory("mode_switch", "[MODE_SWITCH] g_modeIdMutex released");
@@ -2178,6 +2233,34 @@ GLuint CreateShaderProgram(const char* vert, const char* frag) {
     return p;
 }
 
+// Numbers the image loads, so a slow older decode cannot replace a newer one. Guarded by g_decodedImagesMutex.
+static uint64_t s_imageLoadCount = 0;
+static uint64_t s_cancelledImageLoads = 0; // Loads up to this number are dropped.
+// Never freed, because a load can still be running at exit.
+static auto& s_newestDecodedImages = *new std::map<std::pair<DecodedImageData::Type, std::string>, uint64_t>();
+
+template <typename Predicate> static void DropQueuedImages(Predicate matches) {
+    std::erase_if(g_decodedImagesQueue, [&](DecodedImageData& decoded) {
+        // Bundled images have no request number and stay.
+        if (decoded.request == 0 || !matches(decoded)) return false;
+        if (decoded.data) { stbi_image_free(decoded.data); }
+        return true;
+    });
+}
+
+void CancelImageLoad(DecodedImageData::Type type, const std::string& id) {
+    std::lock_guard<std::mutex> lock(g_decodedImagesMutex);
+    s_newestDecodedImages[{ type, id }] = s_imageLoadCount;
+    DropQueuedImages([&](const DecodedImageData& decoded) { return decoded.type == type && decoded.id == id; });
+}
+
+void CancelAllImageLoads() {
+    std::lock_guard<std::mutex> lock(g_decodedImagesMutex);
+    s_cancelledImageLoads = s_imageLoadCount;
+    s_newestDecodedImages.clear();
+    DropQueuedImages([](const DecodedImageData&) { return true; });
+}
+
 void LoadImageAsync(DecodedImageData::Type type, std::string id, std::string path, const std::wstring& toolscreenPath) {
     PROFILE_SCOPE_CAT("Async Image Load", "IO Operations");
     if (path.empty()) {
@@ -2187,9 +2270,15 @@ void LoadImageAsync(DecodedImageData::Type type, std::string id, std::string pat
 
     const int videoCacheBudgetMiB = g_config.debug.videoCacheBudgetMiB;
     const size_t videoCacheBudgetBytes = GetConfiguredVideoCacheBudgetBytes(videoCacheBudgetMiB);
+    uint64_t request = 0;
+    {
+        std::lock_guard<std::mutex> lock(g_decodedImagesMutex);
+        request = ++s_imageLoadCount;
+    }
 
-    std::thread([type, id, path, toolscreenPath, videoCacheBudgetMiB, videoCacheBudgetBytes]() {
+    std::thread([type, request, id, path, toolscreenPath, videoCacheBudgetMiB, videoCacheBudgetBytes]() {
         _set_se_translator(SEHTranslator);
+        stbi_set_flip_vertically_on_load_thread(1);
 
         try {
             LogCategory("image_monitor", "Started thread for loading image '" + id + "' from path '" + path + "'");
@@ -2362,9 +2451,11 @@ void LoadImageAsync(DecodedImageData::Type type, std::string id, std::string pat
                     DecodedImageData decoded;
                     decoded.type = type;
                     decoded.id = id;
+                    decoded.path = path;
                     decoded.width = w;
                     decoded.channels = 4;
                     decoded.data = data;
+                    decoded.request = request;
                     decoded.isVideo = isVideo;
 
                     if (frameCount > 1) {
@@ -2397,6 +2488,13 @@ void LoadImageAsync(DecodedImageData::Type type, std::string id, std::string pat
                     if (delays) stbi_image_free(delays);
 
                     std::lock_guard<std::mutex> lock(g_decodedImagesMutex);
+                    uint64_t& newestDecoded = s_newestDecodedImages[{ type, id }];
+                    if (request <= (std::max)(newestDecoded, s_cancelledImageLoads)) {
+                        LogCategory("image_monitor", "Dropped the outdated load of '" + id + "' from '" + path + "'.");
+                        stbi_image_free(data);
+                        return;
+                    }
+                    newestDecoded = request;
                     g_decodedImagesQueue.push_back(decoded);
                     LogCategory("image_monitor", "Successfully decoded visual media for '" + id + "' from '" + path +
                                                    "' on background thread: " + std::to_string(decoded.width) + "x" +
@@ -2488,8 +2586,19 @@ bool IsHermesAlive(const std::wstring& alivePath) {
 
 bool StateOutputFileAvailable(const std::wstring& path) {
     if (path.empty()) { return false; }
-    const DWORD attrs = GetFileAttributesW(path.c_str());
-    return attrs != INVALID_FILE_ATTRIBUTES && !(attrs & FILE_ATTRIBUTE_DIRECTORY);
+    HANDLE file = CreateFileW(path.c_str(), FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
+                              OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (file == INVALID_HANDLE_VALUE) { return false; }
+    FILETIME writeTime{};
+    const bool haveWriteTime = GetFileTime(file, NULL, NULL, &writeTime) != FALSE;
+    CloseHandle(file);
+
+    FILETIME processStart{}, exitTime{}, kernelTime{}, userTime{};
+    if (!haveWriteTime || !GetProcessTimes(GetCurrentProcess(), &processStart, &exitTime, &kernelTime, &userTime)) { return true; }
+
+    static uint64_t s_oldWriteTime = 0;
+    const auto ticks = [](const FILETIME& time) { return (static_cast<uint64_t>(time.dwHighDateTime) << 32) | time.dwLowDateTime; };
+    return game_state_source::IsStateFileFromThisRun(ticks(writeTime), ticks(processStart), s_oldWriteTime);
 }
 }  // namespace
 
@@ -2526,6 +2635,7 @@ DWORD WINAPI FileMonitorThread(LPVOID lpParam) {
             }
             openSource = GameStateSourceKind::None;
             haveLastWriteTime = false;
+            g_isModernLoadingScreen.store(false, std::memory_order_release);
         };
 
         while (!g_stopMonitoring) {
@@ -2578,6 +2688,9 @@ DWORD WINAPI FileMonitorThread(LPVOID lpParam) {
             lastWriteTime = curWriteTime;
             haveLastWriteTime = true;
 
+            g_isModernLoadingScreen.store(openSource == GameStateSourceKind::Hermes &&
+                                              game_state_source::IsModernHermesLoadingScreen(content),
+                                          std::memory_order_release);
             PublishGameStateBufferIfChanged(*state);
         }
 
@@ -2596,12 +2709,50 @@ DWORD WINAPI FileMonitorThread(LPVOID lpParam) {
     }
 }
 
+// One check of the image monitor. Returns the images whose file changed, or appeared after it was missing.
+std::vector<ImageConfig> FindImagesToReload(const std::vector<ImageConfig>& imagesToCheck) {
+    static std::map<std::string, FILETIME> s_lastWriteTimes;
+    static std::unordered_set<std::string> s_missingImages;
+    std::vector<ImageConfig> changedImages;
+
+    for (const auto& img : imagesToCheck) {
+        if (img.path.empty()) continue;
+
+        std::wstring final_path = Utf8ToWide(img.path);
+        if (PathIsRelativeW(final_path.c_str())) { final_path = g_toolscreenPath + L"\\" + final_path; }
+
+        HANDLE hFile = CreateFileW(final_path.c_str(), GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+        if (hFile == INVALID_HANDLE_VALUE) {
+            s_missingImages.insert(img.name);
+            continue;
+        }
+
+        FILETIME currentWriteTime;
+        if (GetFileTime(hFile, NULL, NULL, &currentWriteTime)) {
+            auto it = s_lastWriteTimes.find(img.name);
+            if (it != s_lastWriteTimes.end()) {
+                if (CompareFileTime(&it->second, &currentWriteTime) != 0) {
+                    changedImages.push_back(img);
+                    it->second = currentWriteTime;
+                }
+            } else if (!s_missingImages.contains(img.name)) {
+                // LoadAllImages loads the files that exist at startup.
+                s_lastWriteTimes[img.name] = currentWriteTime;
+            } else if (g_allImagesLoaded) {
+                changedImages.push_back(img);
+                s_lastWriteTimes[img.name] = currentWriteTime;
+            }
+        }
+        CloseHandle(hFile);
+    }
+    return changedImages;
+}
+
 DWORD WINAPI ImageMonitorThread(LPVOID lpParam) {
     _set_se_translator(SEHTranslator);
 
     try {
         Log("[IMON] ImageMonitorThread started.");
-        static std::map<std::string, FILETIME> s_lastWriteTimes;
 
         while (!g_stopImageMonitoring) {
             Sleep(250);
@@ -2610,30 +2761,9 @@ DWORD WINAPI ImageMonitorThread(LPVOID lpParam) {
             auto cfgSnap = GetConfigSnapshot();
             if (!cfgSnap) { continue; }
 
-            const auto& imagesToCheck = cfgSnap->images;
-            if (imagesToCheck.empty()) { continue; }
-
-            for (const auto& img : imagesToCheck) {
-                if (img.path.empty()) continue;
-
-                std::wstring final_path = Utf8ToWide(img.path);
-                if (PathIsRelativeW(final_path.c_str())) { final_path = g_toolscreenPath + L"\\" + final_path; }
-
-                HANDLE hFile = CreateFileW(final_path.c_str(), GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
-                if (hFile == INVALID_HANDLE_VALUE) continue;
-
-                FILETIME currentWriteTime;
-                if (GetFileTime(hFile, NULL, NULL, &currentWriteTime)) {
-                    auto it = s_lastWriteTimes.find(img.name);
-                    if (it == s_lastWriteTimes.end() || CompareFileTime(&it->second, &currentWriteTime) != 0) {
-                        if (it != s_lastWriteTimes.end()) {
-                            Log("[IMON] Detected change in image file, queueing for reload: " + img.path);
-                            LoadImageAsync(DecodedImageData::Type::UserImage, img.name, img.path, g_toolscreenPath);
-                        }
-                        s_lastWriteTimes[img.name] = currentWriteTime;
-                    }
-                }
-                CloseHandle(hFile);
+            for (const auto& img : FindImagesToReload(cfgSnap->images)) {
+                Log("[IMON] Detected change in image file, queueing for reload: " + img.path);
+                LoadImageAsync(DecodedImageData::Type::UserImage, img.name, img.path, g_toolscreenPath);
             }
         }
         Log("[IMON] ImageMonitorThread stopped.");
@@ -3168,15 +3298,43 @@ void GetRelativeCoordsForImageWithViewport(const std::string& type, int relX, in
     }
 }
 
+void GetOverlayScreenPosition(const std::string& relativeTo, int x, int y, int displayW, int displayH, const ModeViewportInfo& viewport,
+                              int screenW, int screenH, int& outX, int& outY) {
+    if (GetRenderBackend() != RenderBackend::Vulkan) {
+        GetRelativeCoordsForImageWithViewport(relativeTo, x, y, displayW, displayH, viewport.stretchX, viewport.stretchY,
+                                              viewport.stretchWidth, viewport.stretchHeight, screenW, screenH, outX, outY);
+        return;
+    }
+    const bool inViewport = IsViewportRelativeAnchor(relativeTo) && viewport.valid;
+    GetRelativeCoords(relativeTo, x, y, displayW, displayH, inViewport ? viewport.stretchWidth : screenW,
+                      inViewport ? viewport.stretchHeight : screenH, outX, outY);
+    if (inViewport) {
+        outX += viewport.stretchX;
+        outY += viewport.stretchY;
+    }
+}
+
+void MoveOverlayByScreenDelta(const std::string& relativeTo, int deltaX, int deltaY, int& x, int& y) {
+    if (GetRenderBackend() == RenderBackend::Vulkan) {
+        int originX, originY, stepX, stepY;
+        GetRelativeCoords(relativeTo, 0, 0, 0, 0, 0, 0, originX, originY);
+        GetRelativeCoords(relativeTo, 1, 1, 0, 0, 0, 0, stepX, stepY);
+        deltaX *= stepX - originX;
+        deltaY *= stepY - originY;
+    }
+    x += deltaX;
+    y += deltaY;
+}
+
 void CalculateFinalScreenPos(const MirrorConfig* conf, const MirrorInstance& inst, int gameW, int gameH, int finalX, int finalY, int finalW,
-                             int finalH, int fullW, int fullH, int& outScreenX, int& outScreenY) {
+                             int finalH, int fullW, int fullH, int& outScreenX, int& outScreenY, float stretchX, float stretchY) {
     (void)gameW;
     (void)gameH;
 
     float scaleX = conf->output.separateScale ? conf->output.scaleX : conf->output.scale;
     float scaleY = conf->output.separateScale ? conf->output.scaleY : conf->output.scale;
-    int outW = static_cast<int>(inst.fbo_w * scaleX);
-    int outH = static_cast<int>(inst.fbo_h * scaleY);
+    int outW = static_cast<int>(static_cast<int>(inst.fbo_w * scaleX) * stretchX);
+    int outH = static_cast<int>(static_cast<int>(inst.fbo_h * scaleY) * stretchY);
 
     std::string anchor = conf->output.relativeTo;
     int offsetX = conf->output.x;
@@ -3228,6 +3386,27 @@ void ScreenDeltaToMirrorConfigDelta(const std::string& relativeTo,
     if (anchor == "topRightViewport" || anchor == "bottomRightViewport") { outConfigDx = -gameDx; }
     if (anchor == "bottomLeftViewport" || anchor == "bottomRightViewport") { outConfigDy = -gameDy; }
 }
+
+void ScreenDeltaToMirrorOutputDelta(const std::string& relativeTo, int screenDx, int screenDy, int& outConfigDx, int& outConfigDy) {
+    ScreenDeltaToMirrorConfigDelta(relativeTo, screenDx, screenDy, 1, 1, 1, 1, outConfigDx, outConfigDy);
+}
+
+bool IsMouseButtonVk(DWORD vk) {
+    return vk == VK_LBUTTON || vk == VK_RBUTTON || vk == VK_MBUTTON || vk == VK_XBUTTON1 || vk == VK_XBUTTON2;
+}
+
+DWORD SwapLeftRightMouseButton(DWORD vk) {
+    if (vk == VK_LBUTTON) return VK_RBUTTON;
+    if (vk == VK_RBUTTON) return VK_LBUTTON;
+    return vk;
+}
+
+SHORT GetLogicalAsyncKeyState(DWORD vk) {
+    if ((vk == VK_LBUTTON || vk == VK_RBUTTON) && GetSystemMetrics(SM_SWAPBUTTON) != 0) { vk = SwapLeftRightMouseButton(vk); }
+    return GetAsyncKeyState(static_cast<int>(vk));
+}
+
+bool IsPrimaryMouseButtonDown() { return (GetLogicalAsyncKeyState(VK_LBUTTON) & 0x8000) != 0; }
 
 UINT GetToolscreenBorderlessToggleMessageId() {
     static const UINT s_msg = RegisterWindowMessageA("Toolscreen_BorderlessToggle");
@@ -3321,6 +3500,9 @@ bool CenterWindowedRestoreOnCurrentMonitor(HWND hwnd, const char* source) {
 bool RequestWindowClientResize(HWND hwnd, int width, int height, const char* source) {
     if (!hwnd || !IsWindow(hwnd) || width <= 0 || height <= 0) { return false; }
     if (!IsResolutionChangeSupported(g_gameVersion)) { return false; }
+    // GLFW would take this WM_SIZE for the restore of its minimised fullscreen window and switch the desktop resolution.
+    // The WM_SIZE of the real restore gets the size of the current mode anyway.
+    if (IsIconic(hwnd) && (GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST)) { return false; }
 
     static std::mutex s_resizeRequestMutex;
     static HWND s_lastHwnd = nullptr;
@@ -3410,6 +3592,14 @@ void ToggleBorderlessWindowedFullscreen(HWND hwnd) {
 
     std::lock_guard<std::mutex> lock(s_borderlessMutex);
     BorderlessWindowState& state = s_borderlessStateByHwnd[hwnd];
+
+    // WS_MINIMIZE would minimise the window again when the style is written back.
+    DWORD beforeStyle = static_cast<DWORD>(GetWindowLongPtr(hwnd, GWL_STYLE)) & ~WS_MINIMIZE;
+    DWORD beforeExStyle = static_cast<DWORD>(GetWindowLongPtr(hwnd, GWL_EXSTYLE));
+
+    // The game's own fullscreen switch gave the window its border back.
+    if ((beforeStyle & WS_CAPTION) == WS_CAPTION || (beforeStyle & WS_THICKFRAME)) { state = {}; }
+
     ResizePerf::Trigger(state.active ? "borderless_off" : "borderless_on");
 
     RECT targetRect{};
@@ -3425,9 +3615,6 @@ void ToggleBorderlessWindowedFullscreen(HWND hwnd) {
 
     const int beforeW = beforeRect.right - beforeRect.left;
     const int beforeH = beforeRect.bottom - beforeRect.top;
-
-    DWORD beforeStyle = static_cast<DWORD>(GetWindowLongPtr(hwnd, GWL_STYLE));
-    DWORD beforeExStyle = static_cast<DWORD>(GetWindowLongPtr(hwnd, GWL_EXSTYLE));
 
     auto setWindowLongChecked = [&](int index, DWORD value) {
         SetLastError(0);

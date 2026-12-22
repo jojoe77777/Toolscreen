@@ -14,6 +14,8 @@ void LoadLangs();
 const nlohmann::json& GetLangs();
 
 bool LoadTranslation(const std::string& lang);
+// Loads English when lang cannot be loaded, and returns false then.
+bool LoadTranslationOrEnglish(const std::string& lang);
 
 uint64_t GetTranslationGeneration();
 

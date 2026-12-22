@@ -32,6 +32,7 @@ struct DecodedImageData {
     enum Type { Background, UserImage };
     Type type = UserImage;
     std::string id;
+    std::string path; // the configured path, empty for a bundled image
     int width = 0, height = 0, channels = 0;
     unsigned char* data = nullptr;
 
@@ -40,11 +41,13 @@ struct DecodedImageData {
     int frameCount = 0;
     int frameHeight = 0;
     std::vector<int> frameDelays;
+    uint64_t request = 0; // Set by LoadImageAsync.
 };
 
 void ParseColorString(const std::string& input, Color& outColor);
 DWORD StringToVk(const std::string& keyStr);
 std::string VkToString(DWORD vk);
+std::string GetKeyNameUtf8(LONG keyLParam, bool upperCase = false);
 ImGuiKey VkToImGuiKey(int vk);
 void WriteCurrentModeToFile(const std::string& modeId);
 void LoadImageAsync(DecodedImageData::Type type, std::string id, std::string path, const std::wstring& toolscreenPath);
@@ -58,13 +61,23 @@ void StopSupportersFetch();
 bool IsGuiHotkeyPressed(WPARAM wParam);
 bool IsHotkeyBindingActive();
 bool IsRebindBindingActive();
+// Narrower: true only while a rebind waits for the key the user presses next, not while its windows are merely open.
+bool IsRebindCaptureActive();
 bool IsMirrorColorPickerPopupActive();
 void ResetTransientBindingUiState();
 void MarkRebindBindingActive();
+void MarkRebindCaptureActive();
 void MarkHotkeyBindingActive();
 void MarkMirrorColorPickerPopupActive();
 std::vector<DWORD> ParseHotkeyString(const std::string& hotkeyStr);
 void RegisterBindingInputEvent(UINT uMsg, WPARAM wParam, LPARAM lParam);
+struct BindingInputEvent {
+    DWORD vk = 0;
+    LPARAM lParam = 0;
+    bool isMouseButton = false;
+};
+// Every event after lastSeenSequence, oldest first. ConsumeBindingInputEventSince returns only the newest one.
+std::vector<BindingInputEvent> TakeBindingInputEventsSince(uint64_t& lastSeenSequence);
 uint64_t GetLatestBindingInputSequence();
 bool ConsumeBindingInputEventSince(uint64_t& lastSeenSequence, DWORD& outVk, LPARAM& outLParam, bool& outIsMouseButton);
 void RequestDynamicGuiFontRefresh(bool forceRefresh = false);
@@ -121,6 +134,10 @@ enum class GuiTestKeyboardLayoutCursorStateView {
 
 void ResetGuiTestInteractionRects();
 bool GetGuiTestInteractionRect(const char* id, GuiTestInteractionRect& outRect);
+void GetGuiTestMainFontPickerState(bool& outEditingCustom, std::string& outCustomPath);
+void RequestGuiTestMainFontPickerCustom();
+void SetConfigSavingForTest(bool saving);
+std::unique_lock<std::mutex> LockProfilesForTest();
 void RecordGuiTestKeyboardLayoutKeyLabels(DWORD vk, const std::string& primaryText, const std::string& secondaryText,
                                           const std::string& shiftLayerText);
 bool GetGuiTestKeyboardLayoutKeyLabels(DWORD vk, GuiTestKeyboardLayoutKeyLabels& outLabels);
@@ -165,6 +182,11 @@ struct GradientColorStop {
     float position = 0.0f;
 };
 
+inline void SortGradientStops(std::vector<GradientColorStop>& stops) {
+    std::stable_sort(stops.begin(), stops.end(),
+                     [](const GradientColorStop& a, const GradientColorStop& b) { return a.position < b.position; });
+}
+
 struct GradientConfig {
     std::vector<GradientColorStop> gradientStops = {
         { { 0.0f, 0.0f, 0.0f }, 0.0f },
@@ -188,6 +210,7 @@ struct BackgroundConfig {
 
     std::vector<GradientColorStop> gradientStops;
     float gradientAngle = 0.0f;
+    bool gradientFromTop = false; // Vulkan only: keeps the upside-down gradient of configs saved before it was fixed
 
     GradientAnimationType gradientAnimation = GradientAnimationType::None;
     float gradientAnimationSpeed = 1.0f;
@@ -234,6 +257,7 @@ struct MirrorBorderConfig {
     MirrorBorderType type = MirrorBorderType::Dynamic;
 
     int dynamicThickness = 1;
+    bool vulkanUnpadded = false; // Vulkan only: keeps the old size, with no room added around the capture for the border
 
     MirrorBorderShape staticShape = MirrorBorderShape::Rectangle;
     Color staticColor = { 1.0f, 1.0f, 1.0f };
@@ -249,9 +273,13 @@ struct MirrorConfig {
     std::string name;
     int captureWidth = 50;
     int captureHeight = 50;
+    // Vulkan only: keeps the old behaviour where a capture area that leaves the game frame is moved and cut to fit it
+    bool clampCaptureToFrame = false;
     std::vector<MirrorCaptureConfig> input;
     MirrorRenderConfig output;
     MirrorColors colors;
+    // OpenGL only: keeps the old behaviour where a fully transparent output color also hides the border
+    bool hideWhenOutputTransparent = false;
     float colorSensitivity = 0.001f;
     MirrorBorderConfig border;
     int fps = 30;
@@ -294,10 +322,13 @@ struct BorderConfig {
     Color color = { 1.0f, 1.0f, 1.0f };
     int width = 4;
     int radius = 0;
+    bool vulkanOldPlacement = false; // Vulkan only: keeps the border where older versions drew it
+    bool openGlOldCorners = false;   // OpenGL only: keeps how older versions drew a radius that is too big for the overlay
 };
 struct ColorKeyConfig {
     Color color;
     float sensitivity = 0.05f;
+    bool vulkanEncoded = false; // Vulkan images and browser overlays: keeps the old matching that this sensitivity was set for
 };
 struct ImageConfig {
     std::string name;
@@ -345,8 +376,10 @@ struct WindowOverlayConfig {
     bool pixelatedScaling = false;
     bool onlyOnMyScreen = false;
     int fps = 30;
+    bool fpsExact = true; // False keeps the lower rate that older versions reached for this value. Editing the value sets it.
     int searchInterval = 1000;
     std::string captureMethod = "Windows 10+"; // Capture method: "Windows 10+" (default) or "BitBlt"
+    bool captureWindowFrame = false; // Keeps the old capture that includes the title bar, for overlays saved before it was removed
     bool forceUpdate = false;
     bool enableInteraction = false;
     BorderConfig border;
@@ -382,6 +415,11 @@ struct BrowserOverlayConfig {
 struct ResolvedCrop {
     int top, bottom, left, right;
 };
+
+inline bool HasWindowOverlayCrop(const WindowOverlayConfig& overlay) {
+    return overlay.crop_top > 0 || overlay.crop_bottom > 0 || overlay.crop_left > 0 || overlay.crop_right > 0 || overlay.cropToWidth ||
+           overlay.cropToHeight;
+}
 
 inline ResolvedCrop ResolveCrop(int crop_top, int crop_bottom, int crop_left, int crop_right,
                                 bool cropToWidth, bool cropToHeight, int sourceW, int sourceH) {
@@ -449,6 +487,8 @@ struct ModeConfig {
     float bounceIntensity = 0.15f;
     int bounceDurationMs = 100;
     bool relativeStretching = false;
+    bool mirrorsIgnoreStretching = false; // OpenGL only: keeps the old behaviour where mirrors stretch only during transitions
+    bool oldMirrorTransitions = false; // OpenGL only: keeps where older versions drew mirrors during a transition
     bool skipAnimateX = false;
     bool skipAnimateY = false;
 
@@ -459,11 +499,17 @@ struct ModeConfig {
     bool separateXYSensitivity = false;
     float modeSensitivityX = 1.0f;
     float modeSensitivityY = 1.0f;
+    // False keeps the rounding of versions that saved the value without this key. Editing the value sets it.
+    bool modeSensitivityExact = true;
+    bool modeSensitivityXExact = true;
+    bool modeSensitivityYExact = true;
 
     bool slideMirrorsIn = false;
 };
 struct HotkeyConditions {
     std::vector<std::string> gameState;
+    // False keeps the old rule: selected states do not match while no game state source is available.
+    bool ignoreStatesWithoutSource = true;
     std::vector<DWORD> exclusions;
 };
 struct AltSecondaryMode {
@@ -480,11 +526,16 @@ struct HotkeyConfig {
     HotkeyConditions conditions;
     int debounce = 100;
     bool triggerOnRelease = false; // When true, hotkey triggers on key release instead of key press
+    bool cancelReleaseOnAnyKey = true; // False: another hotkey or rebind key does not cancel the release
     bool triggerOnHold = false;    // When true, hotkey activates on key press and deactivates on key release
 
     bool blockKeyFromGame = false;
+    // False: while an SDL3 game grabs the cursor, it still gets the mouse button of this hotkey, blocked or rebound.
+    bool blockGrabbedMouseButton = true;
 
     bool allowExitToFullscreenRegardlessOfGameState = false;
+
+    bool HasMouseButtonAltMode() const; // Whether the last key of an alternative mode is a mouse button
 };
 
 struct SensitivityHotkeyConfig {
@@ -493,6 +544,9 @@ struct SensitivityHotkeyConfig {
     bool separateXY = false;
     float sensitivityX = 1.0f;
     float sensitivityY = 1.0f;
+    bool sensitivityExact = true; // See ModeConfig::modeSensitivityExact
+    bool sensitivityXExact = true;
+    bool sensitivityYExact = true;
     bool toggle = false;
     HotkeyConditions conditions;
     int debounce = 100;
@@ -539,6 +593,7 @@ struct CursorTrailConfig {
     bool onlyOnObs = ConfigDefaults::CURSOR_TRAIL_ONLY_ON_OBS;
     int lifetimeMs = ConfigDefaults::CURSOR_TRAIL_LIFETIME_MS;
     int stampSpacingPx = ConfigDefaults::CURSOR_TRAIL_STAMP_SPACING_PX;
+    bool carryStampSpacing = true; // Counts the distance left over from the last frame; off in configs saved before this
     int spriteSizePx = ConfigDefaults::CURSOR_TRAIL_SPRITE_SIZE_PX;
     float tailSizeScale = ConfigDefaults::CURSOR_TRAIL_TAIL_SIZE_SCALE;
     bool useVelocitySize = ConfigDefaults::CURSOR_TRAIL_USE_VELOCITY_SIZE;
@@ -547,6 +602,7 @@ struct CursorTrailConfig {
     bool useGradient = ConfigDefaults::CURSOR_TRAIL_USE_GRADIENT;
     Color tailColor = { ConfigDefaults::CURSOR_TRAIL_TAIL_COLOR_R, ConfigDefaults::CURSOR_TRAIL_TAIL_COLOR_G, ConfigDefaults::CURSOR_TRAIL_TAIL_COLOR_B };
     float opacity = ConfigDefaults::CURSOR_TRAIL_OPACITY;
+    bool linearFade = false; // Vulkan only: keeps the hard dot and the slower fade of configs saved before they matched OpenGL
     std::string blendMode = ConfigDefaults::CURSOR_TRAIL_BLEND_MODE;
     std::string spritePath = ConfigDefaults::CURSOR_TRAIL_SPRITE_PATH;
 };
@@ -594,6 +650,7 @@ struct EyeZoomConfig {
     Color textColor = { 0.0f, 0.0f, 0.0f };
     float textColorOpacity = 1.0f;
     bool slideZoomIn = false;
+    bool openGlAlwaysSlideZoomIn = false; // OpenGL only: keeps sliding with slideZoomIn off, as older versions did
     bool slideMirrorsIn = false;
     int activeOverlayIndex = -1; // -1 = Default (numbered boxes), 0+ = custom overlay index
     std::vector<EyeZoomOverlayConfig> overlays;
@@ -630,6 +687,16 @@ struct KeyRebind {
     bool enabled = true;
     std::string cursorState = kKeyRebindCursorStateAny;
 
+    // Old behaviour kept for saved rebinds.
+    bool sourceCountsForHotkeys = true; // False: a held Ctrl/Shift/Alt/Win source is not seen by key combos
+    bool legacyPauseScanCode = false;   // True: a Pause output is sent with Right Ctrl's scan code
+    bool scrollsAgainOnRelease = false; // True: a scroll output also scrolls when the key is let go
+    void OnOutputKeyEdited() {
+        sourceCountsForHotkeys = true;
+        legacyPauseScanCode = false;
+        scrollsAgainOnRelease = false;
+    }
+
     bool triggerOutputDisabled = false;
     bool useCustomOutput = false;
     bool baseOutputDisabled = false;
@@ -650,6 +717,7 @@ struct KeyRebindsConfig {
     bool allowSystemAltTab = ConfigDefaults::KEY_REBINDS_ALLOW_SYSTEM_ALT_TAB;
     int indicatorMode = ConfigDefaults::KEY_REBINDS_INDICATOR_MODE;
     int indicatorPosition = ConfigDefaults::KEY_REBINDS_INDICATOR_POSITION;
+    bool indicatorTopLeftAtBottomRight = false; // Vulkan only: keeps "Top Left" where older versions drew it
     std::string indicatorImageEnabled;
     std::string indicatorImageDisabled;
     bool allowSystemAltF4 = ConfigDefaults::KEY_REBINDS_ALLOW_SYSTEM_ALT_F4;
@@ -1033,6 +1101,7 @@ struct Config {
     std::string fontPath = ConfigDefaults::CONFIG_DEFAULT_GUI_FONT_PATH;
     std::string lang = "en";
     int fpsLimit = 0;
+    bool fpsLimitOnVulkan = true; // False for a limit saved when it had no effect on Vulkan
     int fpsLimitSleepThreshold = 1000;
     MirrorGammaMode mirrorGammaMode = MirrorGammaMode::Auto;
     // Useful if a specific overlay/driver hook layer is unstable when chained.
@@ -1040,6 +1109,7 @@ struct Config {
     bool allowCursorEscape = false;
     bool confineCursor = false;
     float mouseSensitivity = 1.0f;
+    bool mouseSensitivityExact = true; // See ModeConfig::modeSensitivityExact
     int windowsMouseSpeed = 0;                              // Windows mouse speed override (0 = disabled, 1-20 = override)
     bool hideAnimationsInGame = false;
     bool captureFakeCursor = ConfigDefaults::CONFIG_CAPTURE_FAKE_CURSOR;
@@ -1050,6 +1120,7 @@ struct Config {
     bool useSystemKeyRepeat = ConfigDefaults::CONFIG_USE_SYSTEM_KEY_REPEAT;
     int keyRepeatStartDelay = ConfigDefaults::CONFIG_KEY_REPEAT_START_DELAY;
     int keyRepeatDelay = ConfigDefaults::CONFIG_KEY_REPEAT_DELAY;
+    bool keyRepeatLegacyAuto = false; // Auto means the FilterKeys timing when only the other value is set
     bool basicModeEnabled = false;
     bool restoreWindowedModeOnFullscreenExit = ConfigDefaults::CONFIG_RESTORE_WINDOWED_MODE_ON_FULLSCREEN_EXIT;
     bool disableFullscreenPrompt = false;
@@ -1087,6 +1158,10 @@ struct ProfileMetadata {
     std::string name;
     float color[3] = { kDefaultProfileColor[0], kDefaultProfileColor[1], kDefaultProfileColor[2] };
     ProfileSectionSelection sections;
+    // Set when neither the profile file nor profiles.toml could say which sections the profile owns. The active profile
+    // keeps the guess for the session, and sectionsOnDisk holds what profiles.toml says once it can be read.
+    bool sectionsGuessed = false;
+    ProfileSectionSelection sectionsOnDisk;
 };
 
 struct ProfilesConfig {
@@ -1112,7 +1187,9 @@ bool RenameProfile(const std::string& oldName, const std::string& newName);
 bool UpdateProfileMetadata(const std::string& currentName, const std::string& newName, const float color[3],
                            const ProfileSectionSelection& sections);
 bool SaveProfileSnapshot(const std::string& name, const Config& configSnapshot);
-bool SaveProfileSnapshotIfTracked(const std::string& name, const Config& configSnapshot);
+// outTracked tells a removed or renamed profile from a failed write. processExiting: see SaveConfigImmediate.
+bool SaveProfileSnapshotIfTracked(const std::string& name, const Config& configSnapshot, bool* outTracked = nullptr,
+                                  bool processExiting = false);
 bool MigrateToProfiles();
 
 struct GameViewportGeometry {
@@ -1160,11 +1237,6 @@ struct ModeTransitionAnimation {
     int currentY = 0;
     float progress = 0.0f;
     float moveProgress = 0.0f;
-
-    int lastSentWidth = 0;
-    int lastSentHeight = 0;
-
-    bool wmSizeSent = false;
 };
 
 extern Config g_config;
@@ -1273,23 +1345,23 @@ struct TempSensitivityOverride {
     float sensitivityX = 1.0f;
     float sensitivityY = 1.0f;
     int activeSensHotkeyIndex = -1;
+    bool exactX = true;
+    bool exactY = true;
 };
 extern TempSensitivityOverride g_tempSensitivityOverride;
 extern std::mutex g_tempSensitivityMutex;
 
 void ClearTempSensitivityOverride();
+void OnSensitivityHotkeyRemoved(int index);
 
 extern ModeTransitionAnimation g_modeTransition;
 extern std::mutex g_modeTransitionMutex;
 extern std::atomic<bool> g_skipViewportAnimation;
 extern std::atomic<int> g_wmMouseMoveCount;
 
-// This is a compact snapshot updated atomically for lock-free reads
-struct ViewportTransitionSnapshot {
+struct ViewportTransitionGeometry {
     bool active = false;
     bool isBounceTransition = false;
-    std::string fromModeId;
-    std::string toModeId;
     int fromWidth = 0;
     int fromHeight = 0;
     int fromX = 0;
@@ -1314,8 +1386,16 @@ struct ViewportTransitionSnapshot {
 
     std::chrono::steady_clock::time_point startTime;
 };
+struct ViewportTransitionSnapshot : ViewportTransitionGeometry {
+    std::string fromModeId;
+    std::string toModeId;
+};
 extern ViewportTransitionSnapshot g_viewportTransitionSnapshots[2];
 extern std::atomic<int> g_viewportTransitionSnapshotIndex;
+extern std::shared_mutex g_viewportTransitionSnapshotLock;
+ViewportTransitionGeometry GetViewportTransitionGeometry();
+// False when no transition is active.
+bool GetViewportTransitionTargetModeId(std::string& outModeId);
 
 extern std::string g_lastFrameModeIdBuffers[2];
 extern std::atomic<int> g_lastFrameModeIdIndex;
@@ -1371,7 +1451,7 @@ void CloseSettingsGuiWindow();
 void RenderConfigErrorGUI();
 void RenderPerformanceOverlay(bool showPerformanceOverlay);
 void RenderProfilerOverlay(bool showProfiler, bool showPerformanceOverlay);
-void SetGuiTabSelectionOverride(const char* topLevelTabLabel, const char* inputsSubTabLabel = nullptr);
+void SetGuiTabSelectionOverride(const char* topLevelTabLabel, const char* subTabLabel = nullptr);
 void ClearGuiTabSelectionOverride();
 
 extern std::atomic<bool> g_welcomeToastVisible;
@@ -1395,15 +1475,29 @@ float ComputeGuiScaleFactorFromCachedWindowSize();
 void ConfigureImGuiFontsAndStyleForCurrentContext(float scaleFactor);
 void SaveConfig();
 void SaveConfigImmediate();
+// For settings changed by a hotkey. ProcessDeferredConfigSave saves them once the last change is a moment ago and the
+// settings, which save on their own, are closed. Call it once per frame on the thread that renders the GUI.
+void RequestDeferredConfigSave();
+void ProcessDeferredConfigSave();
+#ifdef TOOLSCREEN_GUI_INTEGRATION_TESTS
+void SetDeferredConfigSaveDelayForTest(uint64_t delayMs);
+#endif
 // processExiting: called from DLL_PROCESS_DETACH at process exit, when every other thread is already gone.
 void SaveConfigImmediate(bool processExiting);
 bool WaitForConfigSaveIdle(int timeoutMs = 3000);
+// SaveConfig runs with the settings window, so edits made just before closing it need one more save from a later frame.
+void RequestSaveAfterGuiClose();
+void SaveConfigAfterGuiClose();
 void ApplyAppearanceConfig();
 void SyncDerivedThemeColors();
+void SwitchToCustomTheme();
 void SaveTheme();
 void LoadTheme();
 void LoadConfig();
+// Cleans the editable config, keeping targets that belong to another profile.
 bool RemoveInvalidHotkeyModeReferences(Config& config);
+// Drops every hotkey target that is not in config.modes.
+bool RemoveMissingHotkeyModes(Config& config, bool logChanges);
 void CopyToClipboard(HWND hwnd, const std::string& text);
 
 std::string GameTransitionTypeToString(GameTransitionType type);
@@ -1419,6 +1513,7 @@ void RebuildHotkeyMainKeys_Internal(); // Internal version - requires locks alre
 void StartModeTransition(const std::string& fromModeId, const std::string& toModeId, int fromWidth, int fromHeight, int fromX, int fromY,
                          int toWidth, int toHeight, int toX, int toY, const ModeConfig& toMode);
 void RetargetActiveModeTransition(const ModeConfig& mode);
+void RenameActiveModeTransitionMode(const std::string& oldId, const std::string& newId);
 void UpdateModeTransition();
 bool IsModeTransitionActive();
 GameTransitionType GetGameTransitionType();

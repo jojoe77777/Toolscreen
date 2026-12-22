@@ -6,8 +6,10 @@ configVersion = 4
 defaultMode = 'Fullscreen'
 fontPath = 'c:\Windows\Fonts\Arial.ttf'
 fpsLimit = 0
+fpsLimitOnVulkan = true
 fpsLimitSleepThreshold = 1000
 mirrorMatchColorspace = 'Auto'
+hotkeysFollowSwappedMouseButtons = true
 guiHotkey = [162, 73]
 borderlessHotkey = [ ]
 hideAnimationsInGame = true
@@ -20,7 +22,9 @@ startupIndicatorImagePath = ''
 startupIndicatorScale = 1.0
 keyRepeatDelay = -1
 keyRepeatStartDelay = -1
+keyRepeatLegacyAuto = false
 mouseSensitivity = 1.0
+mouseSensitivityExact = true
 windowOverlay = []
 windowsMouseSpeed = 0
 
@@ -45,6 +49,7 @@ onlyOnMyScreen = false
 onlyOnObs = false
 lifetimeMs = 150
 stampSpacingPx = 1
+carryStampSpacing = true
 spriteSizePx = 11
 tailSizeScale = 0.7
 useVelocitySize = false
@@ -53,6 +58,7 @@ color = [ 255, 255, 255 ]
 useGradient = false
 tailColor = [ 0, 0, 0 ]
 opacity = 0.8
+linearFade = false
 blendMode = 'Alpha'
 spritePath = ''
 
@@ -251,10 +257,13 @@ mainMode = 'Fullscreen'
 secondaryMode = 'Thin'
 triggerOnHold = false
 triggerOnRelease = false
+cancelReleaseOnAnyKey = true
+blockGrabbedMouseButton = true
 
     [hotkey.conditions]
     exclusions = [ 114 ]
     gameState = []
+    ignoreStatesWithoutSource = true
 
 [[hotkey]]
 altSecondaryModes = []
@@ -264,10 +273,13 @@ mainMode = 'Fullscreen'
 secondaryMode = 'EyeZoom'
 triggerOnHold = false
 triggerOnRelease = false
+cancelReleaseOnAnyKey = true
+blockGrabbedMouseButton = true
 
     [hotkey.conditions]
     exclusions = [ 114 ]
     gameState = []
+    ignoreStatesWithoutSource = true
 
 [[hotkey]]
 altSecondaryModes = []
@@ -277,14 +289,17 @@ mainMode = 'Fullscreen'
 secondaryMode = 'Wide'
 triggerOnHold = false
 triggerOnRelease = false
+cancelReleaseOnAnyKey = true
+blockGrabbedMouseButton = true
 
     [hotkey.conditions]
     exclusions = [ 114 ]
     gameState = []
+    ignoreStatesWithoutSource = true
 
 [[image]]
 background = { color = [ 0, 0, 0 ], enabled = true, opacity = 0.5 }
-border = { color = [ 255, 255, 255 ], enabled = false, radius = 0, width = 4 }
+border = { color = [ 255, 255, 255 ], enabled = false, radius = 0, vulkanOldPlacement = false, width = 4 }
 colorKeys = []
 crop_bottom = 0
 crop_left = 0
@@ -305,6 +320,7 @@ y = 0
 [[mirror]]
 captureHeight = 7
 captureWidth = 23
+clampCaptureToFrame = false
 colorPassthrough = false
 colorSensitivity = 0.001
 colors = { border = [ 0, 0, 0 ], output = [ 255, 255, 255 ], targetColors = [ [ 221, 221, 221 ] ] }
@@ -327,10 +343,12 @@ rawOutput = false
     staticThickness = 2
     staticWidth = 0
     type = 'Dynamic'
+    vulkanUnpadded = false
 
 [[mirror]]
 captureHeight = 7
 captureWidth = 19
+clampCaptureToFrame = false
 colorPassthrough = false
 colorSensitivity = 0.001
 colors = { border = [ 0, 0, 0 ], output = [ 255, 255, 255 ], targetColors = [ [ 233, 109, 77 ] ] }
@@ -358,10 +376,12 @@ rawOutput = false
     staticThickness = 2
     staticWidth = 0
     type = 'Dynamic'
+    vulkanUnpadded = false
 
 [[mirror]]
 captureHeight = 7
 captureWidth = 11
+clampCaptureToFrame = false
 colorPassthrough = false
 colorSensitivity = 0.001
 colors = { border = [ 90, 54, 14 ], output = [ 243, 169, 78 ], targetColors = [ [ 233, 109, 77 ] ] }
@@ -389,10 +409,12 @@ rawOutput = false
     staticThickness = 2
     staticWidth = 0
     type = 'Dynamic'
+    vulkanUnpadded = false
 
 [[mirror]]
 captureHeight = 7
 captureWidth = 11
+clampCaptureToFrame = false
 colorPassthrough = true
 colorSensitivity = 0.001
 colors = { border = [ 51, 88, 48 ], output = [ 0, 0, 0 ], targetColors = [ [ 69, 204, 101 ], [ 69, 203, 101 ] ] }
@@ -420,10 +442,12 @@ rawOutput = false
     staticThickness = 2
     staticWidth = 0
     type = 'Dynamic'
+    vulkanUnpadded = false
 
 [[mirror]]
 captureHeight = 169
 captureWidth = 319
+clampCaptureToFrame = false
 colorPassthrough = true
 colorSensitivity = 0.001
 colors = { border = [ 186, 64, 64 ], output = [ 239, 187, 187 ], targetColors = [ [ 70, 206, 102 ], [ 236, 110, 78 ], [ 228, 70, 196 ], [ 204, 108, 70 ], [ 70, 76, 70 ] ] }
@@ -446,6 +470,7 @@ rawOutput = false
     staticThickness = 3
     staticWidth = 238
     type = 'Static'
+    vulkanUnpadded = false
 
 [[mirrorGroup]]
 mirrors = [
@@ -457,13 +482,16 @@ name = 'Preemptive Pie'
 output = { relativeTo = 'centerViewport', relativeX = 0.0, relativeY = 0.0, scale = 1.0, scaleX = 1.0, scaleY = 1.0, separateScale = false, useRelativePosition = false, x = 0, y = 0 }
 
 [[mode]]
-border = { color = [ 255, 255, 255 ], enabled = false, radius = 0, width = 4 }
+border = { color = [ 255, 255, 255 ], enabled = false, radius = 0, vulkanOldPlacement = false, width = 4 }
 height = 'screenHeight'
 id = 'Fullscreen'
 sources = [ { type = 'Mirror', id = 'Mapless' }, { type = 'Image', id = 'Ninjabrain Bot' } ]
 modeSensitivity = 1.0
 modeSensitivityX = 1.0
 modeSensitivityY = 1.0
+modeSensitivityExact = true
+modeSensitivityXExact = true
+modeSensitivityYExact = true
 sensitivityOverrideEnabled = false
 separateXYSensitivity = false
 stretch = { enabled = true, height = 1440, width = 2560, x = 0, y = 0 }
@@ -492,18 +520,22 @@ windowOverlayIds = []
     gradientAnimation = 'None'
     gradientAnimationSpeed = 1.0
     gradientColorFade = false
+    gradientFromTop = false
     gradientStops = [ { color = [ 0, 0, 0 ], position = 0.0 }, { color = [ 255, 255, 255 ], position = 1.0 } ]
     image = ''
     selectedMode = 'color'
 
 [[mode]]
-border = { color = [ 255, 255, 255 ], enabled = false, radius = 0, width = 4 }
+border = { color = [ 255, 255, 255 ], enabled = false, radius = 0, vulkanOldPlacement = false, width = 4 }
 height = 16384
 id = 'EyeZoom'
 sources = [ { type = 'Mirror', id = 'E Counter' }, { type = 'MirrorGroup', id = 'Preemptive Pie' }, { type = 'Image', id = 'Ninjabrain Bot' } ]
 modeSensitivity = 1.0
 modeSensitivityX = 1.0
 modeSensitivityY = 1.0
+modeSensitivityExact = true
+modeSensitivityXExact = true
+modeSensitivityYExact = true
 sensitivityOverrideEnabled = false
 separateXYSensitivity = false
 stretch = { enabled = false, height = 0, width = 0, x = 0, y = 0 }
@@ -530,18 +562,22 @@ width = 384
     gradientAnimation = 'Wave'
     gradientAnimationSpeed = 0.5
     gradientColorFade = false
+    gradientFromTop = false
     gradientStops = [ { color = [ 84, 11, 128 ], position = 0.0 }, { color = [ 21, 0, 72 ], position = 1.0 } ]
     image = ''
     selectedMode = 'gradient'
 
 [[mode]]
-border = { color = [ 255, 255, 255 ], enabled = false, radius = 0, width = 4 }
+border = { color = [ 255, 255, 255 ], enabled = false, radius = 0, vulkanOldPlacement = false, width = 4 }
 height = 16384
 id = 'Preemptive'
 sources = [ { type = 'Mirror', id = 'E Counter' }, { type = 'MirrorGroup', id = 'Preemptive Pie' } ]
 modeSensitivity = 1.0
 modeSensitivityX = 1.0
 modeSensitivityY = 1.0
+modeSensitivityExact = true
+modeSensitivityXExact = true
+modeSensitivityYExact = true
 sensitivityOverrideEnabled = false
 separateXYSensitivity = false
 stretch = { enabled = false, height = 0, width = 0, x = 0, y = 0 }
@@ -568,18 +604,22 @@ width = 384
     gradientAnimation = 'Wave'
     gradientAnimationSpeed = 0.5
     gradientColorFade = false
+    gradientFromTop = false
     gradientStops = [ { color = [ 84, 11, 128 ], position = 0.0 }, { color = [ 21, 0, 72 ], position = 1.0 } ]
     image = ''
     selectedMode = 'gradient'
 
 [[mode]]
-border = { color = [ 122, 21, 162 ], enabled = true, radius = 0, width = 1 }
+border = { color = [ 122, 21, 162 ], enabled = true, radius = 0, vulkanOldPlacement = false, width = 1 }
 height = 'roundEven(screenHeight * 0.95)'
 id = 'Thin'
 sources = [ { type = 'Mirror', id = 'Mapless' }, { type = 'Mirror', id = 'E Counter' }, { type = 'MirrorGroup', id = 'Preemptive Pie' } ]
 modeSensitivity = 1.0
 modeSensitivityX = 1.0
 modeSensitivityY = 1.0
+modeSensitivityExact = true
+modeSensitivityXExact = true
+modeSensitivityYExact = true
 sensitivityOverrideEnabled = false
 separateXYSensitivity = false
 stretch = { enabled = false, height = 0, width = 0, x = 0, y = 0 }
@@ -606,18 +646,22 @@ width = 'max(330, roundEven(screenWidth / 8))'
     gradientAnimation = 'Wave'
     gradientAnimationSpeed = 0.5
     gradientColorFade = false
+    gradientFromTop = false
     gradientStops = [ { color = [ 84, 11, 128 ], position = 0.0 }, { color = [ 21, 0, 72 ], position = 1.0 } ]
     image = ''
     selectedMode = 'gradient'
 
 [[mode]]
-border = { color = [ 122, 21, 162 ], enabled = true, radius = 0, width = 1 }
+border = { color = [ 122, 21, 162 ], enabled = true, radius = 0, vulkanOldPlacement = false, width = 1 }
 height = 0.25
 id = 'Wide'
 sources = []
 modeSensitivity = 1.0
 modeSensitivityX = 1.0
 modeSensitivityY = 1.0
+modeSensitivityExact = true
+modeSensitivityXExact = true
+modeSensitivityYExact = true
 sensitivityOverrideEnabled = false
 separateXYSensitivity = false
 stretch = { enabled = false, height = 0, width = 0, x = 0, y = 0 }
@@ -644,6 +688,7 @@ width = "roundEven(screenWidth * 0.98)"
     gradientAnimation = 'Wave'
     gradientAnimationSpeed = 0.5
     gradientColorFade = false
+    gradientFromTop = false
     gradientStops = [ { color = [ 84, 11, 128 ], position = 0.0 }, { color = [ 21, 0, 72 ], position = 1.0 } ]
     image = ''
     selectedMode = 'gradient'
