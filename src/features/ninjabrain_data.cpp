@@ -11,6 +11,19 @@ std::atomic<std::shared_ptr<const NinjabrainData>> g_ninjabrainDataSnapshot{
 };
 std::mutex g_ninjabrainDataWriteMutex;
 
+void UpdateNinjabrainData(const std::function<void(NinjabrainData&)>& modifier, bool refreshUpdateTime) {
+	std::lock_guard<std::mutex> lock(g_ninjabrainDataWriteMutex);
+
+	const auto current = g_ninjabrainDataSnapshot.load(std::memory_order_acquire);
+	auto next = std::make_shared<NinjabrainData>(current ? *current : NinjabrainData{});
+	// Modifiers may replace the whole struct, so set the time afterwards in both cases.
+	const auto previousUpdateTime = next->lastUpdateTime;
+	modifier(*next);
+	next->lastUpdateTime = refreshUpdateTime ? std::chrono::steady_clock::now() : previousUpdateTime;
+
+	g_ninjabrainDataSnapshot.store(std::shared_ptr<const NinjabrainData>(std::move(next)), std::memory_order_release);
+}
+
 } // namespace
 
 std::shared_ptr<const NinjabrainData> GetNinjabrainDataSnapshot() {
@@ -26,12 +39,9 @@ void PublishNinjabrainData(NinjabrainData data) {
 }
 
 void ModifyNinjabrainData(const std::function<void(NinjabrainData&)>& modifier) {
-	std::lock_guard<std::mutex> lock(g_ninjabrainDataWriteMutex);
+	UpdateNinjabrainData(modifier, true);
+}
 
-	const auto current = g_ninjabrainDataSnapshot.load(std::memory_order_acquire);
-	auto next = std::make_shared<NinjabrainData>(current ? *current : NinjabrainData{});
-	modifier(*next);
-	next->lastUpdateTime = std::chrono::steady_clock::now();
-
-	g_ninjabrainDataSnapshot.store(std::shared_ptr<const NinjabrainData>(std::move(next)), std::memory_order_release);
+void ClearNinjabrainStreamData(const std::function<void(NinjabrainData&)>& clear) {
+	UpdateNinjabrainData(clear, false);
 }

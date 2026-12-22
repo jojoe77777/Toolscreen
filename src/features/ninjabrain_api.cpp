@@ -10,6 +10,7 @@
 #include <cmath>
 #include <functional>
 #include <limits>
+#include <stdexcept>
 #include <utility>
 
 namespace {
@@ -250,9 +251,10 @@ void ApplyNinjabrainStrongholdEvent(
         }
 
         if (const auto eyeThrows = parsedJson.find("eyeThrows"); eyeThrows != parsedJson.end() && eyeThrows->is_array()) {
-            next.eyeCount = (std::min)(static_cast<int>(eyeThrows->size()), static_cast<int>(next.throws.size()));
+            next.totalEyeCount = static_cast<int>(eyeThrows->size());
+            next.eyeCount = (std::min)(next.totalEyeCount, static_cast<int>(next.throws.size()));
             for (int index = 0; index < next.eyeCount; ++index) {
-                const auto& throwJson = (*eyeThrows)[index];
+                const auto& throwJson = (*eyeThrows)[next.totalEyeCount - next.eyeCount + index];
                 auto& currentThrow = next.throws[index];
                 currentThrow.xInOverworld = throwJson.value("xInOverworld", next.playerX);
                 currentThrow.zInOverworld = throwJson.value("zInOverworld", next.playerZ);
@@ -274,7 +276,7 @@ void ApplyNinjabrainStrongholdEvent(
         if (next.eyeCount > 0 && !next.throws[next.eyeCount - 1].hasCorrectionIncrements) {
             next.correctionIncrements151 = data.correctionIncrements151;
 
-            if (next.eyeCount != data.eyeCount) {
+            if (next.totalEyeCount != data.totalEyeCount) {
                 next.correctionIncrements151 = 0;
             } else {
                 const double previousCorrection = data.throws[data.eyeCount - 1].correction;
@@ -484,7 +486,25 @@ void NinjabrainApiSession::RunStream(
     const std::function<void(const std::string&)>& onMessage,
     const std::function<void()>& onConnect,
     const std::function<void(const std::string&)>& onDisconnect) const {
+    try {
+        ReadStream(stopToken, streamName, path, onMessage, onConnect, onDisconnect);
+    } catch (const std::exception& exception) {
+        // httplib throws for an address it does not support, such as one that starts with https://.
+        InvokeIfPresent(onDisconnect, exception.what());
+        LogNinjabrainApiMessage(
+            "NinjabrainBot API " + std::string(streamName) + " stream stopped: " + exception.what());
+    }
+}
+
+void NinjabrainApiSession::ReadStream(
+    std::stop_token stopToken,
+    const char* streamName,
+    const char* path,
+    const std::function<void(const std::string&)>& onMessage,
+    const std::function<void()>& onConnect,
+    const std::function<void(const std::string&)>& onDisconnect) const {
     httplib::Client client(apiBaseUrl_);
+    if (!client.is_valid()) { throw std::invalid_argument("the API address is not valid"); }
     client.set_keep_alive(true);
     const auto [connectionTimeoutSeconds, connectionTimeoutMicros] =
         SplitDurationForHttplibTimeout(std::chrono::duration_cast<std::chrono::milliseconds>(kNinjabrainConnectionTimeout));
@@ -515,7 +535,12 @@ void NinjabrainApiSession::RunStream(
         " (connection timeout " + std::to_string(connectionTimeoutMs) + " ms, reconnect delay " +
         std::to_string(kNinjabrainReconnectIntervalMs) + " ms).");
 
+    // start() turns the stream back on, so a stop that came just before it has to be repeated here.
     sse.on_open([&, streamName = streamNameString]() {
+        if (stopToken.stop_requested()) {
+            sse.stop();
+            return;
+        }
         const auto now = SteadyClock::now();
         const long long outageDurationMs = DurationToMilliseconds(now - outageStartedAt);
 
@@ -545,7 +570,11 @@ void NinjabrainApiSession::RunStream(
         onMessage(message.data);
     });
     sse.on_error([&, streamName = streamNameString](httplib::Error error) {
-        if (stopToken.stop_requested() || error == httplib::Error::Canceled || error == httplib::Error::Timeout) { return; }
+        if (stopToken.stop_requested()) {
+            sse.stop();
+            return;
+        }
+        if (error == httplib::Error::Canceled || error == httplib::Error::Timeout) { return; }
         lastMessage.clear();
 
         const auto now = SteadyClock::now();

@@ -118,6 +118,13 @@ class NinjabrainApiSession {
         const std::function<void(const std::string&)>& onMessage,
         const std::function<void()>& onConnect,
         const std::function<void(const std::string&)>& onDisconnect) const;
+    void ReadStream(
+        std::stop_token stopToken,
+        const char* streamName,
+        const char* path,
+        const std::function<void(const std::string&)>& onMessage,
+        const std::function<void()>& onConnect,
+        const std::function<void(const std::string&)>& onDisconnect) const;
 
     std::string apiBaseUrl_;
     NinjabrainApiSessionCallbacks callbacks_;

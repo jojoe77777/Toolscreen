@@ -22,7 +22,7 @@ struct BackgroundStopThread {
 
 std::mutex g_ninjabrainClientMutex;
 NinjabrainApiConnectionTracker g_ninjabrainClientStatus;
-std::vector<BackgroundStopThread> g_ninjabrainClientStopThreads;
+auto& g_ninjabrainClientStopThreads = *new std::vector<BackgroundStopThread>; // never destroyed, see g_monitorThread
 uint64_t g_ninjabrainClientGeneration = 0;
 uint64_t g_ninjabrainClientActiveGeneration = 0;
 
@@ -50,7 +50,7 @@ std::string ResolveApiBaseUrl() {
     return NormalizeNinjabrainApiBaseUrl(std::move(apiBaseUrl));
 }
 
-std::unique_ptr<NinjabrainApiSession> g_ninjabrainClientSession;
+auto& g_ninjabrainClientSession = *new std::unique_ptr<NinjabrainApiSession>; // never destroyed, see g_monitorThread
 
 bool IsActiveNinjabrainClientGeneration(uint64_t generation) {
     std::lock_guard<std::mutex> lock(g_ninjabrainClientMutex);
@@ -116,7 +116,7 @@ void StartNinjabrainClient() {
             std::lock_guard<std::mutex> lock(g_ninjabrainClientMutex);
             g_ninjabrainClientStatus.MarkStrongholdDisconnected(error);
         }
-        ModifyNinjabrainData([](NinjabrainData& data) {
+        ClearNinjabrainStreamData([](NinjabrainData& data) {
             ClearNinjabrainStrongholdData(data);
         });
     };
@@ -137,7 +137,7 @@ void StartNinjabrainClient() {
             std::lock_guard<std::mutex> lock(g_ninjabrainClientMutex);
             g_ninjabrainClientStatus.MarkInformationMessagesDisconnected(error);
         }
-        ModifyNinjabrainData([](NinjabrainData& data) {
+        ClearNinjabrainStreamData([](NinjabrainData& data) {
             ClearNinjabrainInformationMessagesData(data);
         });
     };
@@ -158,7 +158,7 @@ void StartNinjabrainClient() {
             std::lock_guard<std::mutex> lock(g_ninjabrainClientMutex);
             g_ninjabrainClientStatus.MarkBoatDisconnected(error);
         }
-        ModifyNinjabrainData([](NinjabrainData& data) {
+        ClearNinjabrainStreamData([](NinjabrainData& data) {
             ClearNinjabrainBoatData(data);
         });
     };
@@ -179,7 +179,7 @@ void StartNinjabrainClient() {
             std::lock_guard<std::mutex> lock(g_ninjabrainClientMutex);
             g_ninjabrainClientStatus.MarkBlindDisconnected(error);
         }
-        ModifyNinjabrainData([](NinjabrainData& data) {
+        ClearNinjabrainStreamData([](NinjabrainData& data) {
             ClearNinjabrainBlindData(data);
         });
     };

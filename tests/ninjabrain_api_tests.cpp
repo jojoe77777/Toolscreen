@@ -115,19 +115,19 @@ struct TestRegistration {
     }                                                                                                                  \
     static void name()
 
-template <typename Predicate>
+template <typename Predicate, typename FailureMessage>
 void WaitFor(
     Predicate&& predicate,
     std::chrono::steady_clock::duration timeout,
     std::chrono::milliseconds pollInterval,
-    const std::string& failureMessage) {
+    FailureMessage&& failureMessage) {
     const auto deadline = std::chrono::steady_clock::now() + timeout;
     while (std::chrono::steady_clock::now() < deadline) {
         if (predicate()) { return; }
         std::this_thread::sleep_for(pollInterval);
     }
 
-    Fail(failureMessage);
+    Fail(failureMessage());
 }
 
 std::string ReadTextFile(const std::filesystem::path& path) {
@@ -293,7 +293,7 @@ class NinjabrainBotProcess {
             },
             kStartupTimeout,
             200ms,
-            "Timed out waiting for the Ninjabrain Bot API to start. Log output:\n" + ReadLog());
+            [&]() { return "Timed out waiting for the Ninjabrain Bot API to start. Log output:\n" + ReadLog(); });
     }
 
     void Stop() {
@@ -876,6 +876,7 @@ TOOLSCREEN_TEST(stronghold_display_distance_uses_nether_scale_when_player_is_in_
 TOOLSCREEN_TEST(stronghold_increment_recovery_without_correction_increments) {
     NinjabrainData data;
     data.eyeCount = 1;
+    data.totalEyeCount = 1;
     data.throws[0].correction = 0.25;
     data.correctionIncrements151 = 3;
 
@@ -958,7 +959,9 @@ TOOLSCREEN_TEST(live_ninjabrain_api_session_reconnects) {
         },
         kStartupTimeout,
         100ms,
-        "Timed out waiting for the initial Ninjabrain Bot snapshots. State: " + DescribeSessionState(sessionState));
+        [&]() {
+            return "Timed out waiting for the initial Ninjabrain Bot snapshots. State: " + DescribeSessionState(sessionState);
+        });
 
     process.Stop();
 
@@ -986,8 +989,10 @@ TOOLSCREEN_TEST(live_ninjabrain_api_session_reconnects) {
         },
         kReconnectTimeout,
         100ms,
-        "Timed out waiting for the client to reconnect to the Ninjabrain Bot API. State: " +
-            DescribeSessionState(sessionState));
+        [&]() {
+            return "Timed out waiting for the client to reconnect to the Ninjabrain Bot API. State: " +
+                   DescribeSessionState(sessionState);
+        });
 
     session.Stop();
 }

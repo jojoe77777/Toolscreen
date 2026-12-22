@@ -68,6 +68,7 @@ struct NinjabrainData {
 
     std::array<NinjabrainThrow, kNinjabrainThrowLimit> throws{};
     int eyeCount = 0;
+    int totalEyeCount = 0; // Includes older throws that do not fit in throws
 
     double lastAngle = 0.0;
     double prevAngle = 0.0;
@@ -96,7 +97,7 @@ struct NinjabrainData {
 
     // For NB 1.5.1 increment recovery: integer counter incremented/decremented by 1
     // per SSE event (one event = one hotkey press = one click). Never uses division.
-    // Reset to 0 when eyeCount changes. Unused when hasCorrectionIncrements is true.
+    // Reset to 0 when totalEyeCount changes. Unused when hasCorrectionIncrements is true.
     int correctionIncrements151 = 0;
 
     std::string resultType = "NONE";
@@ -119,3 +120,5 @@ inline double GetNinjabrainPredictionDisplayDistance(
 std::shared_ptr<const NinjabrainData> GetNinjabrainDataSnapshot();
 void PublishNinjabrainData(NinjabrainData data);
 void ModifyNinjabrainData(const std::function<void(NinjabrainData&)>& modifier);
+// Like ModifyNinjabrainData, but keeps lastUpdateTime. A lost stream is not new data for "hide if stale".
+void ClearNinjabrainStreamData(const std::function<void(NinjabrainData&)>& clear);
