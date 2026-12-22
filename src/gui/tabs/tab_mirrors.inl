@@ -219,7 +219,8 @@ if (BeginSelectableSettingsNestedTabItem(trc("tabs.mirrors"))) {
 
             auto syncMirrorCaptureSettings = [&]() {
                 UpdateMirrorCaptureSettings(mirror.name, mirror.captureWidth, mirror.captureHeight, mirror.border, mirror.colors,
-                                            mirror.colorSensitivity, mirror.rawOutput, mirror.colorPassthrough,
+                                            mirror.hideWhenOutputTransparent, mirror.colorSensitivity, mirror.rawOutput,
+                                            mirror.colorPassthrough,
                                             mirror.gradientOutput, mirror.gradient);
                 std::unique_lock<std::shared_mutex> lock(g_mirrorInstancesMutex);
                 auto it = g_mirrorInstances.find(mirror.name);

@@ -24,15 +24,14 @@ static std::mutex g_vcMutex;
 static std::string g_vcLastError;
 static std::atomic<LONGLONG> g_vcLastCaptureTick{ 0 };
 static std::atomic<int> g_vcForcedCaptureFrames{ 0 };
-
-// Pending-resize debounce state (lock-free)
-static std::atomic<uint32_t> g_vcPendingResizeWidth{ 0 };
-static std::atomic<uint32_t> g_vcPendingResizeHeight{ 0 };
-static std::atomic<ULONGLONG> g_vcPendingResizeRequestedMs{ 0 };
+static ULONGLONG g_vcStopRequestedMs = 0; // guarded by g_vcMutex
+static void (*g_vcBeforeUnmap)() = nullptr; // guarded by g_vcMutex
 
 constexpr int kVirtualCameraDefaultFps = 60;
 constexpr int kVirtualCameraLimitedFps = 30;
-constexpr ULONGLONG kVirtualCameraResizeDebounceMs = 150;
+// Programs reading the camera poll the queue state once per frame and reopen it (new size, new mapping) only after
+// they have seen it stop, so a restart waits this long.
+constexpr ULONGLONG kVirtualCameraRestartDelayMs = 500;
 constexpr int kVirtualCameraForcedFramesAfterReinit = 6;
 
 #define VIDEO_NAME L"OBSVirtualCamVideo"
@@ -69,7 +68,6 @@ struct VirtualCameraState {
     uint32_t capacityHeight = 0;
     uint32_t frameCapacityBytes = 0;
     uint64_t interval = 10000000ULL / kVirtualCameraDefaultFps;
-    LARGE_INTEGER lastFrameTime = {};
     LARGE_INTEGER perfFreq = {};
     bool active = false;
     bool stopPending = false;
@@ -130,65 +128,9 @@ static void SyncVirtualCameraIntervalLocked() {
 }
 
 
-// Record pending resize; actual resize is debounced and applied by FlushPendingVirtualCameraResize().
-void OnGameWindowResized(uint32_t newWidth, uint32_t newHeight) {
-    if (!IsVirtualCameraActive()) { return; }
-    if ((newWidth & 1U) != 0) { newWidth -= 1; }
-    if ((newHeight & 1U) != 0) { newHeight -= 1; }
-    if (newWidth < 2 || newHeight < 2) { return; }
-
-    g_vcPendingResizeWidth.store(newWidth, std::memory_order_relaxed);
-    g_vcPendingResizeHeight.store(newHeight, std::memory_order_relaxed);
-    g_vcPendingResizeRequestedMs.store(GetTickCount64(), std::memory_order_release);
-}
-
-// Internal: full stop-and-restart reinit. Used when in-place resize is not possible.
-static bool ReinitializeVirtualCamera(uint32_t width, uint32_t height) {
-    if ((width & 1U) != 0) { width -= 1; }
-    if ((height & 1U) != 0) { height -= 1; }
-    if (width < 2 || height < 2) { return false; }
-
-    if (IsVirtualCameraActive()) { StopVirtualCamera(); }
-
-    if (!StartVirtualCamera(width, height)) {
-        Log("Virtual Camera: Reinit after resize failed - " + GetVirtualCameraError());
-        return false;
-    }
-
-    if (GetRenderBackend() != RenderBackend::Vulkan) {
-        ResetSameThreadVirtualCameraCaptureState();
-    }
-    return true;
-}
-
-bool FlushPendingVirtualCameraResize() {
-    const ULONGLONG requestedMs = g_vcPendingResizeRequestedMs.load(std::memory_order_acquire);
-    if (requestedMs == 0) { return false; }
-
-    const ULONGLONG now = GetTickCount64();
-    if ((now - requestedMs) < kVirtualCameraResizeDebounceMs) { return false; }
-
-    // Consume the pending resize
-    const uint32_t width = g_vcPendingResizeWidth.load(std::memory_order_relaxed);
-    const uint32_t height = g_vcPendingResizeHeight.load(std::memory_order_relaxed);
-    g_vcPendingResizeRequestedMs.store(0, std::memory_order_release);
-
-    if (width < 2 || height < 2) { return false; }
-    if (!IsVirtualCameraActive()) { return false; }
-
-    // Check if already at the desired size
-    uint32_t currentW = 0, currentH = 0;
-    if (GetVirtualCameraResolution(currentW, currentH) && currentW == width && currentH == height) {
-        return false;
-    }
-
-    return EnsureVirtualCameraSize(width, height);
-}
-
 void RequestVirtualCameraRecoveryFrames() {
     std::lock_guard<std::mutex> lock(g_vcMutex);
     g_vcLastCaptureTick.store(0, std::memory_order_release);
-    g_vcState.lastFrameTime.QuadPart = 0;
     ForceVirtualCameraCaptureFrames(kVirtualCameraForcedFramesAfterReinit);
 }
 
@@ -273,38 +215,6 @@ static void PublishBlankVirtualCameraFrameLocked(uint32_t width, uint32_t height
     if (g_vcState.ts[0]) { *g_vcState.ts[0] = 0; }
 
     MemoryBarrier();
-}
-
-static bool ResetVirtualCameraStateLocked(uint32_t width, uint32_t height, const char* reason) {
-    if (!g_vcState.active || !g_vcState.header || width < 2 || height < 2) { return false; }
-    if (g_vcState.gpuLeaseCount != 0) { return false; }
-
-    const uint32_t requiredFrameBytes = width * height * 3 / 2;
-    if (requiredFrameBytes > g_vcState.frameCapacityBytes) { return false; }
-
-    g_vcState.width = width;
-    g_vcState.height = height;
-    g_vcState.lastFrameTime.QuadPart = 0;
-    g_vcLastCaptureTick.store(0, std::memory_order_release);
-    SyncVirtualCameraIntervalLocked();
-
-    g_vcState.header->cx = width;
-    g_vcState.header->cy = height;
-    g_vcState.header->interval = g_vcState.interval;
-
-    for (int i = 0; i < 3; ++i) {
-        if (g_vcState.ts[i]) { *g_vcState.ts[i] = 0; }
-        FillVirtualCameraFrameBlack(g_vcState.frame[i], width, height, g_vcState.frameCapacityBytes);
-    }
-
-    PublishBlankVirtualCameraFrameLocked(width, height);
-    ForceVirtualCameraCaptureFrames(kVirtualCameraForcedFramesAfterReinit);
-
-    MemoryBarrier();
-
-    g_vcLastError.clear();
-    Log(std::string("Virtual Camera: Reinitialized ") + reason + " at " + std::to_string(width) + "x" + std::to_string(height));
-    return true;
 }
 
 // Single pass: computes Y for every pixel and UV for every 2x2 block simultaneously
@@ -449,6 +359,10 @@ bool StartVirtualCamera(uint32_t width, uint32_t height) {
         g_vcLastError = "Virtual camera already active";
         return true;
     }
+    if (g_vcStopRequestedMs != 0 && GetTickCount64() - g_vcStopRequestedMs < kVirtualCameraRestartDelayMs) {
+        g_vcLastError = "Virtual camera is restarting";
+        return false;
+    }
 
     if (!IsVirtualCameraDriverInstalled()) {
         g_vcLastError = "OBS Virtual Camera driver not installed";
@@ -465,7 +379,6 @@ bool StartVirtualCamera(uint32_t width, uint32_t height) {
     const int targetFps = GetVirtualCameraTargetFps();
     g_vcState.interval = GetVirtualCameraInterval100ns(targetFps);
     QueryPerformanceFrequency(&g_vcState.perfFreq);
-    g_vcState.lastFrameTime.QuadPart = 0;
     g_vcLastCaptureTick.store(0, std::memory_order_release);
 
     uint32_t allocWidth = 0;
@@ -582,6 +495,7 @@ bool StartVirtualCamera(uint32_t width, uint32_t height) {
 static void FinalizeVirtualCameraStopLocked() {
     if (g_vcState.gpuLeaseCount != 0) return;
     if (g_vcState.header) {
+        if (g_vcBeforeUnmap) { g_vcBeforeUnmap(); }
         UnmapViewOfFile(g_vcState.header);
         g_vcState.header = nullptr;
     }
@@ -602,7 +516,6 @@ static void FinalizeVirtualCameraStopLocked() {
     g_vcState.capacityWidth = 0;
     g_vcState.capacityHeight = 0;
     g_vcState.frameCapacityBytes = 0;
-    g_vcState.lastFrameTime.QuadPart = 0;
     g_vcState.stopPending = false;
     std::fill(
         std::begin(g_vcState.gpuSlotReserved),
@@ -619,6 +532,7 @@ void StopVirtualCamera() {
 
     g_vcState.active = false;
     g_vcState.stopPending = true;
+    g_vcStopRequestedMs = GetTickCount64();
     if (g_vcState.header) {
         g_vcState.header->state = SHARED_QUEUE_STATE_STOPPING;
         MemoryBarrier();
@@ -677,36 +591,15 @@ bool EnsureVirtualCameraSize(uint32_t width, uint32_t height) {
         std::lock_guard<std::mutex> lock(g_vcMutex);
         if (!g_vcState.active) { return false; }
         if (g_vcState.width == width && g_vcState.height == height) { return true; }
-        if (g_vcState.gpuLeaseCount != 0) {
-            g_vcPendingResizeWidth.store(width, std::memory_order_relaxed);
-            g_vcPendingResizeHeight.store(height, std::memory_order_relaxed);
-            g_vcPendingResizeRequestedMs.store(
-                GetTickCount64(), std::memory_order_release);
-            return true;
-        }
-        if (ResetVirtualCameraStateLocked(width, height, "for size change")) {
-            if (GetRenderBackend() != RenderBackend::Vulkan) {
-                ResetSameThreadVirtualCameraCaptureState();
-            }
-            return true;
-        }
     }
 
-    Log("Virtual Camera: Size change exceeds current shared-memory capacity, recreating producer");
-
+    Log("Virtual Camera: Restarting at " + std::to_string(width) + "x" + std::to_string(height));
     StopVirtualCamera();
-    if (!StartVirtualCamera(width, height)) {
-        Log("Virtual Camera: Resize failed - " + GetVirtualCameraError());
-        return false;
-    }
-
     if (GetRenderBackend() != RenderBackend::Vulkan) {
         ResetSameThreadVirtualCameraCaptureState();
     }
     return true;
 }
-
-
 
 bool GetVirtualCameraResolution(uint32_t& outWidth, uint32_t& outHeight) {
     std::lock_guard<std::mutex> lock(g_vcMutex);
@@ -728,17 +621,6 @@ bool WriteVirtualCameraFrame(const uint8_t* rgba_data, uint32_t width, uint32_t 
 
     if (!g_vcState.active || !g_vcState.header) { return false; }
     SyncVirtualCameraIntervalLocked();
-
-    // FPS limiting before any work (lock-free fast path)
-    LARGE_INTEGER now;
-    QueryPerformanceCounter(&now);
-    if (g_vcState.lastFrameTime.QuadPart != 0) {
-        LONGLONG elapsed = now.QuadPart - g_vcState.lastFrameTime.QuadPart;
-        LONGLONG minTicks = GetVirtualCameraMinTicks();
-        if (elapsed < minTicks) {
-            return true;
-        }
-    }
 
     if (width != g_vcState.width || height != g_vcState.height) { return false; }
 
@@ -767,7 +649,6 @@ bool WriteVirtualCameraFrame(const uint8_t* rgba_data, uint32_t width, uint32_t 
         frameCount++;
     }
 
-    g_vcState.lastFrameTime = now;
     return true;
 }
 
@@ -787,17 +668,6 @@ bool WriteVirtualCameraFrameNV12Planes(const uint8_t* y_plane, const uint8_t* uv
 
     if (!g_vcState.active || !g_vcState.header) { return false; }
     SyncVirtualCameraIntervalLocked();
-
-    // FPS limiting (lock-free integer comparison)
-    LARGE_INTEGER now;
-    QueryPerformanceCounter(&now);
-    if (g_vcState.lastFrameTime.QuadPart != 0) {
-        LONGLONG elapsed = now.QuadPart - g_vcState.lastFrameTime.QuadPart;
-        LONGLONG minTicks = GetVirtualCameraMinTicks();
-        if (elapsed < minTicks) {
-            return true;
-        }
-    }
 
     if (width != g_vcState.width || height != g_vcState.height) { return false; }
 
@@ -819,7 +689,6 @@ bool WriteVirtualCameraFrameNV12Planes(const uint8_t* y_plane, const uint8_t* uv
 
     MemoryBarrier();
 
-    g_vcState.lastFrameTime = now;
     return true;
 }
 
@@ -872,9 +741,6 @@ bool PublishVirtualCameraGpuFrame(const VirtualCameraGpuFrame& frame) {
         g_vcState.header->read_idx = frame.writeIndex;
         g_vcState.header->state = SHARED_QUEUE_STATE_READY;
         MemoryBarrier();
-        LARGE_INTEGER now{};
-        QueryPerformanceCounter(&now);
-        g_vcState.lastFrameTime = now;
         published = true;
     }
     if (g_vcState.stopPending && g_vcState.gpuLeaseCount == 0) {
@@ -896,6 +762,11 @@ void AbandonVirtualCameraGpuFrame(const VirtualCameraGpuFrame& frame) {
         FinalizeVirtualCameraStopLocked();
         Log("Virtual Camera: Stopped after abandoned Vulkan frame retirement");
     }
+}
+
+void SetVirtualCameraBeforeUnmapCallback(void (*callback)()) {
+    std::lock_guard<std::mutex> lock(g_vcMutex);
+    g_vcBeforeUnmap = callback;
 }
 
 bool IsVirtualCameraActive() { return g_virtualCameraActive.load(std::memory_order_acquire); }

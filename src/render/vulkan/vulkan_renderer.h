@@ -5,9 +5,21 @@
 
 #include <atomic>
 #include <array>
+#include <chrono>
 #include <cstdint>
+#include <functional>
 #include <string>
+#include <unordered_map>
 #include <vector>
+
+struct ImDrawList;
+struct ImGuiWindow;
+struct ImVec2;
+struct BackgroundConfig;
+struct BorderConfig;
+struct KeyRebindsConfig;
+struct MirrorCaptureConfig;
+struct MirrorConfig;
 
 namespace VulkanHooks {
 struct DeviceDispatch;
@@ -98,5 +110,60 @@ bool TryGetPresentedPixelForTests(int x, int y, std::array<float, 4>& color);
 // Render thread only. Copies the next presented frame (RGBA, top row first) for tests instead of to the clipboard.
 void RequestFrameCaptureForTests();
 bool TryGetFrameCaptureForTests(std::vector<uint8_t>& rgba, int& width, int& height);
+
+// Parts of the overlay pass that need no Vulkan device, so the GUI integration tests can run them.
+
+// Capture pixels added on each side of a mirror for its dynamic border, as the OpenGL mirror target has.
+int GetMirrorBorderPadding(const MirrorConfig& mirror);
+// Draws a border around the outside of a rectangle, as the OpenGL RenderGameBorder does. radius is the inner corner radius.
+void AddOutsideBorder(ImDrawList* draw, const ImVec2& minimum, const ImVec2& maximum, unsigned int color, int width,
+                      int radius);
+// The border of an image, window or browser overlay, and that of the game viewport or the EyeZoom clone.
+void AddOverlayBorder(ImDrawList* draw, const ImVec2& minimum, const ImVec2& maximum, unsigned int color,
+                      const BorderConfig& border);
+void AddViewportBorder(ImDrawList* draw, const ImVec2& minimum, const ImVec2& maximum, unsigned int color,
+                       const BorderConfig& border);
+// The part of the game frame that a mirror input captures. False when the frame holds none of it.
+bool GetMirrorCaptureRect(const MirrorConfig& mirror, const MirrorCaptureConfig& input, int sourceW, int sourceH, int& x, int& y,
+                          int& width, int& height);
+// The gradient color at u, v, which run from 0 to 1 from the left and the top of the screen.
+unsigned int GetBackgroundGradientColor(const BackgroundConfig& background, float u, float v, float elapsedSeconds);
+ImVec2 GetRebindIndicatorPosition(const KeyRebindsConfig& rebinds, float screenW, float screenH, float drawW, float drawH,
+                                  float margin);
+// The texture cache key of an image. Mode backgrounds have their own keys, because an image overlay can have a mode's name.
+std::string GetTextureAssetKey(bool background, const std::string& id);
+// The image last requested for a texture that a setting chooses, such as the cursor trail sprite. An empty path is the
+// bundled image.
+struct TextureSource {
+    std::string path;
+    int64_t writeTime = 0;
+    bool loaded = false;
+    std::chrono::steady_clock::time_point requestedAt{};
+};
+using TextureSources = std::unordered_map<std::string, TextureSource>;
+// True, and records the request, when the image is new or changed, or did not load within a few seconds. With
+// retryUnfinished, an image that has not loaded yet is requested again at once.
+bool RequestTextureSource(TextureSources& sources, const std::string& id, const std::string& path, int64_t writeTime,
+                          bool retryUnfinished, std::chrono::steady_clock::time_point now);
+// Records that an image finished decoding. False when the setting names another file by now.
+bool AcceptDecodedTexture(TextureSources& sources, const std::string& id, const std::string& path);
+// True for the settings window, the keyboard layout window and popups or tooltips, including their child windows.
+bool IsSettingsGuiWindow(const ImGuiWindow* window, const ImGuiWindow* settingsWindow,
+                         const ImGuiWindow* keyboardLayoutWindow);
+// Runs content between ImGui::NewFrame and ImGui::Render. If it throws, logs the exception, closes what it left open in
+// ImGui and returns false.
+bool RunImGuiContent(const char* stage, const std::function<void()>& content);
+struct GuiHotkeyPollState {
+    bool chordWasDown = false;
+    bool wasForeground = false;
+    std::chrono::steady_clock::time_point lastPoll{};
+};
+// Records one poll of the GUI hotkey's keys. True if the chord was newly pressed while the game was in front, unless the
+// window procedure handled that press already.
+bool UpdateGuiHotkeyPoll(GuiHotkeyPollState& state, std::chrono::steady_clock::time_point now, bool isForeground,
+                         bool chordDown, bool chordPressedSinceLastPoll, bool handledByWindow);
+// A left, right or middle click set as the GUI hotkey opens the GUI but keeps working as a click inside it. The side
+// buttons do nothing in the GUI, so they close it again.
+bool GuiHotkeyIsClickInGui(uint32_t mainKey);
 
 } // namespace VulkanRenderer

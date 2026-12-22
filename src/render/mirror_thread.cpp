@@ -1231,7 +1231,9 @@ void SubmitFrameCapture(GLuint gameTexture, int width, int height) {
 }
 
 static void ComputeMirrorRenderCache(MirrorInstance* inst, const ThreadedMirrorConfig& conf, int gameW, int gameH, int screenW, int screenH,
-                                     int finalX, int finalY, int finalW, int finalH, bool writeToBack) {
+                                     int finalX, int finalY, int finalW, int finalH, bool writeToBack,
+                                     bool stretchWithViewport) {
+    const bool stretched = stretchWithViewport && !conf.outputRelativeTo.ends_with("Screen");
     auto& cache = writeToBack ? inst->cachedRenderStateBack : inst->cachedRenderState;
 
     float scaleX = conf.outputSeparateScale ? conf.outputScaleX : conf.outputScale;
@@ -1240,12 +1242,15 @@ static void ComputeMirrorRenderCache(MirrorInstance* inst, const ThreadedMirrorC
         cache.outputScaleX == conf.outputScaleX && cache.outputScaleY == conf.outputScaleY && cache.outputX == conf.outputX &&
         cache.outputY == conf.outputY && cache.outputRelativeTo == conf.outputRelativeTo && cache.gameW == gameW && cache.gameH == gameH &&
         cache.screenW == screenW && cache.screenH == screenH && cache.finalX == finalX && cache.finalY == finalY &&
-        cache.finalW == finalW && cache.finalH == finalH && cache.fbo_w == inst->fbo_w && cache.fbo_h == inst->fbo_h) {
+        cache.finalW == finalW && cache.finalH == finalH && cache.fbo_w == inst->fbo_w && cache.fbo_h == inst->fbo_h &&
+        cache.stretched == stretched) {
         return;
     }
 
-    int outW = static_cast<int>(inst->fbo_w * scaleX);
-    int outH = static_cast<int>(inst->fbo_h * scaleY);
+    const float stretchX = stretched && gameW > 0 && finalW > 0 ? static_cast<float>(finalW) / gameW : 1.0f;
+    const float stretchY = stretched && gameH > 0 && finalH > 0 ? static_cast<float>(finalH) / gameH : 1.0f;
+    int outW = static_cast<int>(static_cast<int>(inst->fbo_w * scaleX) * stretchX);
+    int outH = static_cast<int>(static_cast<int>(inst->fbo_h * scaleY) * stretchY);
 
     MirrorConfig tempConf;
     tempConf.output.scale = conf.outputScale;
@@ -1257,7 +1262,8 @@ static void ComputeMirrorRenderCache(MirrorInstance* inst, const ThreadedMirrorC
     tempConf.output.relativeTo = conf.outputRelativeTo;
 
     int screenX, screenY;
-    CalculateFinalScreenPos(&tempConf, *inst, gameW, gameH, finalX, finalY, finalW, finalH, screenW, screenH, screenX, screenY);
+    CalculateFinalScreenPos(&tempConf, *inst, gameW, gameH, finalX, finalY, finalW, finalH, screenW, screenH, screenX, screenY,
+                            stretchX, stretchY);
 
     float nx1 = (static_cast<float>(screenX) / screenW) * 2.0f - 1.0f;
     float ny2 = 1.0f - (static_cast<float>(screenY) / screenH) * 2.0f;
@@ -1284,6 +1290,7 @@ static void ComputeMirrorRenderCache(MirrorInstance* inst, const ThreadedMirrorC
     cache.finalH = finalH;
     cache.fbo_w = inst->fbo_w;
     cache.fbo_h = inst->fbo_h;
+    cache.stretched = stretched;
     cache.outW = outW;
     cache.outH = outH;
     cache.mirrorScreenX = screenX;
@@ -1900,11 +1907,13 @@ static bool RenderMirrorToBuffer(MirrorInstance* inst, const ThreadedMirrorConfi
                 }
             }
 
-            if (!stateCache || !stateCache->filterOutputColorValid || !MT_ColorEquals(stateCache->filterOutputColor, conf.outputColor)) {
-                glUniform4f(mt_filterShaderLocs.outputColor, conf.outputColor.r, conf.outputColor.g, conf.outputColor.b,
-                            conf.outputColor.a);
+            // The border and content passes find matched pixels by their alpha, so keep it above zero for a transparent color.
+            Color filterColor = conf.outputColor;
+            if (!conf.hideWhenOutputTransparent) { filterColor.a = (std::max)(filterColor.a, 1.0f / 255.0f); }
+            if (!stateCache || !stateCache->filterOutputColorValid || !MT_ColorEquals(stateCache->filterOutputColor, filterColor)) {
+                glUniform4f(mt_filterShaderLocs.outputColor, filterColor.r, filterColor.g, filterColor.b, filterColor.a);
                 if (stateCache) {
-                    stateCache->filterOutputColor = conf.outputColor;
+                    stateCache->filterOutputColor = filterColor;
                     stateCache->filterOutputColorValid = true;
                 }
             }
@@ -2315,6 +2324,21 @@ void CleanupMirrorCaptureGpuResources() {
     MT_CleanupShaders();
 }
 
+void DiscardUnusedMirrorCaptureResources(const std::unordered_set<std::string>& mirrorNames) {
+    std::erase_if(g_sameThreadMirrorFbos, [&](auto& entry) {
+        if (mirrorNames.contains(entry.first)) { return false; }
+        MT_DeleteMirrorFbos(entry.second);
+        return true;
+    });
+    std::erase_if(g_sameThreadSourceRectGpuCaches, [&](auto& entry) {
+        if (mirrorNames.contains(entry.first)) { return false; }
+        MT_DeleteSourceRectGpuCacheEntry(entry.second);
+        return true;
+    });
+}
+
+size_t GetMirrorCaptureResourceCountForTests() { return g_sameThreadMirrorFbos.size() + g_sameThreadSourceRectGpuCaches.size(); }
+
 static void EnsureSameThreadMirrorCaptureResources() {
     if (g_sameThreadCaptureVAO != 0 && g_sameThreadCaptureVBO != 0) { return; }
 
@@ -2407,6 +2431,7 @@ static void PopulateThreadedMirrorConfig(ThreadedMirrorConfig& conf, const Mirro
     conf.gradient = mirror.gradient;
     conf.targetColors = mirror.colors.targetColors;
     conf.outputColor = mirror.colors.output;
+    conf.hideWhenOutputTransparent = mirror.hideWhenOutputTransparent;
     conf.borderColor = mirror.colors.border;
     conf.colorSensitivity = mirror.colorSensitivity;
     MT_CopyNormalizedCaptureInputs(mirror.input, conf.input);
@@ -2458,7 +2483,8 @@ void SwapMirrorBuffers() {
 }
 
 bool RenderMirrorCapturesOnCurrentThread(const std::vector<ThreadedMirrorConfig>& activeMirrorConfigs, GLuint sourceTexture, int gameW,
-                                         int gameH, int screenW, int screenH, int finalX, int finalY, int finalW, int finalH) {
+                                         int gameH, int screenW, int screenH, int finalX, int finalY, int finalW, int finalH,
+                                         bool stretchWithViewport) {
     MT_DrainPendingSameThreadGlDeletes();
 
     if (activeMirrorConfigs.empty() || sourceTexture == 0 || gameW <= 0 || gameH <= 0) { return false; }
@@ -2602,7 +2628,8 @@ bool RenderMirrorCapturesOnCurrentThread(const std::vector<ThreadedMirrorConfig>
                     }
                 }
             }
-            ComputeMirrorRenderCache(inst, conf, gameW, gameH, screenW, screenH, finalX, finalY, finalW, finalH, false);
+            ComputeMirrorRenderCache(inst, conf, gameW, gameH, screenW, screenH, finalX, finalY, finalW, finalH, false,
+                                     stretchWithViewport);
             inst->capturedAsRawOutput = conf.rawOutput;
             if (inst->gpuFence && glIsSync(inst->gpuFence)) { glDeleteSync(inst->gpuFence); }
             inst->gpuFence = nullptr;
@@ -2751,8 +2778,8 @@ void UpdateMirrorInputRegions(const std::string& mirrorName, const std::vector<M
 }
 
 void UpdateMirrorCaptureSettings(const std::string& mirrorName, int captureWidth, int captureHeight, const MirrorBorderConfig& border,
-                                 const MirrorColors& colors, float colorSensitivity, bool rawOutput, bool colorPassthrough,
-                                 bool gradientOutput, const GradientConfig& gradient) {
+                                 const MirrorColors& colors, bool hideWhenOutputTransparent, float colorSensitivity, bool rawOutput,
+                                 bool colorPassthrough, bool gradientOutput, const GradientConfig& gradient) {
     std::lock_guard<std::mutex> lock(g_threadedMirrorConfigMutex);
     for (auto& conf : g_threadedMirrorConfigs) {
         if (conf.name == mirrorName) {
@@ -2772,6 +2799,7 @@ void UpdateMirrorCaptureSettings(const std::string& mirrorName, int captureWidth
 
             conf.targetColors = colors.targetColors;
             conf.outputColor = colors.output;
+            conf.hideWhenOutputTransparent = hideWhenOutputTransparent;
             conf.borderColor = colors.border;
             conf.colorSensitivity = colorSensitivity;
             conf.rawOutput = rawOutput;

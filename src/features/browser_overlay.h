@@ -11,6 +11,18 @@
 #include <string>
 #include <vector>
 
+// Starts the address with "https://" ("http://" for this PC and plain IP addresses) if it only lacks that, like
+// "twitch.tv/name". Empty for anything else.
+std::string GetBrowserOverlayRetryUrl(const std::string& url);
+
+bool ShouldReloadBrowserOverlay(bool reloadRequested, int reloadIntervalMs, long long msSinceLastReload);
+
+// The entry after lastServed, starting over at the end, so every overlay gets its turn.
+template <typename Map> typename Map::iterator NextBrowserOverlayInTurn(Map& pending, const std::string& lastServed) {
+    auto it = pending.upper_bound(lastServed);
+    return it != pending.end() ? it : pending.begin();
+}
+
 struct BrowserOverlayTextureFrame {
     GLuint textureId = 0;
     int textureWidth = 0;

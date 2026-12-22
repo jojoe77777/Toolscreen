@@ -9,6 +9,7 @@
 #include <wrl.h>
 #include <array>
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <condition_variable>
 #include <filesystem>
@@ -34,6 +35,8 @@ constexpr int kBrowserOverlayOffscreenPos = -32000;
 constexpr size_t kBrowserOverlayMaxFrameBytes = 100ull * 1024ull * 1024ull;
 constexpr size_t kBrowserOverlayUploadPboCount = 3;
 constexpr size_t kBrowserOverlayEnvironmentCount = 4;
+constexpr int kBrowserOverlayMaxRecreateAttempts = 5;
+constexpr auto kBrowserOverlayRecreateDelay = std::chrono::seconds(5);
 
 struct BrowserOverlayEnvironmentState {
     ComPtr<ICoreWebView2Environment> environment;
@@ -66,7 +69,7 @@ struct BrowserOverlayCacheEntry {
     int browserWidth = 1280;
     int browserHeight = 720;
     int fps = 15;
-    bool transparentBackground = false;
+    std::atomic<bool> transparentBackground{ false };
     bool muteAudio = true;
     bool hardwareAcceleration = true;
     bool allowSystemMediaKeys = true;
@@ -75,6 +78,7 @@ struct BrowserOverlayCacheEntry {
     bool markedForRemoval = false;
 
     HWND hostWindow = nullptr;
+    ComPtr<ICoreWebView2Environment> environment; // The one the controller was created from
     ComPtr<ICoreWebView2Controller> controller;
     ComPtr<ICoreWebView2> webview;
     EventRegistrationToken contentLoadingToken{};
@@ -85,6 +89,9 @@ struct BrowserOverlayCacheEntry {
     bool controllerCreationPending = false;
     bool controllerCreationFailed = false;
     bool pendingReload = false;
+    bool needsRecreate = false; // The browser process is gone, so the controller cannot be used again
+    int recreateAttempts = 0;
+    std::chrono::steady_clock::time_point lastRecreateTime{};
     uint64_t latestQueuedDecodeSequence = 0;
     std::chrono::steady_clock::time_point lastCaptureTime{};
     std::chrono::steady_clock::time_point lastReloadTime{};
@@ -93,6 +100,7 @@ struct BrowserOverlayCacheEntry {
     std::unique_ptr<BrowserOverlayRenderData> readyBuffer = std::make_unique<BrowserOverlayRenderData>();
     std::unique_ptr<BrowserOverlayRenderData> backBuffer = std::make_unique<BrowserOverlayRenderData>();
     std::atomic<bool> hasNewFrame{ false };
+    std::mutex producerMutex; // Guards writeBuffer: the decode thread and the window capture both fill it. Lock before swapMutex
     std::mutex swapMutex;
     std::mutex renderStateMutex;
 
@@ -141,21 +149,22 @@ struct PixelStoreStateGuard {
     }
 };
 
-std::map<std::string, std::shared_ptr<BrowserOverlayCacheEntry>> g_browserOverlayCache;
+// These hold WebView2 objects, which cannot be released once the process exits. Never destroyed, see g_monitorThread.
+auto& g_browserOverlayCache = *new std::map<std::string, std::shared_ptr<BrowserOverlayCacheEntry>>;
+auto& g_browserOverlayEnvironments = *new std::array<BrowserOverlayEnvironmentState, kBrowserOverlayEnvironmentCount>;
 std::mutex g_browserOverlayCacheMutex;
 
 std::vector<BrowserOverlayPendingGlCleanup> g_browserOverlayPendingGlCleanup;
 std::mutex g_browserOverlayPendingGlCleanupMutex;
 
 std::atomic<bool> g_stopBrowserOverlayThread{ false };
-std::thread g_browserOverlayThread;
-std::thread g_browserOverlayDecodeThread;
+std::thread& g_browserOverlayThread = *new std::thread;
+std::thread& g_browserOverlayDecodeThread = *new std::thread;
 
 std::map<std::string, BrowserOverlayEncodedFrame> g_browserOverlayPendingDecodeFrames;
 std::mutex g_browserOverlayDecodeMutex;
 std::condition_variable g_browserOverlayDecodeCv;
 
-std::array<BrowserOverlayEnvironmentState, kBrowserOverlayEnvironmentCount> g_browserOverlayEnvironments;
 std::atomic<bool> g_browserOverlayHostClassRegistered{ false };
 
 void LogBrowserOverlayMessage(const std::string& message);
@@ -475,6 +484,12 @@ void UpdateBrowserOverlayBuffer(BrowserOverlayCacheEntry& entry, const unsigned 
         return;
     }
 
+    std::lock_guard<std::mutex> producerLock(entry.producerMutex);
+    // Window captures have taken over since this frame was captured, and they are newer.
+    if (!entry.transparentBackground) {
+        return;
+    }
+
     if (entry.writeBuffer->width != width || entry.writeBuffer->height != height) {
         if (entry.writeBuffer->pixelData) {
             delete[] entry.writeBuffer->pixelData;
@@ -527,6 +542,7 @@ bool CaptureBrowserOverlayHostWindow(BrowserOverlayCacheEntry& entry) {
         return false;
     }
 
+    std::lock_guard<std::mutex> producerLock(entry.producerMutex);
     if (entry.writeBuffer->width != captureWidth || entry.writeBuffer->height != captureHeight) {
         if (entry.writeBuffer->pixelData) {
             delete[] entry.writeBuffer->pixelData;
@@ -759,10 +775,21 @@ void NavigateBrowserOverlay(BrowserOverlayCacheEntry& entry) {
         return;
     }
 
-    entry.hasSeenContentLoading = false;
     entry.pendingReload = false;
-    entry.webview->Navigate(Utf8ToWide(entry.url).c_str());
     entry.lastReloadTime = std::chrono::steady_clock::now();
+    HRESULT hr = entry.webview->Navigate(Utf8ToWide(entry.url).c_str());
+    if (hr == E_INVALIDARG) {
+        const std::string retryUrl = GetBrowserOverlayRetryUrl(entry.url);
+        if (!retryUrl.empty()) {
+            hr = entry.webview->Navigate(Utf8ToWide(retryUrl).c_str());
+        }
+    }
+    if (FAILED(hr)) {
+        // The address itself is left out because it can hold tokens.
+        LogBrowserOverlayMessage("[BrowserOverlay] Could not open the address of '" + entry.name + "': " + FormatHexResult(hr));
+        return;
+    }
+    entry.hasSeenContentLoading = false;
 }
 
 void UpdateBrowserOverlayBounds(BrowserOverlayCacheEntry& entry) {
@@ -834,10 +861,23 @@ void DestroyBrowserOverlayEntry(BrowserOverlayCacheEntry& entry) {
         entry.controller.Reset();
     }
     entry.webview.Reset();
+    entry.environment.Reset();
     if (entry.hostWindow) {
         DestroyWindow(entry.hostWindow);
         entry.hostWindow = nullptr;
     }
+}
+
+void ResetBrowserOverlayController(BrowserOverlayCacheEntry& entry) {
+    DestroyBrowserOverlayEntry(entry);
+    entry.controllerCreationPending = false;
+    entry.controllerCreationFailed = false;
+    entry.captureInFlight = false;
+    entry.hasSeenContentLoading = false;
+    entry.pendingReload = false;
+    entry.needsRecreate = false;
+    entry.lastCaptureTime = std::chrono::steady_clock::time_point{};
+    entry.lastReloadTime = std::chrono::steady_clock::time_point{};
 }
 
 void RequestBrowserOverlayReload(BrowserOverlayCacheEntry& entry) {
@@ -929,7 +969,11 @@ void ConfigureBrowserOverlayController(const std::string& overlayId, BrowserOver
                 std::lock_guard<std::mutex> lock(g_browserOverlayCacheMutex);
                 auto it = g_browserOverlayCache.find(overlayId);
                 if (it != g_browserOverlayCache.end() && it->second) {
-                    it->second->pendingReload = true;
+                    if (kind == COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED) {
+                        it->second->needsRecreate = true;
+                    } else {
+                        it->second->pendingReload = true;
+                    }
                     it->second->captureInFlight = false;
                 }
 
@@ -963,8 +1007,10 @@ void BeginBrowserOverlayControllerCreation(const std::string& overlayId, Browser
     }
 
     entry.controllerCreationPending = true;
+    entry.needsRecreate = false;
+    entry.environment = environment;
 
-    environment->CreateCoreWebView2Controller(
+    const HRESULT createHr = environment->CreateCoreWebView2Controller(
         entry.hostWindow,
         Microsoft::WRL::Callback<ICoreWebView2CreateCoreWebView2ControllerCompletedHandler>(
             [overlayId, allowSystemMediaKeys, hardwareAcceleration](HRESULT result, ICoreWebView2Controller* controller) -> HRESULT {
@@ -981,6 +1027,7 @@ void BeginBrowserOverlayControllerCreation(const std::string& overlayId, Browser
                 entry.controllerCreationPending = false;
                 if (FAILED(result) || !controller) {
                     entry.controllerCreationFailed = true;
+                    entry.needsRecreate = entry.recreateAttempts > 0;
                     LogBrowserOverlayMessage("[BrowserOverlay] Failed to create controller for '" + overlayId + "': " +
                                              FormatHexResult(result));
                     return S_OK;
@@ -999,6 +1046,58 @@ void BeginBrowserOverlayControllerCreation(const std::string& overlayId, Browser
                 return S_OK;
             })
             .Get());
+    if (FAILED(createHr)) {
+        entry.controllerCreationPending = false;
+        entry.controllerCreationFailed = true;
+        LogBrowserOverlayMessage("[BrowserOverlay] Could not start creating the controller for '" + overlayId + "': " +
+                                 FormatHexResult(createHr));
+    }
+}
+
+// Starts overlays again after their browser process crashed or was closed.
+void RecreateExitedBrowserOverlays() {
+    const auto now = std::chrono::steady_clock::now();
+    std::vector<std::shared_ptr<BrowserOverlayCacheEntry>> exitedEntries;
+    {
+        std::lock_guard<std::mutex> lock(g_browserOverlayCacheMutex);
+        for (const auto& [_, entry] : g_browserOverlayCache) {
+            if (!entry || !entry->needsRecreate || now - entry->lastRecreateTime < kBrowserOverlayRecreateDelay) {
+                continue;
+            }
+            if (now - entry->lastRecreateTime > std::chrono::minutes(1)) {
+                entry->recreateAttempts = 0;
+            }
+            if (entry->recreateAttempts >= kBrowserOverlayMaxRecreateAttempts) {
+                entry->needsRecreate = false;
+                LogBrowserOverlayMessage("[BrowserOverlay] Giving up on '" + entry->name + "' because its browser keeps exiting");
+                continue;
+            }
+            ++entry->recreateAttempts;
+            entry->lastRecreateTime = now;
+            exitedEntries.push_back(entry);
+        }
+    }
+
+    for (const auto& entry : exitedEntries) {
+        BrowserOverlayEnvironmentState& environmentState =
+            g_browserOverlayEnvironments[GetBrowserOverlayEnvironmentIndex(entry->allowSystemMediaKeys, entry->hardwareAcceleration)];
+        // Overlays share an environment. If they differ, another overlay has already replaced the dead one.
+        if (environmentState.environment == entry->environment) {
+            environmentState.environment.Reset();
+            environmentState.ready.store(false, std::memory_order_release);
+            environmentState.failed.store(false, std::memory_order_release);
+            environmentState.requested.store(false, std::memory_order_release);
+        }
+        ResetBrowserOverlayController(*entry);
+    }
+
+    for (const auto& entry : exitedEntries) {
+        LogBrowserOverlayMessage("[BrowserOverlay] Restarting '" + entry->name + "', attempt " + std::to_string(entry->recreateAttempts));
+        BeginBrowserOverlayControllerCreation(entry->name, *entry);
+        if (!entry->controller && !entry->controllerCreationPending) {
+            entry->needsRecreate = true;
+        }
+    }
 }
 
 void SyncBrowserOverlayEntry(const BrowserOverlayConfig& config) {
@@ -1060,14 +1159,7 @@ void SyncBrowserOverlayEntry(const BrowserOverlayConfig& config) {
     UpdateBrowserOverlayBounds(*entryPtr);
 
     if ((mediaKeyHandlingChanged || hardwareAccelerationChanged) && !entryPtr->controllerCreationPending) {
-        DestroyBrowserOverlayEntry(*entryPtr);
-        entryPtr->controllerCreationPending = false;
-        entryPtr->controllerCreationFailed = false;
-        entryPtr->captureInFlight = false;
-        entryPtr->hasSeenContentLoading = false;
-        entryPtr->pendingReload = false;
-        entryPtr->lastCaptureTime = std::chrono::steady_clock::time_point{};
-        entryPtr->lastReloadTime = std::chrono::steady_clock::time_point{};
+        ResetBrowserOverlayController(*entryPtr);
     }
 
     if (!entryPtr->controller) {
@@ -1188,29 +1280,17 @@ void TryCaptureBrowserOverlay(const std::string& overlayId) {
         }
 
         const auto now = std::chrono::steady_clock::now();
+        const auto reloadElapsed = std::chrono::duration_cast<std::chrono::milliseconds>(now - entry.lastReloadTime).count();
+        if (ShouldReloadBrowserOverlay(entry.pendingReload, entry.reloadInterval, reloadElapsed)) {
+            RequestBrowserOverlayReload(entry);
+        }
+
         const int captureIntervalMs = 1000 / (std::max)(1, entry.fps);
         if (entry.lastCaptureTime.time_since_epoch().count() != 0) {
             const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(now - entry.lastCaptureTime).count();
             if (elapsed < captureIntervalMs) {
-                if (entry.reloadInterval > 0) {
-                    const auto reloadElapsed = std::chrono::duration_cast<std::chrono::milliseconds>(now - entry.lastReloadTime).count();
-                    if (reloadElapsed >= entry.reloadInterval) {
-                        RequestBrowserOverlayReload(entry);
-                    }
-                } else if (entry.pendingReload) {
-                    RequestBrowserOverlayReload(entry);
-                }
                 return;
             }
-        }
-
-        if (entry.reloadInterval > 0) {
-            const auto reloadElapsed = std::chrono::duration_cast<std::chrono::milliseconds>(now - entry.lastReloadTime).count();
-            if (reloadElapsed >= entry.reloadInterval) {
-                RequestBrowserOverlayReload(entry);
-            }
-        } else if (entry.pendingReload) {
-            RequestBrowserOverlayReload(entry);
         }
 
         HRESULT streamHr = CreateStreamOnHGlobal(nullptr, TRUE, stream.GetAddressOf());
@@ -1345,6 +1425,7 @@ void BrowserOverlayDecodeThreadFunc() {
 
     LogBrowserOverlayMessage("[BrowserOverlay] Decode thread started");
 
+    std::string lastServedOverlayId;
     while (true) {
         BrowserOverlayEncodedFrame frame{};
         {
@@ -1357,7 +1438,8 @@ void BrowserOverlayDecodeThreadFunc() {
                 break;
             }
 
-            auto it = g_browserOverlayPendingDecodeFrames.begin();
+            auto it = NextBrowserOverlayInTurn(g_browserOverlayPendingDecodeFrames, lastServedOverlayId);
+            lastServedOverlayId = it->first;
             frame = std::move(it->second);
             g_browserOverlayPendingDecodeFrames.erase(it);
         }
@@ -1383,7 +1465,9 @@ void BrowserOverlayDecodeThreadFunc() {
         {
             std::lock_guard<std::mutex> lock(g_browserOverlayCacheMutex);
             auto it = g_browserOverlayCache.find(frame.overlayId);
-            if (it != g_browserOverlayCache.end() && it->second && it->second->latestQueuedDecodeSequence == frame.sequence) {
+            // Frames arrive in order, so this one is newer than the last one shown even if the next is already queued.
+            // A higher number belongs to a deleted overlay that had the same name.
+            if (it != g_browserOverlayCache.end() && it->second && frame.sequence <= it->second->latestQueuedDecodeSequence) {
                 entry = it->second;
             }
         }
@@ -1421,6 +1505,7 @@ void BrowserOverlayThreadFunc() {
             lastConfigVersion = currentVersion;
             ReconcileBrowserOverlays();
         }
+        RecreateExitedBrowserOverlays();
 
         if (g_browserOverlaysVisible.load(std::memory_order_acquire)) {
             {
@@ -1468,6 +1553,22 @@ void BrowserOverlayThreadFunc() {
 }
 
 } // namespace
+
+std::string GetBrowserOverlayRetryUrl(const std::string& url) {
+    const std::string host = url.substr(0, url.find_first_of("/?#"));
+    const std::string hostName = host.substr(0, host.find(':'));
+    const bool isLocalhost = hostName == "localhost";
+    if (host.empty() || !std::isalnum(static_cast<unsigned char>(host.front())) || host.find_first_of(" \\") != std::string::npos ||
+        (!isLocalhost && hostName.find('.') == std::string::npos)) {
+        return "";
+    }
+    const bool isIpAddress = hostName.find_first_not_of("0123456789.") == std::string::npos;
+    return (isLocalhost || isIpAddress ? "http://" : "https://") + url;
+}
+
+bool ShouldReloadBrowserOverlay(bool reloadRequested, int reloadIntervalMs, long long msSinceLastReload) {
+    return reloadRequested || (reloadIntervalMs > 0 && msSinceLastReload >= reloadIntervalMs);
+}
 
 bool StageBrowserOverlayTestFrame(const BrowserOverlayConfig& config, const std::vector<unsigned char>& rgbaPixels, int width, int height) {
     return StageBrowserOverlayTestFrameInternal(config, rgbaPixels, width, height);

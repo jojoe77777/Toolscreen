@@ -39,6 +39,7 @@ layout(constant_id = 29) const float sensitivity4 = 0.0;
 layout(constant_id = 30) const float sensitivity5 = 0.0;
 layout(constant_id = 31) const float sensitivity6 = 0.0;
 layout(constant_id = 32) const float sensitivity7 = 0.0;
+layout(constant_id = 33) const int encodedKeys = 0;
 
 vec3 keyAt(int index) {
     if (index == 0) return vec3(key0R, key0G, key0B);
@@ -62,10 +63,20 @@ float sensitivityAt(int index) {
     return sensitivity7;
 }
 
+// The OpenGL image shader compares colors after the same 2.2 gamma decode.
+// Window overlays compare the encoded colors instead, as their capture thread does. So do keys from older configs.
+bool matchesKey(vec3 color, int index) {
+    vec3 key = keyAt(index);
+    if ((encodedKeys & (1 << index)) != 0) {
+        return distance(color, key) <= sensitivityAt(index);
+    }
+    return distance(pow(color, vec3(2.2)), pow(key, vec3(2.2))) < sensitivityAt(index);
+}
+
 void main() {
     vec4 sampled = texture(sourceTexture, fragmentUv);
     for (int index = 0; index < keyCount; ++index) {
-        if (distance(sampled.rgb, keyAt(index)) <= sensitivityAt(index)) {
+        if (matchesKey(sampled.rgb, index)) {
             discard;
         }
     }

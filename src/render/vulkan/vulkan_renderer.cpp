@@ -4,6 +4,7 @@
 #include "common/i18n.h"
 #include "common/utils.h"
 #include "features/browser_overlay.h"
+#include "features/cursor_trail.h"
 #include "features/fake_cursor.h"
 #include "features/virtual_camera.h"
 #include "features/window_overlay.h"
@@ -28,7 +29,10 @@
 #include <array>
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
+#include <exception>
+#include <filesystem>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -38,6 +42,7 @@
 #include <unordered_set>
 #include <deque>
 #include <vector>
+#include <Shlwapi.h>
 
 extern bool SubclassGameWindow(HWND hwnd);
 extern void ApplyPendingInitialInputState(HWND hwnd);
@@ -60,6 +65,7 @@ constexpr const char* kRebindIndicatorDisabledTextureId =
     "__vulkan_rebind_indicator_disabled";
 constexpr const char* kCursorTrailTextureId =
     "__vulkan_cursor_trail";
+constexpr const char* kCursorTrailDotTextureId = "__vulkan_cursor_trail_dot";
 constexpr const char* kStartupIndicatorTextureId =
     "__vulkan_startup_indicator";
 constexpr const char* kGuiLanguageTextureId = "__vulkan_gui_language";
@@ -149,6 +155,7 @@ struct OverlaySpecialization {
     int32_t keyCount = 0;
     float keys[8][3]{};
     float sensitivities[8]{};
+    int32_t encodedKeys = 0; // one bit per key
 };
 
 enum class OverlayBlendMode : uint8_t {
@@ -226,12 +233,23 @@ struct TextureFrame {
     VkDeviceMemory memory = VK_NULL_HANDLE;
 };
 
+constexpr uint32_t kTextureDescriptorPoolSize = 2048;
+
+struct TextureDescriptorPool {
+    VkDescriptorPool pool = VK_NULL_HANDLE;
+    uint32_t used = 0;
+};
+
 struct TextureAsset {
     DecodedImageData::Type type = DecodedImageData::UserImage;
     int width = 0;
     int height = 0;
     bool isFullyTransparent = false;
     std::vector<TextureFrame> frames;
+    // Allocations shared by the frames of an animation. frames[i].memory is null for these.
+    std::vector<VkDeviceMemory> frameMemoryBlocks;
+    VkDeviceSize frameMemoryBlockSize = 0;
+    VkDeviceSize frameMemoryBlockUsed = 0;
     std::vector<int> frameDelays;
     std::vector<uint64_t> frameEndTimesMs;
     uint64_t totalDurationMs = 0;
@@ -336,6 +354,8 @@ struct RendererState {
     VkSampler mirrorSampler = VK_NULL_HANDLE;
     VkSampler linearSampler = VK_NULL_HANDLE;
     VkDescriptorSetLayout mirrorDescriptorSetLayout = VK_NULL_HANDLE;
+    std::vector<TextureDescriptorPool> textureDescriptorPools;
+    std::unordered_map<VkDescriptorSet, size_t> textureDescriptorPoolIndices;
     VkPipelineLayout mirrorPipelineLayout = VK_NULL_HANDLE;
     VkShaderModule mirrorVertexShader = VK_NULL_HANDLE;
     VkShaderModule mirrorFragmentShader = VK_NULL_HANDLE;
@@ -358,6 +378,7 @@ struct RendererState {
     PFN_vkCmdBindDescriptorSets cmdBindDescriptorSets = nullptr;
     PFN_vkCmdDispatch cmdDispatch = nullptr;
     PFN_vkAllocateDescriptorSets allocateDescriptorSets = nullptr;
+    PFN_vkFreeDescriptorSets freeDescriptorSets = nullptr;
     PFN_vkUpdateDescriptorSets updateDescriptorSets = nullptr;
     PFN_vkGetMemoryHostPointerPropertiesEXT
         getMemoryHostPointerPropertiesEXT = nullptr;
@@ -445,6 +466,7 @@ struct RendererState {
     uint64_t eyeZoomSnapshotFramesShown = 0;
     std::vector<RetiredMirrorSnapshot> retiredMirrorSnapshots;
     std::unordered_map<std::string, TextureAsset> textureAssets;
+    VulkanRenderer::TextureSources textureSources;
     // Bundled GUI icons already handed to the decode queue but not yet uploaded.
     std::unordered_set<std::string> queuedGuiTextureIds;
     // The interactive pass owns logical frame selection. The passive OBS pass
@@ -471,6 +493,7 @@ struct RendererState {
     bool cursorTrailHasLastPosition = false;
     std::array<ImVec2, 3> cursorTrailSamples{};
     size_t cursorTrailSampleCount = 0;
+    float cursorTrailCarry = 0.0f; // distance since the last stamp
     int64_t cursorTrailLastCallMs = 0;
     HCURSOR cursorBitmapHandle = nullptr;
     CursorTextures::CursorData cursorBitmap;
@@ -550,30 +573,62 @@ thread_local const VulkanRenderer::FinalBlitContext* g_activeFrameContext =
     nullptr;
 thread_local TimestampFrame* g_activeResourceTimestampFrame = nullptr;
 
-// Descriptor operations can run while the passive OBS context is drawing.
-// Only the interactive context owns the Vulkan backend and descriptor pool.
-class ScopedVulkanImGuiContext {
-public:
-    ScopedVulkanImGuiContext() : previous_(ImGui::GetCurrentContext()) {
-        ImGui::SetCurrentContext(g_state.imguiContext);
-    }
-    ~ScopedVulkanImGuiContext() { ImGui::SetCurrentContext(previous_); }
-
-    ScopedVulkanImGuiContext(const ScopedVulkanImGuiContext&) = delete;
-    ScopedVulkanImGuiContext& operator=(const ScopedVulkanImGuiContext&) = delete;
-
-private:
-    ImGuiContext* previous_;
-};
-
+// ImGui_ImplVulkan_AddTexture has one fixed-size pool and writes to the descriptor even when allocating it failed,
+// which crashes the driver. These pools grow with the number of textures, and a failure returns null.
 VkDescriptorSet AddTextureDescriptor(VkSampler sampler, VkImageView view, VkImageLayout layout) {
-    ScopedVulkanImGuiContext context;
-    return ImGui_ImplVulkan_AddTexture(sampler, view, layout);
+    if (!g_state.mirrorDescriptorSetLayout || !g_state.allocateDescriptorSets || !g_state.updateDescriptorSets ||
+        !g_state.freeDescriptorSets || !g_state.dispatch.createDescriptorPool) {
+        return VK_NULL_HANDLE;
+    }
+    size_t poolIndex = 0;
+    while (poolIndex < g_state.textureDescriptorPools.size() &&
+           g_state.textureDescriptorPools[poolIndex].used >= kTextureDescriptorPoolSize) {
+        ++poolIndex;
+    }
+    if (poolIndex == g_state.textureDescriptorPools.size()) {
+        VkDescriptorPoolSize poolSize{ VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, kTextureDescriptorPoolSize };
+        VkDescriptorPoolCreateInfo poolInfo{ VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
+        poolInfo.flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT;
+        poolInfo.maxSets = kTextureDescriptorPoolSize;
+        poolInfo.poolSizeCount = 1;
+        poolInfo.pPoolSizes = &poolSize;
+        TextureDescriptorPool pool{};
+        if (g_state.dispatch.createDescriptorPool(g_state.device, &poolInfo, nullptr, &pool.pool) != VK_SUCCESS) {
+            return VK_NULL_HANDLE;
+        }
+        g_state.textureDescriptorPools.push_back(pool);
+    }
+    TextureDescriptorPool& pool = g_state.textureDescriptorPools[poolIndex];
+
+    // This layout is defined identically to the one ImGui's pipeline uses, so ImGui can bind the set too.
+    VkDescriptorSetAllocateInfo allocateInfo{ VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
+    allocateInfo.descriptorPool = pool.pool;
+    allocateInfo.descriptorSetCount = 1;
+    allocateInfo.pSetLayouts = &g_state.mirrorDescriptorSetLayout;
+    VkDescriptorSet descriptor = VK_NULL_HANDLE;
+    if (g_state.allocateDescriptorSets(g_state.device, &allocateInfo, &descriptor) != VK_SUCCESS) {
+        return VK_NULL_HANDLE;
+    }
+    ++pool.used;
+    g_state.textureDescriptorPoolIndices[descriptor] = poolIndex;
+
+    VkDescriptorImageInfo imageInfo{ sampler, view, layout };
+    VkWriteDescriptorSet write{ VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET };
+    write.dstSet = descriptor;
+    write.descriptorCount = 1;
+    write.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    write.pImageInfo = &imageInfo;
+    g_state.updateDescriptorSets(g_state.device, 1, &write, 0, nullptr);
+    return descriptor;
 }
 
 void RemoveTextureDescriptor(VkDescriptorSet descriptor) {
-    ScopedVulkanImGuiContext context;
-    ImGui_ImplVulkan_RemoveTexture(descriptor);
+    const auto it = g_state.textureDescriptorPoolIndices.find(descriptor);
+    if (it == g_state.textureDescriptorPoolIndices.end()) return;
+    TextureDescriptorPool& pool = g_state.textureDescriptorPools[it->second];
+    g_state.freeDescriptorSets(g_state.device, pool.pool, 1, &descriptor);
+    --pool.used;
+    g_state.textureDescriptorPoolIndices.erase(it);
 }
 
 bool ShouldLogObsCapture(std::atomic<uint64_t>& lastTick) {
@@ -606,6 +661,24 @@ void LogGuiLifecycle(const char* pass, ImGuiContext* context, bool consumedInput
         " guiOpen=1 inputConsumed=" + std::to_string(consumedInput) +
         " captureMouse=" + std::to_string(io.WantCaptureMouse) +
         " captureKeyboard=" + std::to_string(io.WantCaptureKeyboard) + ".");
+}
+
+void LogRenderException(const char* stage, const std::exception& e) {
+    static std::atomic<uint64_t> lastTick{ 0 };
+    if (ShouldLogObsCapture(lastTick)) LogException(stage, e);
+}
+
+// Minecraft's frames above the vkCmdBlitImage hook cannot handle a C++ exception. Work that can throw while the command
+// buffer is being recorded goes through here, so the frame's remaining barriers and timestamps are still recorded.
+template <typename Work>
+bool RunRenderStage(const char* stage, Work&& work) {
+    try {
+        work();
+        return true;
+    } catch (const std::exception& e) {
+        LogRenderException(stage, e);
+        return false;
+    }
 }
 
 // OBS's Vulkan graphics hook owns the capture/export operation.  It intercepts
@@ -1066,9 +1139,14 @@ bool CreateMirrorPipelineResources() {
     g_state.cmdBindDescriptorSets = reinterpret_cast<PFN_vkCmdBindDescriptorSets>(load("vkCmdBindDescriptorSets"));
     g_state.cmdSetScissor = reinterpret_cast<PFN_vkCmdSetScissor>(load("vkCmdSetScissor"));
     g_state.cmdDrawIndexed = reinterpret_cast<PFN_vkCmdDrawIndexed>(load("vkCmdDrawIndexed"));
+    g_state.allocateDescriptorSets =
+        reinterpret_cast<PFN_vkAllocateDescriptorSets>(load("vkAllocateDescriptorSets"));
+    g_state.freeDescriptorSets = reinterpret_cast<PFN_vkFreeDescriptorSets>(load("vkFreeDescriptorSets"));
+    g_state.updateDescriptorSets = reinterpret_cast<PFN_vkUpdateDescriptorSets>(load("vkUpdateDescriptorSets"));
     if (!g_state.createShaderModule || !g_state.createDescriptorSetLayout || !g_state.createPipelineLayout ||
         !g_state.createGraphicsPipelines || !g_state.cmdBindPipeline || !g_state.cmdPushConstants ||
-        !g_state.cmdBindDescriptorSets || !g_state.cmdSetScissor || !g_state.cmdDrawIndexed) {
+        !g_state.cmdBindDescriptorSets || !g_state.cmdSetScissor || !g_state.cmdDrawIndexed ||
+        !g_state.allocateDescriptorSets || !g_state.freeDescriptorSets || !g_state.updateDescriptorSets) {
         return false;
     }
 
@@ -1132,6 +1210,12 @@ void DestroyVirtualCameraSlot(VulkanVirtualCameraSlot& slot) {
     slot.descriptorSet = descriptorSet;
 }
 
+void DestroyVirtualCameraSlots() {
+    for (VulkanVirtualCameraSlot& slot : g_state.virtualCameraSlots) {
+        DestroyVirtualCameraSlot(slot);
+    }
+}
+
 bool CreateVirtualCameraPipelineResources() {
     auto load = [](const char* name) {
         return VulkanHooks::LoadRealFunction(
@@ -1163,15 +1247,9 @@ bool CreateVirtualCameraPipelineResources() {
             load("vkCmdBindDescriptorSets"));
     g_state.cmdDispatch =
         reinterpret_cast<PFN_vkCmdDispatch>(load("vkCmdDispatch"));
-    g_state.allocateDescriptorSets =
-        reinterpret_cast<PFN_vkAllocateDescriptorSets>(
-            load("vkAllocateDescriptorSets"));
-    g_state.updateDescriptorSets =
-        reinterpret_cast<PFN_vkUpdateDescriptorSets>(
-            load("vkUpdateDescriptorSets"));
     g_state.getMemoryHostPointerPropertiesEXT =
         reinterpret_cast<PFN_vkGetMemoryHostPointerPropertiesEXT>(
-            load("vkGetMemoryHostPointerPropertiesEXT"));
+            VulkanHooks::LoadDeviceExtensionFunction("vkGetMemoryHostPointerPropertiesEXT", g_state.device));
     if (!g_state.createComputePipelines || !g_state.cmdBindDescriptorSets ||
         !g_state.cmdDispatch || !g_state.allocateDescriptorSets ||
         !g_state.updateDescriptorSets ||
@@ -1275,6 +1353,7 @@ bool CreateVirtualCameraPipelineResources() {
     for (size_t index = 0; index < sets.size(); ++index) {
         g_state.virtualCameraSlots[index].descriptorSet = sets[index];
     }
+    SetVirtualCameraBeforeUnmapCallback(&DestroyVirtualCameraSlots);
     Log("[VULKAN][VIRTUALCAM] Native compute conversion initialized; NV12 "
         "frames will be written directly into imported OBS virtual-camera "
         "shared memory without CPU readback.");
@@ -1470,7 +1549,7 @@ VkPipeline GetMirrorPipeline(const MirrorSpecialization& specialization) {
 VkPipeline GetOverlayPipeline(
     const OverlaySpecialization& specialization,
     OverlayBlendMode blendMode = OverlayBlendMode::Alpha) {
-    static_assert(sizeof(OverlaySpecialization) == sizeof(uint32_t) * 33);
+    static_assert(sizeof(OverlaySpecialization) == sizeof(uint32_t) * 34);
     uint64_t overlayKey = 1469598103934665603ull;
     const auto* bytes = reinterpret_cast<const uint8_t*>(&specialization);
     for (size_t i = 0; i < sizeof(specialization); ++i) {
@@ -1484,7 +1563,7 @@ VkPipeline GetOverlayPipeline(
         return it->second;
     }
 
-    std::array<VkSpecializationMapEntry, 33> entries{};
+    std::array<VkSpecializationMapEntry, 34> entries{};
     for (uint32_t i = 0; i < entries.size(); ++i) {
         entries[i].constantID = i;
         entries[i].offset = i * sizeof(uint32_t);
@@ -1683,7 +1762,8 @@ void AddToolscreenPipelineDraw(ImDrawList* draw, VkPipeline pipeline, const Mirr
 }
 
 VkPipeline GetColorKeyPipeline(
-    bool enabled, const std::vector<ColorKeyConfig>& colorKeys) {
+    bool enabled, const std::vector<ColorKeyConfig>& colorKeys,
+    bool encodeAllKeys = false) {
     if (!enabled || colorKeys.empty()) return VK_NULL_HANDLE;
     OverlaySpecialization specialization{};
     specialization.keyCount = static_cast<int32_t>(
@@ -1694,6 +1774,7 @@ VkPipeline GetColorKeyPipeline(
         specialization.keys[i][1] = key.color.g;
         specialization.keys[i][2] = key.color.b;
         specialization.sensitivities[i] = key.sensitivity;
+        if (encodeAllKeys || key.vulkanEncoded) specialization.encodedKeys |= 1 << i;
     }
     return GetOverlayPipeline(specialization);
 }
@@ -2323,6 +2404,9 @@ void DestroyTextureAsset(TextureAsset& asset) {
             g_state.dispatch.freeMemory(g_state.device, frame.memory, nullptr);
         }
     }
+    for (VkDeviceMemory memory : asset.frameMemoryBlocks) {
+        g_state.dispatch.freeMemory(g_state.device, memory, nullptr);
+    }
     if (asset.stagingMapped && g_state.dispatch.unmapMemory) {
         g_state.dispatch.unmapMemory(g_state.device, asset.stagingMemory);
     }
@@ -2454,7 +2538,31 @@ void RefreshFontResourcesIfNeeded() {
         "[VULKAN] Dynamic font atlas rebuild failed; retaining the previous Vulkan font texture.");
 }
 
-bool CreateTextureFrame(int width, int height, TextureFrame& frame) {
+// Binds the image to the asset's shared frame memory. Devices allow about 4096 allocations in total, Minecraft's
+// included, so a long animation cannot have one per frame. framesLeft counts this frame and those still to come.
+bool BindAnimationFrameMemory(VkImage image, const VkMemoryRequirements& requirements, uint32_t memoryType,
+                              TextureAsset& asset, size_t framesLeft) {
+    const VkDeviceSize alignment = (std::max)(requirements.alignment, VkDeviceSize{ 1 });
+    const VkDeviceSize stride = (requirements.size + alignment - 1) / alignment * alignment;
+    if (asset.frameMemoryBlocks.empty() || asset.frameMemoryBlockUsed + stride > asset.frameMemoryBlockSize) {
+        constexpr VkDeviceSize kTargetBlockSize = 64ull * 1024 * 1024;
+        VkMemoryAllocateInfo allocation{ VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO };
+        allocation.allocationSize = stride * std::clamp<VkDeviceSize>(kTargetBlockSize / stride, 1, framesLeft);
+        allocation.memoryTypeIndex = memoryType;
+        VkDeviceMemory memory = VK_NULL_HANDLE;
+        if (g_state.dispatch.allocateMemory(g_state.device, &allocation, nullptr, &memory) != VK_SUCCESS) return false;
+        asset.frameMemoryBlocks.push_back(memory);
+        asset.frameMemoryBlockSize = allocation.allocationSize;
+        asset.frameMemoryBlockUsed = 0;
+    }
+    const VkDeviceSize offset = asset.frameMemoryBlockUsed;
+    asset.frameMemoryBlockUsed += stride;
+    return g_state.dispatch.bindImageMemory(g_state.device, image, asset.frameMemoryBlocks.back(), offset) == VK_SUCCESS;
+}
+
+// Animations pass their asset, so that their frames share memory. Other textures get an allocation of their own.
+bool CreateTextureFrame(int width, int height, TextureFrame& frame, TextureAsset* animation = nullptr,
+                        size_t framesLeft = 1) {
     VkImageCreateInfo imageInfo{ VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO };
     imageInfo.imageType = VK_IMAGE_TYPE_2D;
     imageInfo.format = VK_FORMAT_R8G8B8A8_UNORM;
@@ -2481,14 +2589,20 @@ bool CreateTextureFrame(int width, int height, TextureFrame& frame) {
             memoryType)) {
         return false;
     }
-    VkMemoryAllocateInfo allocation{ VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO };
-    allocation.allocationSize = requirements.size;
-    allocation.memoryTypeIndex = memoryType;
-    if (g_state.dispatch.allocateMemory(
-            g_state.device, &allocation, nullptr, &frame.memory) != VK_SUCCESS ||
-        g_state.dispatch.bindImageMemory(
-            g_state.device, frame.sampled.image, frame.memory, 0) != VK_SUCCESS) {
-        return false;
+    if (animation) {
+        if (!BindAnimationFrameMemory(frame.sampled.image, requirements, memoryType, *animation, framesLeft)) {
+            return false;
+        }
+    } else {
+        VkMemoryAllocateInfo allocation{ VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO };
+        allocation.allocationSize = requirements.size;
+        allocation.memoryTypeIndex = memoryType;
+        if (g_state.dispatch.allocateMemory(
+                g_state.device, &allocation, nullptr, &frame.memory) != VK_SUCCESS ||
+            g_state.dispatch.bindImageMemory(
+                g_state.device, frame.sampled.image, frame.memory, 0) != VK_SUCCESS) {
+            return false;
+        }
     }
     ImageMetadata metadata{};
     metadata.device = g_state.device;
@@ -2502,7 +2616,7 @@ bool CreateTextureFrame(int width, int height, TextureFrame& frame) {
         g_state.mirrorSampler, frame.sampled.view,
         VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
     // The linear descriptor is created lazily by ResolveTextureFrame and
-    // PrepareStreamingTexture so large animations do not exhaust the pool.
+    // PrepareStreamingTexture, since many textures never need it.
     frame.sampled.descriptorLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
     return frame.sampled.descriptor != VK_NULL_HANDLE;
 }
@@ -2537,8 +2651,9 @@ bool CreateTextureAsset(const DecodedImageData& decoded, TextureAsset& asset) {
     }
     asset.frameDelays = decoded.frameDelays;
     asset.frames.resize(static_cast<size_t>(frameCount));
-    for (TextureFrame& frame : asset.frames) {
-        if (!CreateTextureFrame(decoded.width, frameHeight, frame)) {
+    for (size_t i = 0; i < asset.frames.size(); ++i) {
+        if (!CreateTextureFrame(decoded.width, frameHeight, asset.frames[i], frameCount > 1 ? &asset : nullptr,
+                                asset.frames.size() - i)) {
             DestroyTextureAsset(asset);
             return false;
         }
@@ -2605,30 +2720,43 @@ void ProcessPendingTextureAssets() {
         pending.swap(g_decodedImagesQueue);
     }
     for (DecodedImageData& decoded : pending) {
-        if (decoded.data) {
+        const std::string key = VulkanRenderer::GetTextureAssetKey(
+            decoded.type == DecodedImageData::Background, decoded.id);
+        if (!decoded.data) {
+            // The picture was replaced by one that may not load.
+            const auto existing = g_state.textureAssets.find(key);
+            if (existing != g_state.textureAssets.end()) {
+                RetireTextureAsset(std::move(existing->second));
+                g_state.textureAssets.erase(existing);
+            }
+            continue;
+        }
+        if (VulkanRenderer::AcceptDecodedTexture(
+                g_state.textureSources, key, decoded.path)) {
             TextureAsset replacement;
             if (CreateTextureAsset(decoded, replacement)) {
-                auto existing = g_state.textureAssets.find(decoded.id);
+                auto existing = g_state.textureAssets.find(key);
                 if (existing != g_state.textureAssets.end()) {
                     RetireTextureAsset(std::move(existing->second));
                     existing->second = std::move(replacement);
                 } else {
                     g_state.textureAssets.emplace(
-                        decoded.id, std::move(replacement));
+                        key, std::move(replacement));
                 }
             } else {
+                g_state.textureSources.erase(key);
                 LogCategory(
                     "image_monitor",
                     "[VULKAN] Failed to create texture asset '" + decoded.id + "'.");
             }
-            stbi_image_free(decoded.data);
-            decoded.data = nullptr;
         }
+        stbi_image_free(decoded.data);
+        decoded.data = nullptr;
     }
 }
 
 void QueueBundledTextureAsset(
-    const char* id, int resourceId) {
+    const char* id, int resourceId, bool bottomRowFirst = false) {
     HMODULE module = nullptr;
     if (!GetModuleHandleExW(
             GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
@@ -2649,7 +2777,7 @@ void QueueBundledTextureAsset(
         return;
     }
 
-    stbi_set_flip_vertically_on_load_thread(0);
+    stbi_set_flip_vertically_on_load_thread(bottomRowFirst ? 1 : 0);
     int width = 0;
     int height = 0;
     int channels = 0;
@@ -2675,7 +2803,54 @@ void QueueBundledTextureAsset(
     }
 }
 
-void RecordTextureUploads(VkCommandBuffer commandBuffer) {
+// The soft dot that OpenGL draws when the trail has no sprite, or one that did not load.
+void QueueCursorTrailDot() {
+    const std::vector<unsigned char> dot = BuildCursorTrailDot();
+    DecodedImageData decoded{};
+    decoded.type = DecodedImageData::UserImage;
+    decoded.id = kCursorTrailDotTextureId;
+    decoded.width = decoded.height = decoded.frameHeight = kCursorTrailDotSize;
+    decoded.channels = 4;
+    decoded.frameCount = 1;
+    decoded.data = static_cast<unsigned char*>(std::malloc(dot.size()));
+    if (!decoded.data) return;
+    std::memcpy(decoded.data, dot.data(), dot.size());
+    std::lock_guard<std::mutex> lock(g_decodedImagesMutex);
+    g_decodedImagesQueue.push_back(std::move(decoded));
+}
+
+int64_t GetTextureFileWriteTime(const std::string& path) {
+    std::wstring file = Utf8ToWide(path);
+    if (PathIsRelativeW(file.c_str()) && !g_toolscreenPath.empty()) {
+        file = g_toolscreenPath + L"\\" + file;
+    }
+    // Asking a network drive that is gone could block the render thread.
+    if (PathIsNetworkPathW(file.c_str())) return 0;
+    std::error_code error;
+    const auto writeTime = std::filesystem::last_write_time(file, error);
+    return error ? 0 : static_cast<int64_t>(writeTime.time_since_epoch().count());
+}
+
+// Whether a texture that a setting chooses has to be loaded (again) after a config change.
+bool RequestConfiguredTexture(const char* id, const std::string& path) {
+    // In game, a known file is not looked at again: a sleeping disk would block the render thread.
+    const auto known = g_state.textureSources.find(id);
+    int64_t writeTime = 0;
+    if (known != g_state.textureSources.end() && known->second.path == path &&
+        !g_showGui.load(std::memory_order_acquire)) {
+        writeTime = known->second.writeTime;
+    } else if (!path.empty()) {
+        writeTime = GetTextureFileWriteTime(path);
+    }
+    // A profile switch asks for all images again and can drop the loads that are still running.
+    return VulkanRenderer::RequestTextureSource(
+        g_state.textureSources, id, path, writeTime,
+        g_pendingImageLoad.load(std::memory_order_acquire),
+        std::chrono::steady_clock::now());
+}
+
+void RecordTextureUploads(
+    VkCommandBuffer commandBuffer, const TimestampFrame* timestampFrame) {
     for (auto& [id, asset] : g_state.textureAssets) {
         if (asset.uploadRecorded || !asset.stagingBuffer) continue;
         const VkDeviceSize frameBytes =
@@ -2710,6 +2885,14 @@ void RecordTextureUploads(VkCommandBuffer commandBuffer) {
                 1, &toShader);
         }
         asset.uploadRecorded = true;
+        // Without a timestamp nothing tells when the copy is done, so the staging buffer stays with the asset.
+        if (!timestampFrame) continue;
+        TextureAsset staging;
+        staging.stagingBuffer = std::exchange(asset.stagingBuffer, VK_NULL_HANDLE);
+        staging.stagingMemory = std::exchange(asset.stagingMemory, VK_NULL_HANDLE);
+        staging.stagingMapped = std::exchange(asset.stagingMapped, nullptr);
+        asset.stagingSize = 0;
+        RetireTextureAsset(std::move(staging));
     }
 }
 
@@ -3061,7 +3244,8 @@ bool InitializeRenderer(const VulkanRenderer::FinalBlitContext& context) {
     init.Device = g_state.device;
     init.QueueFamily = g_state.queueFamily;
     init.Queue = g_state.queue;
-    init.DescriptorPoolSize = 2048;
+    // Toolscreen allocates its texture descriptors itself (see AddTextureDescriptor).
+    init.DescriptorPoolSize = IMGUI_IMPL_VULKAN_MINIMUM_IMAGE_SAMPLER_POOL_SIZE;
     init.MinImageCount = (std::max)(2u, context.swapchain->minImageCount);
     // The backend advances its vertex/index buffer ring once per
     // RenderDrawData call, and a frame may record up to three (main pass plus
@@ -3107,6 +3291,11 @@ bool InitializeRenderer(const VulkanRenderer::FinalBlitContext& context) {
             &g_state.linearSampler) != VK_SUCCESS) {
         return failInitialization("linear-sampler creation failed");
     }
+    // Texture descriptors, including the font's, use the descriptor set layout created here.
+    if (!CreateMirrorPipelineResources()) {
+        Log("[VULKAN] Failed to create the filtered mirror pipeline resources.");
+        return failInitialization("filtered mirror pipeline resource creation failed");
+    }
     if (!CreateFontResources()) {
         Log("[VULKAN] Failed to create the persistent ImGui font upload resources.");
         return failInitialization("persistent ImGui font upload resource creation failed");
@@ -3121,10 +3310,6 @@ bool InitializeRenderer(const VulkanRenderer::FinalBlitContext& context) {
         static_cast<ImTextureID>(reinterpret_cast<uintptr_t>(g_state.fontDescriptor)));
     ImGui::SetCurrentContext(g_state.imguiContext);
     Log("[VULKAN][GUI] Created persistent interactive and passive OBS ImGui contexts; only the interactive context owns Win32 input.");
-    if (!CreateMirrorPipelineResources()) {
-        Log("[VULKAN] Failed to create the filtered mirror pipeline resources.");
-        return failInitialization("filtered mirror pipeline resource creation failed");
-    }
     // Optional only on devices exposing VK_EXT_external_memory_host. Failure
     // leaves ordinary Vulkan and OpenGL rendering intact; it never enables the
     // prohibited CPU full-frame fallback.
@@ -3666,6 +3851,7 @@ void RefreshModeCache(int screenW, int screenH, int sourceW, int sourceH) {
     }
     const bool configChanged =
         !g_state.configSnapshot || version != g_state.configVersion;
+    const auto previousConfig = g_state.configSnapshot;
     const std::string previousVisualMode = g_state.modeId;
     const std::string previousPublishedMode = g_state.publishedModeId;
     g_state.configSnapshot = GetConfigSnapshot();
@@ -3774,7 +3960,8 @@ void RefreshModeCache(int screenW, int screenH, int sourceW, int sourceH) {
             for (const ModeConfig& configuredMode :
                  g_state.configSnapshot->modes) {
                 if (configuredMode.background.selectedMode == "image") {
-                    allowedTextureIds.insert(configuredMode.id);
+                    allowedTextureIds.insert(
+                        VulkanRenderer::GetTextureAssetKey(true, configuredMode.id));
                 }
             }
             for (const ImageConfig& image : g_state.configSnapshot->images) {
@@ -3784,37 +3971,29 @@ void RefreshModeCache(int screenW, int screenH, int sourceW, int sourceH) {
                  g_state.configSnapshot->eyezoom.overlays) {
                 allowedTextureIds.insert("ezoverlay_" + overlay.name);
             }
-            const int indicatorMode =
-                g_state.configSnapshot->keyRebinds.indicatorMode;
-            if (indicatorMode == 1 || indicatorMode == 3) {
-                allowedTextureIds.insert(kRebindIndicatorEnabledTextureId);
-                QueueBundledTextureAsset(
-                    kRebindIndicatorEnabledTextureId,
-                    IDR_REBIND_ON_PNG);
-                if (!g_state.configSnapshot->keyRebinds
-                         .indicatorImageEnabled.empty()) {
+            const KeyRebindsConfig& rebinds =
+                g_state.configSnapshot->keyRebinds;
+            const int indicatorMode = rebinds.indicatorMode;
+            const auto loadRebindIndicator = [&](
+                const char* id, int resourceId, const std::string& path) {
+                allowedTextureIds.insert(id);
+                if (!RequestConfiguredTexture(id, path)) return;
+                QueueBundledTextureAsset(id, resourceId, true);
+                if (!path.empty()) {
                     LoadImageAsync(
-                        DecodedImageData::UserImage,
-                        kRebindIndicatorEnabledTextureId,
-                        g_state.configSnapshot->keyRebinds
-                            .indicatorImageEnabled,
+                        DecodedImageData::UserImage, id, path,
                         g_toolscreenPath);
                 }
+            };
+            if (indicatorMode == 1 || indicatorMode == 3) {
+                loadRebindIndicator(
+                    kRebindIndicatorEnabledTextureId, IDR_REBIND_ON_PNG,
+                    rebinds.indicatorImageEnabled);
             }
             if (indicatorMode == 2 || indicatorMode == 3) {
-                allowedTextureIds.insert(kRebindIndicatorDisabledTextureId);
-                QueueBundledTextureAsset(
-                    kRebindIndicatorDisabledTextureId,
-                    IDR_REBIND_OFF_PNG);
-                if (!g_state.configSnapshot->keyRebinds
-                         .indicatorImageDisabled.empty()) {
-                    LoadImageAsync(
-                        DecodedImageData::UserImage,
-                        kRebindIndicatorDisabledTextureId,
-                        g_state.configSnapshot->keyRebinds
-                            .indicatorImageDisabled,
-                        g_toolscreenPath);
-                }
+                loadRebindIndicator(
+                    kRebindIndicatorDisabledTextureId, IDR_REBIND_OFF_PNG,
+                    rebinds.indicatorImageDisabled);
             }
             // GUI icons load on demand in GetBundledGuiTexture. Keep them
             // across config changes: this cache is not refreshed when the
@@ -3823,37 +4002,69 @@ void RefreshModeCache(int screenW, int screenH, int sourceW, int sourceH) {
             allowedTextureIds.insert(kGuiDiscordTextureId);
             allowedTextureIds.insert(kGuiEditorTextureId);
             if (g_state.configSnapshot->cursorTrail.enabled &&
+                !g_state.configSnapshot->cursorTrail.linearFade) {
+                allowedTextureIds.insert(kCursorTrailDotTextureId);
+                if (!g_state.textureAssets.contains(kCursorTrailDotTextureId)) {
+                    QueueCursorTrailDot();
+                }
+            }
+            if (g_state.configSnapshot->cursorTrail.enabled &&
                 !g_state.configSnapshot->cursorTrail.spritePath.empty()) {
                 allowedTextureIds.insert(kCursorTrailTextureId);
-                LoadImageAsync(
-                    DecodedImageData::UserImage, kCursorTrailTextureId,
-                    g_state.configSnapshot->cursorTrail.spritePath,
-                    g_toolscreenPath);
+                if (RequestConfiguredTexture(
+                        kCursorTrailTextureId,
+                        g_state.configSnapshot->cursorTrail.spritePath)) {
+                    LoadImageAsync(
+                        DecodedImageData::UserImage, kCursorTrailTextureId,
+                        g_state.configSnapshot->cursorTrail.spritePath,
+                        g_toolscreenPath);
+                }
             }
             if (g_state.configSnapshot->startupIndicatorMode == 2 &&
                 !g_state.configSnapshot->startupIndicatorImagePath.empty()) {
                 allowedTextureIds.insert(kStartupIndicatorTextureId);
-                LoadImageAsync(
-                    DecodedImageData::UserImage,
-                    kStartupIndicatorTextureId,
-                    g_state.configSnapshot->startupIndicatorImagePath,
-                    g_toolscreenPath);
+                if (RequestConfiguredTexture(
+                        kStartupIndicatorTextureId,
+                        g_state.configSnapshot->startupIndicatorImagePath)) {
+                    LoadImageAsync(
+                        DecodedImageData::UserImage,
+                        kStartupIndicatorTextureId,
+                        g_state.configSnapshot->startupIndicatorImagePath,
+                        g_toolscreenPath);
+                }
             }
             if (g_state.configSnapshot->ninjabrainOverlay.enabled) {
+                const auto loadIcon = [&](const char* id, int resourceId) {
+                    allowedTextureIds.insert(id);
+                    if (!g_state.textureAssets.contains(id)) {
+                        QueueBundledTextureAsset(id, resourceId);
+                    }
+                };
                 for (size_t index = 0;
                      index < kNinjabrainBoatTextureIds.size(); ++index) {
-                    allowedTextureIds.insert(kNinjabrainBoatTextureIds[index]);
-                    QueueBundledTextureAsset(
+                    loadIcon(
                         kNinjabrainBoatTextureIds[index],
                         kNinjabrainBoatResourceIds[index]);
                 }
                 for (size_t index = 0;
                      index < kNinjabrainMessageTextureIds.size(); ++index) {
-                    allowedTextureIds.insert(
-                        kNinjabrainMessageTextureIds[index]);
-                    QueueBundledTextureAsset(
+                    loadIcon(
                         kNinjabrainMessageTextureIds[index],
                         kNinjabrainMessageResourceIds[index]);
+                }
+            }
+            // A renamed image keeps its path. Move its texture to the new name so it stays visible.
+            if (previousConfig) {
+                for (const ImageConfig& image : g_state.configSnapshot->images) {
+                    if (g_state.textureAssets.contains(image.name)) continue;
+                    for (const ImageConfig& previous : previousConfig->images) {
+                        if (previous.path != image.path || allowedTextureIds.contains(previous.name)) continue;
+                        auto texture = g_state.textureAssets.extract(previous.name);
+                        if (!texture) continue;
+                        texture.key() = image.name;
+                        g_state.textureAssets.insert(std::move(texture));
+                        break;
+                    }
                 }
             }
             for (auto it = g_state.textureAssets.begin();
@@ -3865,6 +4076,9 @@ void RefreshModeCache(int screenW, int screenH, int sourceW, int sourceH) {
                     it = g_state.textureAssets.erase(it);
                 }
             }
+            std::erase_if(g_state.textureSources, [&](const auto& source) {
+                return !allowedTextureIds.contains(source.first);
+            });
         }
     }
     for (auto it = g_state.mirrorSnapshots.begin();
@@ -3885,18 +4099,19 @@ void RefreshModeCache(int screenW, int screenH, int sourceW, int sourceH) {
 }
 
 void PollGuiHotkeyFallback() {
-    static bool chordWasDown = false;
+    static VulkanRenderer::GuiHotkeyPollState pollState;
     const bool lowLevelPressed = ConsumeVulkanGuiHotkeyPress();
+    const bool handledByWindow = ConsumeGuiHotkeyHandledByWindow();
     if (!g_state.configSnapshot || !g_state.hwnd ||
         g_state.configSnapshot->guiHotkey.empty()) {
-        chordWasDown = false;
+        pollState = {};
         return;
     }
 
     bool chordDown = true;
     bool chordPressedSinceLastPoll = true;
     for (DWORD key : g_state.configSnapshot->guiHotkey) {
-        const SHORT state = GetAsyncKeyState(static_cast<int>(key));
+        const SHORT state = GetLogicalAsyncKeyState(key);
         if ((state & 0x8000) == 0) {
             chordDown = false;
         }
@@ -3904,12 +4119,16 @@ void PollGuiHotkeyFallback() {
             chordPressedSinceLastPoll = false;
         }
     }
-    const bool pressed =
-        lowLevelPressed ||
-        (chordDown && !chordWasDown) ||
-        (!chordWasDown && chordPressedSinceLastPoll);
-    chordWasDown = chordDown;
-    if (!pressed) return;
+    const bool isForeground = IsWindowInForegroundTree(g_state.hwnd);
+    const bool polledPress = VulkanRenderer::UpdateGuiHotkeyPoll(
+        pollState, std::chrono::steady_clock::now(), isForeground, chordDown, chordPressedSinceLastPoll, handledByWindow);
+    if (!isForeground || handledByWindow || !(lowLevelPressed || polledPress)) return;
+    if (IsLongerHotkeyThanGuiHotkeyHeld(*g_state.configSnapshot)) return;
+
+    if (g_showGui.load(std::memory_order_acquire) &&
+        VulkanRenderer::GuiHotkeyIsClickInGui(g_state.configSnapshot->guiHotkey.back())) {
+        return;
+    }
 
     const int64_t nowMs =
         std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -3967,7 +4186,8 @@ ImU32 EvaluateBackgroundGradient(const BackgroundConfig& background, float u, fl
     const float angle = background.gradientAngle * kPi / 180.0f;
     const float speedTime = elapsedSeconds * background.gradientAnimationSpeed;
     const float centeredX = u - 0.5f;
-    const float centeredY = v - 0.5f;
+    // OpenGL measures the angle with y pointing up.
+    const float centeredY = background.gradientFromTop ? v - 0.5f : 0.5f - v;
     float effectiveAngle = angle;
     float t = 0.0f;
     bool seamless = false;
@@ -4226,13 +4446,8 @@ void DrawModeBackground(const VulkanRenderer::FinalBlitContext& context, const M
         const Color& border = borderMode->border.color;
         const ImU32 color = ImGui::ColorConvertFloat4ToU32(
             ImVec4(border.r, border.g, border.b, border.a));
-        const float inset =
-            static_cast<float>(borderMode->border.width) * 0.5f;
-        draw->AddRect(
-            ImVec2(left + inset, top + inset),
-            ImVec2(right - inset, bottom - inset), color,
-            static_cast<float>((std::max)(0, borderMode->border.radius)), 0,
-            static_cast<float>(borderMode->border.width));
+        VulkanRenderer::AddViewportBorder(
+            draw, ImVec2(left, top), ImVec2(right, bottom), color, borderMode->border);
     };
 
     if (background.selectedMode != "gradient" || background.gradientStops.size() < 2) {
@@ -4243,7 +4458,8 @@ void DrawModeBackground(const VulkanRenderer::FinalBlitContext& context, const M
         if (left > 0.0f) draw->AddRectFilled(ImVec2(0, top), ImVec2(left, bottom), color);
         if (right < screenW) draw->AddRectFilled(ImVec2(right, top), ImVec2(screenW, bottom), color);
         if (background.selectedMode == "image") {
-            auto asset = g_state.textureAssets.find(backgroundMode->id);
+            auto asset = g_state.textureAssets.find(
+                VulkanRenderer::GetTextureAssetKey(true, backgroundMode->id));
             if (asset != g_state.textureAssets.end()) {
                 DrawBackgroundImageAsset(
                     draw, background, asset->second, screenW, screenH, left, top,
@@ -4449,19 +4665,12 @@ void DrawMirrors(const VulkanRenderer::FinalBlitContext& context, SampledImage* 
                                  const MirrorCaptureConfig& input,
                                  int& outputX, int& outputY,
                                  int& outputW, int& outputH) {
-        int captureX = 0;
-        int captureY = 0;
-        GetRelativeCoords(input.relativeTo, input.x, input.y,
-                          mirror.captureWidth, mirror.captureHeight,
-                          static_cast<int>(sourceW), static_cast<int>(sourceH),
-                          captureX, captureY);
-        captureX = std::clamp(captureX, 0, static_cast<int>(sourceW));
-        captureY = std::clamp(captureY, 0, static_cast<int>(sourceH));
-        const int captureW = std::clamp(
-            mirror.captureWidth, 0, static_cast<int>(sourceW) - captureX);
-        const int captureH = std::clamp(
-            mirror.captureHeight, 0, static_cast<int>(sourceH) - captureY);
-        if (captureW <= 0 || captureH <= 0) return false;
+        int captureX, captureY, captureW, captureH;
+        if (!VulkanRenderer::GetMirrorCaptureRect(
+                mirror, input, static_cast<int>(sourceW), static_cast<int>(sourceH),
+                captureX, captureY, captureW, captureH)) {
+            return false;
+        }
 
         const float scaleX = mirror.output.separateScale
             ? mirror.output.scaleX
@@ -4469,8 +4678,9 @@ void DrawMirrors(const VulkanRenderer::FinalBlitContext& context, SampledImage* 
         const float scaleY = mirror.output.separateScale
             ? mirror.output.scaleY
             : mirror.output.scale;
-        outputW = (std::max)(1, static_cast<int>(captureW * scaleX));
-        outputH = (std::max)(1, static_cast<int>(captureH * scaleY));
+        const int padding = VulkanRenderer::GetMirrorBorderPadding(mirror);
+        outputW = (std::max)(1, static_cast<int>((captureW + 2 * padding) * scaleX));
+        outputH = (std::max)(1, static_cast<int>((captureH + 2 * padding) * scaleY));
         const bool viewportRelative =
             mirror.output.relativeTo.ends_with("Viewport");
         if (viewportRelative && viewport.valid && activeMode &&
@@ -4571,15 +4781,12 @@ void DrawMirrors(const VulkanRenderer::FinalBlitContext& context, SampledImage* 
         }
         for (size_t inputIndex = 0; inputIndex < mirror.input.size(); ++inputIndex) {
         const MirrorCaptureConfig& input = mirror.input[inputIndex];
-        int captureX = 0;
-        int captureY = 0;
-        GetRelativeCoords(input.relativeTo, input.x, input.y, mirror.captureWidth, mirror.captureHeight,
-                          static_cast<int>(sourceW), static_cast<int>(sourceH), captureX, captureY);
-        captureX = std::clamp(captureX, 0, static_cast<int>(sourceW));
-        captureY = std::clamp(captureY, 0, static_cast<int>(sourceH));
-        const int captureW = std::clamp(mirror.captureWidth, 0, static_cast<int>(sourceW) - captureX);
-        const int captureH = std::clamp(mirror.captureHeight, 0, static_cast<int>(sourceH) - captureY);
-        if (captureW <= 0 || captureH <= 0) continue;
+        int captureX, captureY, captureW, captureH;
+        if (!VulkanRenderer::GetMirrorCaptureRect(
+                mirror, input, static_cast<int>(sourceW), static_cast<int>(sourceH),
+                captureX, captureY, captureW, captureH)) {
+            continue;
+        }
 
         int outputW = 0;
         int outputH = 0;
@@ -4614,9 +4821,10 @@ void DrawMirrors(const VulkanRenderer::FinalBlitContext& context, SampledImage* 
                     (screenW - outputX) * mirrorSlideProgress);
             }
         }
+        const int padding = VulkanRenderer::GetMirrorBorderPadding(mirror);
         if (!g_obsCompositionPass) {
             PublishNativeMirrorGeometry(
-                mirror.name, captureW, captureH, outputX, outputY,
+                mirror.name, captureW + 2 * padding, captureH + 2 * padding, outputX, outputY,
                 outputW, outputH, hasFrameContent);
         }
 
@@ -4624,10 +4832,11 @@ void DrawMirrors(const VulkanRenderer::FinalBlitContext& context, SampledImage* 
         // swapchain. Mirror capture coordinates are configured in presented
         // top-left screen space, so invert both the crop origin and V
         // direction when sampling the unpresented source image directly.
-        const ImVec2 uv0(static_cast<float>(captureX) / sourceW,
-                         1.0f - (static_cast<float>(captureY) / sourceH));
-        const ImVec2 uv1(static_cast<float>(captureX + captureW) / sourceW,
-                         1.0f - (static_cast<float>(captureY + captureH) / sourceH));
+        // Outside the frame the sampler repeats the edge, as OpenGL does.
+        const ImVec2 uv0(static_cast<float>(captureX - padding) / sourceW,
+                         1.0f - (static_cast<float>(captureY - padding) / sourceH));
+        const ImVec2 uv1(static_cast<float>(captureX + captureW + padding) / sourceW,
+                         1.0f - (static_cast<float>(captureY + captureH + padding) / sourceH));
         const ImTextureID texture =
             static_cast<ImTextureID>(
                 reinterpret_cast<uintptr_t>(mirrorSample->descriptor));
@@ -4663,10 +4872,14 @@ void DrawMirrors(const VulkanRenderer::FinalBlitContext& context, SampledImage* 
                 std::abs(uv1.x - uv0.x) / static_cast<float>((std::max)(1, outputW));
             geometryPush.sourceTexel[1] =
                 std::abs(uv1.y - uv0.y) / static_cast<float>((std::max)(1, outputH));
-            geometryPush.crop[0] = (std::min)(uv0.x, uv1.x);
-            geometryPush.crop[1] = (std::min)(uv0.y, uv1.y);
-            geometryPush.crop[2] = (std::max)(uv0.x, uv1.x);
-            geometryPush.crop[3] = (std::max)(uv0.y, uv1.y);
+            // The padding around the capture holds only border pixels. The
+            // shader accepts samples on the crop's far edge, which already
+            // belong to the next texel, so stop slightly before it.
+            const float cropEdgeInset = padding > 0 ? 0.01f : 0.0f;
+            geometryPush.crop[0] = static_cast<float>(captureX) / sourceW;
+            geometryPush.crop[1] = 1.0f - static_cast<float>(captureY + captureH) / sourceH;
+            geometryPush.crop[2] = (static_cast<float>(captureX + captureW) - cropEdgeInset) / sourceW;
+            geometryPush.crop[3] = 1.0f - (static_cast<float>(captureY) + cropEdgeInset) / sourceH;
             // Solid and gradient colors are supplied through ImGui's vertex
             // colors. Keep the shader multiplier white; outputA is also the
             // passthrough opacity.
@@ -4950,11 +5163,11 @@ void DrawImages(
         if (!asset.isFullyTransparent && image.border.enabled &&
             image.border.width > 0) {
             const Color& border = image.border.color;
-            draw->AddRect(
-                minimum, maximum,
+            VulkanRenderer::AddOverlayBorder(
+                draw, minimum, maximum,
                 ImGui::ColorConvertFloat4ToU32(
                     ImVec4(border.r, border.g, border.b, border.a)),
-                rounding, 0, static_cast<float>(image.border.width));
+                image.border);
         }
     }
 }
@@ -5083,11 +5296,11 @@ void DrawBrowserOverlays(
         }
         if (config->border.enabled && config->border.width > 0) {
             const Color& border = config->border.color;
-            draw->AddRect(
-                minimum, maximum,
+            VulkanRenderer::AddOverlayBorder(
+                draw, minimum, maximum,
                 ImGui::ColorConvertFloat4ToU32(
                     ImVec4(border.r, border.g, border.b, border.a)),
-                rounding, 0, static_cast<float>(config->border.width));
+                config->border);
         }
     }
 }
@@ -5104,6 +5317,8 @@ void DrawWindowOverlays(
         ? GetModeFromSnapshotOrFallback(*g_state.configSnapshot, g_state.modeId)
         : nullptr;
     ImDrawList* draw = ImGui::GetBackgroundDrawList();
+    const std::string focusedName =
+        g_obsCompositionPass ? std::string{} : GetFocusedWindowOverlayName();
 
     for (const WindowOverlayConfig* config : g_state.windowOverlays) {
         if (onlyOverlay && config != onlyOverlay) continue;
@@ -5210,7 +5425,7 @@ void DrawWindowOverlays(
             }
         };
         const VkPipeline colorKeyPipeline =
-            GetColorKeyPipeline(config->enableColorKey, config->colorKeys);
+            GetColorKeyPipeline(config->enableColorKey, config->colorKeys, true);
         if (colorKeyPipeline) {
             AddToolscreenPipelineDraw(draw, colorKeyPipeline, MirrorFragmentPushConstants{}, addImage);
             draw->AddCallback(ImDrawCallback_ResetRenderState, nullptr);
@@ -5219,11 +5434,16 @@ void DrawWindowOverlays(
         }
         if (config->border.enabled && config->border.width > 0) {
             const Color& border = config->border.color;
-            draw->AddRect(
-                minimum, maximum,
+            VulkanRenderer::AddOverlayBorder(
+                draw, minimum, maximum,
                 ImGui::ColorConvertFloat4ToU32(
                     ImVec4(border.r, border.g, border.b, border.a)),
-                rounding, 0, static_cast<float>(config->border.width));
+                config->border);
+        }
+        if (!focusedName.empty() && focusedName == config->name) {
+            VulkanRenderer::AddOutsideBorder(
+                draw, minimum, maximum, IM_COL32(0, 255, 0, 255), 3,
+                static_cast<int>(rounding));
         }
     }
 }
@@ -5469,15 +5689,12 @@ void DrawEyeZoom(
     if (eyeZoomMode && eyeZoomMode->border.enabled &&
         eyeZoomMode->border.width > 0) {
         const BorderConfig& border = eyeZoomMode->border;
-        const float inset = static_cast<float>(border.width) * 0.5f;
-        draw->AddRect(
-            ImVec2(minimum.x + inset, minimum.y + inset),
-            ImVec2(maximum.x - inset, maximum.y - inset),
+        VulkanRenderer::AddViewportBorder(
+            draw, minimum, maximum,
             ImGui::ColorConvertFloat4ToU32(ImVec4(
                 border.color.r, border.color.g, border.color.b,
                 border.color.a * opacity)),
-            static_cast<float>((std::max)(0, border.radius)), 0,
-            static_cast<float>(border.width));
+            border);
     }
 }
 
@@ -5520,25 +5737,12 @@ void DrawRebindIndicator(
         const float drawW = static_cast<float>(asset.width) * scale;
         const float drawH = static_cast<float>(asset.height) * scale;
         const float margin = 10.0f * scale;
-        float x = margin;
-        float y = margin;
-        switch (rebinds.indicatorPosition) {
-        case 1:
-            x = static_cast<float>(screenW) - drawW - margin;
-            break;
-        case 2:
-            y = static_cast<float>(screenH) - drawH - margin;
-            break;
-        case 3:
-        default:
-            x = static_cast<float>(screenW) - drawW - margin;
-            y = static_cast<float>(screenH) - drawH - margin;
-            break;
-        }
+        const ImVec2 position = VulkanRenderer::GetRebindIndicatorPosition(
+            rebinds, static_cast<float>(screenW), static_cast<float>(screenH), drawW, drawH, margin);
         draw->AddImage(
             static_cast<ImTextureID>(reinterpret_cast<uintptr_t>(
                 frame->sampled.linearDescriptor)),
-            ImVec2(x, y), ImVec2(x + drawW, y + drawH),
+            position, ImVec2(position.x + drawW, position.y + drawH),
             ImVec2(0.0f, 1.0f), ImVec2(1.0f, 0.0f),
             IM_COL32(
                 255, 255, 255,
@@ -5592,7 +5796,7 @@ void DrawStartupIndicator(
                     ImVec2(
                         static_cast<float>(asset.width) * scale,
                         static_cast<float>(asset.height) * scale),
-                    ImVec2(0.0f, 0.0f), ImVec2(1.0f, 1.0f),
+                    ImVec2(0.0f, 1.0f), ImVec2(1.0f, 0.0f),
                     IM_COL32(
                         255, 255, 255,
                         static_cast<int>(opacity * 255.0f)));
@@ -5687,7 +5891,9 @@ void DrawCursorVisuals(const VulkanRenderer::FinalBlitContext& context) {
                 position, nowMs, sizeBoost };
         };
 
-        if (g_state.cursorTrailSampleCount >= 2) {
+        if (g_state.cursorTrailSampleCount < 2) {
+            g_state.cursorTrailCarry = 0.0f;
+        } else {
             const ImVec2 start = g_state.cursorTrailSamples[1];
             const ImVec2 end = g_state.cursorTrailSamples[2];
             const ImVec2 control = g_state.cursorTrailSampleCount >= 3
@@ -5702,8 +5908,8 @@ void DrawCursorVisuals(const VulkanRenderer::FinalBlitContext& context) {
             const ImVec2 chord(end.x - start.x, end.y - start.y);
             const float distance =
                 std::sqrt(chord.x * chord.x + chord.y * chord.y);
-            const int steps = (std::min)(
-                128, static_cast<int>(distance / spacing));
+            const CursorTrailSteps steps = PlaceCursorTrailStamps(
+                distance, spacing, 128, trail.carryStampSpacing, g_state.cursorTrailCarry);
             float sizeBoost = 1.0f;
             if (trail.useVelocitySize && previousCallMs > 0 &&
                 nowMs > previousCallMs) {
@@ -5716,10 +5922,8 @@ void DrawCursorVisuals(const VulkanRenderer::FinalBlitContext& context) {
                         trail.velocitySizeIntensity, 0.0f, 1.0f) *
                     fraction;
             }
-            for (int step = 1; step <= steps; ++step) {
-                const float t =
-                    static_cast<float>(step) /
-                    static_cast<float>(steps);
+            for (int step = 0; step < steps.count; ++step) {
+                const float t = steps.At(step);
                 const float inverse = 1.0f - t;
                 appendStamp(
                     ImVec2(
@@ -5745,8 +5949,11 @@ void DrawCursorVisuals(const VulkanRenderer::FinalBlitContext& context) {
     }
     if (showTrail) {
         ImTextureID trailTexture = 0;
-        if (auto assetIt = g_state.textureAssets.find(kCursorTrailTextureId);
-            assetIt != g_state.textureAssets.end()) {
+        auto assetIt = g_state.textureAssets.find(kCursorTrailTextureId);
+        if (assetIt == g_state.textureAssets.end() && !trail.linearFade) {
+            assetIt = g_state.textureAssets.find(kCursorTrailDotTextureId);
+        }
+        if (assetIt != g_state.textureAssets.end()) {
             TextureFrame* frame =
                 ResolveTextureFrame(assetIt->second, true);
             if (frame && frame->sampled.linearDescriptor) {
@@ -5786,7 +5993,8 @@ void DrawCursorVisuals(const VulkanRenderer::FinalBlitContext& context) {
                     sizeScale * stamp.sizeBoost * 0.5f;
                 const ImU32 tint = ImGui::ColorConvertFloat4ToU32(ImVec4(
                     color.r, color.g, color.b,
-                    std::clamp(trail.opacity, 0.0f, 1.0f) * headAmount));
+                    std::clamp(trail.opacity, 0.0f, 1.0f) *
+                        (trail.linearFade ? headAmount : headAmount * headAmount)));
                 if (trailTexture) {
                     draw->AddImage(
                         trailTexture,
@@ -5816,6 +6024,7 @@ void DrawCursorVisuals(const VulkanRenderer::FinalBlitContext& context) {
         g_state.cursorTrailCount = 0;
         g_state.cursorTrailHasLastPosition = false;
         g_state.cursorTrailSampleCount = 0;
+        g_state.cursorTrailCarry = 0.0f;
         g_state.cursorTrailLastCallMs = 0;
     }
 
@@ -5985,50 +6194,8 @@ void ReleaseRetiredToolscreenAtlasTextures() {
     }
 }
 
-void GenerateImGui(const VulkanRenderer::FinalBlitContext& context, SampledImage* mirrorSource,
-                    const EyeZoomSource& eyeZoomSource,
-                    TimestampFrame* timestampFrame) {
-    PROFILE_SCOPE_CAT("Vulkan ImGui generation", "Vulkan");
-    const bool obsPass = g_obsCompositionPass;
-    if (!obsPass) {
-        g_state.frameResolvedTextureFrames.clear();
-        g_state.frameResolvedMirrorSamples.clear();
-        g_state.frameResolvedStreamingFrames.clear();
-        RetireIdleStreamingTextureSlots();
-    }
-    g_activeFrameContext = &context;
-    // The game-window context is the only input-owning ImGui context.  The OBS
-    // context is deliberately passive: it exists solely to build the filtered
-    // OBS composition and must not advance Win32/Vulkan backend state or drain
-    // the input queue a second time.
-    ImGui::SetCurrentContext(obsPass ? g_state.obsImGuiContext : g_state.imguiContext);
-    if (!obsPass) {
-        ImGui_ImplVulkan_NewFrame();
-        SyncImGuiMouseCursorOwnership();
-        ImGui_ImplWin32_NewFrame();
-    }
-    ImGuiIO& io = ImGui::GetIO();
-    io.DisplaySize = ImVec2(static_cast<float>(context.swapchain->extent.width),
-                            static_cast<float>(context.swapchain->extent.height));
-    if (obsPass) {
-        // Core ImGui requires a positive delta time even for a draw-only pass.
-        io.DeltaTime = 1.0f / 60.0f;
-    } else {
-        ImGuiInputQueue_DrainToImGui();
-    }
-    ReleaseRetiredToolscreenAtlasTextures();
-    ImGui::NewFrame();
-    g_state.pipelineDraws.clear();
-    g_state.pickerTextureId = mirrorSource
-        ? reinterpret_cast<uintptr_t>(mirrorSource->descriptor)
-        : 0;
-    g_state.pickerFrameWidth = context.sourceMetadata
-        ? static_cast<int>(context.sourceMetadata->extent.width)
-        : 0;
-    g_state.pickerFrameHeight = context.sourceMetadata
-        ? static_cast<int>(context.sourceMetadata->extent.height)
-        : 0;
-
+void DrawImGuiContent(const VulkanRenderer::FinalBlitContext& context, SampledImage* mirrorSource,
+                      const EyeZoomSource& eyeZoomSource, TimestampFrame* timestampFrame, bool obsPass) {
     if (g_configLoadFailed.load(std::memory_order_acquire) &&
         !g_obsCompositionPass) {
         RenderConfigErrorGUI();
@@ -6256,6 +6423,55 @@ void GenerateImGui(const VulkanRenderer::FinalBlitContext& context, SampledImage
         }
         if (!g_obsCompositionPass) DrawStartupIndicator(context);
     }
+}
+
+void GenerateImGui(const VulkanRenderer::FinalBlitContext& context, SampledImage* mirrorSource,
+                    const EyeZoomSource& eyeZoomSource,
+                    TimestampFrame* timestampFrame) {
+    PROFILE_SCOPE_CAT("Vulkan ImGui generation", "Vulkan");
+    const bool obsPass = g_obsCompositionPass;
+    if (!obsPass) {
+        g_state.frameResolvedTextureFrames.clear();
+        g_state.frameResolvedMirrorSamples.clear();
+        g_state.frameResolvedStreamingFrames.clear();
+        RetireIdleStreamingTextureSlots();
+    }
+    g_activeFrameContext = &context;
+    // The game-window context is the only input-owning ImGui context.  The OBS
+    // context is deliberately passive: it exists solely to build the filtered
+    // OBS composition and must not advance Win32/Vulkan backend state or drain
+    // the input queue a second time.
+    ImGui::SetCurrentContext(obsPass ? g_state.obsImGuiContext : g_state.imguiContext);
+    if (!obsPass) {
+        ImGui_ImplVulkan_NewFrame();
+        SyncImGuiMouseCursorOwnership();
+        ImGui_ImplWin32_NewFrame();
+    }
+    ImGuiIO& io = ImGui::GetIO();
+    io.DisplaySize = ImVec2(static_cast<float>(context.swapchain->extent.width),
+                            static_cast<float>(context.swapchain->extent.height));
+    if (obsPass) {
+        // Core ImGui requires a positive delta time even for a draw-only pass.
+        io.DeltaTime = 1.0f / 60.0f;
+    } else {
+        ImGuiInputQueue_DrainToImGui();
+    }
+    ReleaseRetiredToolscreenAtlasTextures();
+    ImGui::NewFrame();
+    g_state.pipelineDraws.clear();
+    g_state.pickerTextureId = mirrorSource
+        ? reinterpret_cast<uintptr_t>(mirrorSource->descriptor)
+        : 0;
+    g_state.pickerFrameWidth = context.sourceMetadata
+        ? static_cast<int>(context.sourceMetadata->extent.width)
+        : 0;
+    g_state.pickerFrameHeight = context.sourceMetadata
+        ? static_cast<int>(context.sourceMetadata->extent.height)
+        : 0;
+
+    VulkanRenderer::RunImGuiContent("Vulkan overlay content", [&] {
+        DrawImGuiContent(context, mirrorSource, eyeZoomSource, timestampFrame, obsPass);
+    });
     ImGui::Render();
     g_activeFrameContext = nullptr;
     LogGuiLifecycle(obsPass ? "obs-passive" : "game-interactive",
@@ -6273,8 +6489,10 @@ void CaptureSettingsGuiDrawData() {
 
     // Reuse the completed settings UI in OBS. It is built once by the
     // interactive context; OBS never re-runs settings logic or input.
-    // Popups/modals/tooltips use separate root draw lists, so include those
-    // while deliberately excluding profiler and other ordinary/debug windows.
+    // Child windows, popups/modals/tooltips and the keyboard layout window use
+    // separate draw lists, so include those while deliberately excluding
+    // profiler and other ordinary/debug windows.
+    const ImGuiWindow* keyboardLayout = ImGui::FindWindowByName(trc("inputs.keyboard_layout"));
     g_state.settingsGuiDrawList = window->DrawList;
     g_state.settingsGuiDrawData = *full;
     g_state.settingsGuiDrawData.CmdLists.clear();
@@ -6286,12 +6504,8 @@ void CaptureSettingsGuiDrawData() {
         if (!include && list->_OwnerName) {
             if (ImGuiWindow* owner =
                     ImGui::FindWindowByName(list->_OwnerName)) {
-                include =
-                    owner->Active &&
-                    (owner->Flags &
-                     (ImGuiWindowFlags_Popup |
-                      ImGuiWindowFlags_Modal |
-                      ImGuiWindowFlags_Tooltip)) != 0;
+                include = owner->Active &&
+                          VulkanRenderer::IsSettingsGuiWindow(owner, window, keyboardLayout);
             }
         }
         if (!include) continue;
@@ -6650,8 +6864,8 @@ bool RecordVirtualCameraFrame(
     }();
     const uint64_t timestamp100ns =
         frequency.QuadPart > 0
-            ? static_cast<uint64_t>(
-                  counter.QuadPart * 10000000ull / frequency.QuadPart)
+            ? CounterToVirtualCameraTimestamp(
+                  counter.QuadPart, frequency.QuadPart)
             : 0;
     VirtualCameraGpuFrame frame{};
     if (!AcquireVirtualCameraGpuFrame(timestamp100ns, frame)) {
@@ -6946,8 +7160,7 @@ bool FinishObsComposition(
 
 namespace VulkanRenderer {
 
-bool RecordAfterFinalBlit(const FinalBlitContext& context, PFN_vkCmdBlitImage originalBlit) {
-    std::lock_guard<std::recursive_mutex> lifecycleLock(g_rendererLifecycleMutex);
+static bool RecordFinalBlitFrame(const FinalBlitContext& context, PFN_vkCmdBlitImage originalBlit, bool& blitRecorded) {
     if (!originalBlit || !context.dispatch || !context.swapchain || !context.destinationMetadata) return false;
     if (!g_loggedRendererEntry.exchange(true, std::memory_order_acq_rel)) {
         Log("[VULKAN] Entering native final-blit renderer; current backend is " +
@@ -7042,6 +7255,7 @@ bool RecordAfterFinalBlit(const FinalBlitContext& context, PFN_vkCmdBlitImage or
         g_state.lastSubclassCheck = subclassCheckNow;
     }
     ApplyPendingInitialInputState(g_state.hwnd);
+    ProcessDeferredConfigSave();
 
     const Config* cfg = nullptr;
     auto cfgSnapshot = GetConfigSnapshot();
@@ -7060,6 +7274,7 @@ bool RecordAfterFinalBlit(const FinalBlitContext& context, PFN_vkCmdBlitImage or
     if (IsModeTransitionActive()) {
         UpdateModeTransition();
     }
+    SaveConfigAfterGuiClose();
 
     RefreshModeCache(
         static_cast<int>(context.swapchain->extent.width),
@@ -7096,6 +7311,7 @@ bool RecordAfterFinalBlit(const FinalBlitContext& context, PFN_vkCmdBlitImage or
     VkImageBlit adjusted = BuildAdjustedBlit(context);
     originalBlit(context.commandBuffer, context.sourceImage, context.sourceLayout, context.destinationImage,
                  context.destinationLayout, 1, &adjusted, context.filter);
+    blitRecorded = true;
     uint32_t obsCompositionSlotIndex = UINT32_MAX;
     ObsCompositionSlot* obsComposition = BeginObsComposition(
         context, originalBlit, virtualCameraCaptureRequested,
@@ -7112,28 +7328,30 @@ bool RecordAfterFinalBlit(const FinalBlitContext& context, PFN_vkCmdBlitImage or
         return true;
     }
 
-    PollGuiHotkeyFallback();
-
     VkImageLayout mirrorSampleLayout = VK_IMAGE_LAYOUT_UNDEFINED;
     SampledImage* mirrorSource = nullptr;
-    PrepareMirrorSource(context, mirrorSampleLayout, mirrorSource);
-    PrepareMirrorSnapshots(
-        context, mirrorSource, mirrorSampleLayout, timestamp);
-    const EyeZoomSource eyeZoomSource = PrepareEyeZoomSource(
-        context, mirrorSource, mirrorSampleLayout, timestamp);
+    EyeZoomSource eyeZoomSource{};
+    bool prepared = RunRenderStage("Vulkan mirror preparation", [&] {
+        PollGuiHotkeyFallback();
+        PrepareMirrorSource(context, mirrorSampleLayout, mirrorSource);
+        PrepareMirrorSnapshots(
+            context, mirrorSource, mirrorSampleLayout, timestamp);
+        eyeZoomSource = PrepareEyeZoomSource(
+            context, mirrorSource, mirrorSampleLayout, timestamp);
+    });
     WriteTimestamp(
         context.commandBuffer, timestamp, 2, VK_PIPELINE_STAGE_TRANSFER_BIT);
-    RefreshFontResourcesIfNeeded();
-    RecordFontUpload(context.commandBuffer);
-    {
+    prepared = RunRenderStage("Vulkan texture preparation", [&] {
+        RefreshFontResourcesIfNeeded();
+        RecordFontUpload(context.commandBuffer);
         PROFILE_SCOPE_CAT("Vulkan image preparation", "Vulkan");
         if (g_pendingImageLoad.exchange(false, std::memory_order_acq_rel)) {
             LoadAllImages();
             g_allImagesLoaded.store(true, std::memory_order_release);
         }
         ProcessPendingTextureAssets();
-        RecordTextureUploads(context.commandBuffer);
-    }
+        RecordTextureUploads(context.commandBuffer, timestamp);
+    }) && prepared;
     WriteTimestamp(
         context.commandBuffer, timestamp, 3, VK_PIPELINE_STAGE_TRANSFER_BIT);
 
@@ -7145,7 +7363,9 @@ bool RecordAfterFinalBlit(const FinalBlitContext& context, PFN_vkCmdBlitImage or
         context.commandBuffer, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
         0, 0, nullptr, 0, nullptr, 1, &toColor);
 
-    SampledImage* destinationView = GetImageView(context.destinationImage, *context.destinationMetadata);
+    // Without the fonts and textures this frame needs, leave the overlays out of it.
+    SampledImage* destinationView =
+        prepared ? GetImageView(context.destinationImage, *context.destinationMetadata) : nullptr;
     if (!destinationView) {
         if (obsComposition) {
             VkImageMemoryBarrier compositionToCapture = MakeBarrier(
@@ -7216,8 +7436,10 @@ bool RecordAfterFinalBlit(const FinalBlitContext& context, PFN_vkCmdBlitImage or
             context, *obsComposition, obsCompositionSlotIndex, mirrorSource,
             eyeZoomSource);
         if (compositionComplete && virtualCameraCaptureRequested) {
-            (void)RecordVirtualCameraFrame(
-                context, *obsComposition, obsCompositionSlotIndex, timestamp);
+            RunRenderStage("Vulkan virtual camera", [&] {
+                (void)RecordVirtualCameraFrame(
+                    context, *obsComposition, obsCompositionSlotIndex, timestamp);
+            });
         }
     }
     g_activeResourceTimestampFrame = nullptr;
@@ -7242,6 +7464,152 @@ bool RecordAfterFinalBlit(const FinalBlitContext& context, PFN_vkCmdBlitImage or
     g_lastNativeOverlayDestinationImage.store(reinterpret_cast<uint64_t>(context.destinationImage), std::memory_order_release);
     g_lastNativeOverlaySerial.fetch_add(1, std::memory_order_acq_rel);
     return true;
+}
+
+bool RecordAfterFinalBlit(const FinalBlitContext& context, PFN_vkCmdBlitImage originalBlit) {
+    std::lock_guard<std::recursive_mutex> lifecycleLock(g_rendererLifecycleMutex);
+    bool blitRecorded = false;
+    try {
+        return RecordFinalBlitFrame(context, originalBlit, blitRecorded);
+    } catch (const std::exception& e) {
+        LogRenderException("Vulkan final blit", e);
+        g_obsCompositionPass = false;
+        g_activeFrameContext = nullptr;
+        g_activeResourceTimestampFrame = nullptr;
+        if (!g_state.initialized) {
+            Shutdown();
+        } else if (!blitRecorded) {
+            // The mode cache may be half built. Dropping its config makes the next frame rebuild it.
+            g_state.windowOverlays.clear();
+            g_state.browserOverlays.clear();
+            g_state.configSnapshot.reset();
+        }
+        // When false, the caller records Minecraft's own blit.
+        return blitRecorded;
+    }
+}
+
+std::string GetTextureAssetKey(bool background, const std::string& id) {
+    return background ? "__background:" + id : id;
+}
+
+bool RequestTextureSource(TextureSources& sources, const std::string& id, const std::string& path, int64_t writeTime,
+                          bool retryUnfinished, std::chrono::steady_clock::time_point now) {
+    const auto it = sources.find(id);
+    if (it != sources.end() && it->second.path == path && it->second.writeTime == writeTime &&
+        (it->second.loaded || (!retryUnfinished && now - it->second.requestedAt < std::chrono::seconds(5)))) {
+        return false;
+    }
+    sources[id] = { path, writeTime, false, now };
+    return true;
+}
+
+bool AcceptDecodedTexture(TextureSources& sources, const std::string& id, const std::string& path) {
+    const auto it = sources.find(id);
+    if (it == sources.end()) return true;
+    if (it->second.path == path) it->second.loaded = true;
+    // The bundled image stands in until the configured one is decoded.
+    return path.empty() || it->second.path == path;
+}
+
+int GetMirrorBorderPadding(const MirrorConfig& mirror) {
+    if (mirror.rawOutput || mirror.border.type != MirrorBorderType::Dynamic || mirror.border.vulkanUnpadded) return 0;
+    return (std::max)(0, mirror.border.dynamicThickness);
+}
+
+void AddOutsideBorder(ImDrawList* draw, const ImVec2& minimum, const ImVec2& maximum, ImU32 color, int width,
+                      int radius) {
+    if (width <= 0) return;
+    // AddRect strokes along a line half a pixel inside the rectangle it is given.
+    const float halfWidth = static_cast<float>(width) * 0.5f;
+    const float offset = halfWidth + 0.5f;
+    draw->AddRect(ImVec2(minimum.x - offset, minimum.y - offset), ImVec2(maximum.x + offset, maximum.y + offset), color,
+                  radius > 0 ? static_cast<float>(radius) + halfWidth : 0.0f, 0, static_cast<float>(width));
+}
+
+void AddOverlayBorder(ImDrawList* draw, const ImVec2& minimum, const ImVec2& maximum, ImU32 color, const BorderConfig& border) {
+    if (!border.vulkanOldPlacement) {
+        AddOutsideBorder(draw, minimum, maximum, color, border.width, border.radius);
+    } else if (border.width > 0) {
+        draw->AddRect(minimum, maximum, color, static_cast<float>((std::max)(0, border.radius)), 0,
+                      static_cast<float>(border.width));
+    }
+}
+
+void AddViewportBorder(ImDrawList* draw, const ImVec2& minimum, const ImVec2& maximum, ImU32 color,
+                       const BorderConfig& border) {
+    // The old placement kept these borders inside the rectangle.
+    const float inset = border.vulkanOldPlacement ? static_cast<float>(border.width) * 0.5f : 0.0f;
+    AddOverlayBorder(draw, ImVec2(minimum.x + inset, minimum.y + inset), ImVec2(maximum.x - inset, maximum.y - inset), color,
+                     border);
+}
+
+bool GetMirrorCaptureRect(const MirrorConfig& mirror, const MirrorCaptureConfig& input, int sourceW, int sourceH, int& x, int& y,
+                          int& width, int& height) {
+    width = mirror.captureWidth;
+    height = mirror.captureHeight;
+    GetRelativeCoords(input.relativeTo, input.x, input.y, width, height, sourceW, sourceH, x, y);
+    if (mirror.clampCaptureToFrame) {
+        x = std::clamp(x, 0, sourceW);
+        y = std::clamp(y, 0, sourceH);
+        width = std::clamp(width, 0, sourceW - x);
+        height = std::clamp(height, 0, sourceH - y);
+    }
+    return width > 0 && height > 0 && x < sourceW && y < sourceH && x + width > 0 && y + height > 0;
+}
+
+unsigned int GetBackgroundGradientColor(const BackgroundConfig& background, float u, float v, float elapsedSeconds) {
+    return EvaluateBackgroundGradient(background, u, v, elapsedSeconds);
+}
+
+ImVec2 GetRebindIndicatorPosition(const KeyRebindsConfig& rebinds, float screenW, float screenH, float drawW, float drawH,
+                                  float margin) {
+    const int position = rebinds.indicatorTopLeftAtBottomRight && rebinds.indicatorPosition == 0 ? 3 : rebinds.indicatorPosition;
+    const bool left = position == 0 || position == 2;
+    const bool top = position == 0 || position == 1;
+    return ImVec2(left ? margin : screenW - drawW - margin, top ? margin : screenH - drawH - margin);
+}
+
+bool IsSettingsGuiWindow(const ImGuiWindow* window, const ImGuiWindow* settingsWindow,
+                         const ImGuiWindow* keyboardLayoutWindow) {
+    const ImGuiWindow* root = window ? window->RootWindow : nullptr;
+    if (!root) return false;
+    return root == settingsWindow || root == keyboardLayoutWindow ||
+           (root->Flags & (ImGuiWindowFlags_Popup | ImGuiWindowFlags_Modal | ImGuiWindowFlags_Tooltip)) != 0;
+}
+
+bool UpdateGuiHotkeyPoll(GuiHotkeyPollState& state, std::chrono::steady_clock::time_point now, bool isForeground,
+                         bool chordDown, bool chordPressedSinceLastPoll, bool handledByWindow) {
+    // GetAsyncKeyState reads every program's input. It is still polled in the background, so that a chord pressed
+    // there counts as neither new nor pressed since the last poll once the game is in front again. A minimized game
+    // presents no frames to poll in, so a long gap counts as background too. 250 ms still covers play at 5 FPS.
+    const bool wasForeground = state.wasForeground && now - state.lastPoll <= std::chrono::milliseconds(250);
+    const bool pressed =
+        wasForeground && !handledByWindow && !state.chordWasDown && (chordDown || chordPressedSinceLastPoll);
+    state = { chordDown || handledByWindow, isForeground, now };
+    return isForeground && pressed;
+}
+
+bool GuiHotkeyIsClickInGui(uint32_t mainKey) {
+    return mainKey == VK_LBUTTON || mainKey == VK_RBUTTON || mainKey == VK_MBUTTON;
+}
+
+bool RunImGuiContent(const char* stage, const std::function<void()>& content) {
+    if (RunRenderStage(stage, content)) return true;
+    // Close the windows, tables and stacks the content left open, so that the frame can still end. ImGui would
+    // otherwise report each one as a programming error.
+    ImGuiIO& io = ImGui::GetIO();
+    const bool enableAssert = io.ConfigErrorRecoveryEnableAssert;
+    const bool enableDebugLog = io.ConfigErrorRecoveryEnableDebugLog;
+    const bool enableTooltip = io.ConfigErrorRecoveryEnableTooltip;
+    io.ConfigErrorRecoveryEnableAssert = false;
+    io.ConfigErrorRecoveryEnableDebugLog = false;
+    io.ConfigErrorRecoveryEnableTooltip = false;
+    ImGui::ErrorRecoveryTryToRecoverState(&ImGui::GetCurrentContext()->StackSizesInNewFrame);
+    io.ConfigErrorRecoveryEnableAssert = enableAssert;
+    io.ConfigErrorRecoveryEnableDebugLog = enableDebugLog;
+    io.ConfigErrorRecoveryEnableTooltip = enableTooltip;
+    return false;
 }
 
 bool IsReady() {
@@ -7524,9 +7892,8 @@ void Shutdown() {
     if (g_state.imguiContext) ImGui::SetCurrentContext(g_state.imguiContext);
     // Imported host memory must be released before its shared-memory lease can
     // allow the virtual-camera mapping to unmap.
-    for (VulkanVirtualCameraSlot& slot : g_state.virtualCameraSlots) {
-        DestroyVirtualCameraSlot(slot);
-    }
+    SetVirtualCameraBeforeUnmapCallback(nullptr);
+    DestroyVirtualCameraSlots();
     for (TimestampFrame& frame : g_state.timestamps) {
         if (frame.virtualCameraPending) {
             AbandonVirtualCameraGpuFrame(frame.virtualCameraFrame);
@@ -7630,6 +7997,9 @@ void Shutdown() {
     }
     if (g_state.mirrorPipelineLayout && g_state.destroyPipelineLayout) {
         g_state.destroyPipelineLayout(g_state.device, g_state.mirrorPipelineLayout, nullptr);
+    }
+    for (const TextureDescriptorPool& pool : g_state.textureDescriptorPools) {
+        g_state.dispatch.destroyDescriptorPool(g_state.device, pool.pool, nullptr);
     }
     if (g_state.mirrorDescriptorSetLayout && g_state.destroyDescriptorSetLayout) {
         g_state.destroyDescriptorSetLayout(g_state.device, g_state.mirrorDescriptorSetLayout, nullptr);

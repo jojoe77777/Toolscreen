@@ -123,6 +123,10 @@ struct WindowOverlayCacheEntry {
     } cachedRenderState;
 
     std::chrono::steady_clock::time_point lastCaptureTime;
+    std::chrono::steady_clock::time_point notRespondingUntil; // No captures before this, because the target did not answer
+    std::chrono::steady_clock::time_point nextResponseCheck;  // Later than now if the target answers, but slowly
+    int tooLargeWidth = 0;                                    // Last client size over the capture limit, so it is logged once
+    int tooLargeHeight = 0;
     std::chrono::steady_clock::time_point lastRenderTime;
     std::atomic<int> fps{ 30 };
 
@@ -164,10 +168,23 @@ void UpdateWindowOverlay(const std::string& overlayId);
 void UpdateWindowOverlayFPS(const std::string& overlayId, int newFPS);
 void UpdateWindowOverlaySearchInterval(const std::string& overlayId, int newSearchInterval);
 void UpdateAllWindowOverlays();
+void ReconcileWindowOverlays(const Config& config);
 bool CaptureWindowContent(WindowOverlayCacheEntry& entry, const WindowOverlayConfig& config);
+bool IsWindowCaptureTooLarge(int width, int height);
+// False if the window's program is hung. PrintWindow would then block until it answers again.
+bool IsWindowResponding(HWND hwnd);
+// The time to store as the last capture. It stays on a fixed schedule, so one late capture does not delay the rest.
+std::chrono::steady_clock::time_point GetScheduledWindowCaptureTime(std::chrono::steady_clock::time_point lastCapture,
+                                                                    std::chrono::steady_clock::time_point now,
+                                                                    std::chrono::microseconds interval);
+// How long the capture thread sleeps before a capture that is due at nextCapture.
+std::chrono::steady_clock::duration GetWindowCapturePause(std::chrono::steady_clock::time_point now,
+                                                          std::chrono::steady_clock::time_point nextCapture);
 void RenderWindowOverlaysGL(const std::vector<std::string>& windowOverlayIds, int screenWidth, int screenHeight,
                             float opacityMultiplier = 1.0f, bool excludeOnlyOnMyScreen = false);
 HWND FindWindowByTitleAndClass(const std::string& title, const std::string& className);
+// Compares window text saved in the config (possibly by a version that saved ANSI bytes) with a window's current text.
+bool MatchesSavedWindowText(const std::string& savedText, const std::string& currentText);
 const WindowOverlayConfig* FindWindowOverlayConfig(const std::string& overlayId);
 const WindowOverlayConfig* FindWindowOverlayConfigIn(const std::string& overlayId, const Config& config);
 
@@ -206,6 +223,12 @@ extern std::atomic<bool> g_windowOverlayInteractionActive;
 extern std::string g_focusedWindowOverlayName;
 extern std::mutex g_focusedWindowOverlayMutex;
 
+// The size of an overlay's window after cropping, or 100 x 100 before its first frame. The caller must hold g_windowOverlayCacheMutex.
+void GetCroppedWindowOverlaySize(const WindowOverlayConfig& config, int& croppedW, int& croppedH);
+// Where the active renderer draws an overlay whose cropped source is croppedW x croppedH.
+RECT GetWindowOverlayScreenRect(const WindowOverlayConfig& config, const ModeConfig& mode, const ModeViewportInfo& viewport, int croppedW,
+                                int croppedH, int screenWidth, int screenHeight);
+
 std::string GetWindowOverlayAtPoint(int x, int y, int screenWidth, int screenHeight);
 
 HWND GetWindowOverlayHWND(const std::string& overlayName);
@@ -234,7 +257,7 @@ extern std::chrono::steady_clock::time_point g_lastWindowListUpdate;
 
 // Background capture thread management
 extern std::atomic<bool> g_stopWindowCaptureThread;
-extern std::thread g_windowCaptureThread;
+extern std::thread& g_windowCaptureThread;
 void WindowCaptureThreadFunc();
 void StartWindowCaptureThread();
 void StopWindowCaptureThread();

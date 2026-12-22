@@ -1,4 +1,5 @@
 #include "window_overlay.h"
+#include "config/config_toml.h"
 #include "gui/gui.h"
 #include "common/profiler.h"
 #include "render/render.h"
@@ -25,7 +26,7 @@ std::map<std::string, std::shared_ptr<WindowOverlayCacheEntry>> g_windowOverlayC
 std::mutex g_windowOverlayCacheMutex;
 
 std::atomic<bool> g_stopWindowCaptureThread{ false };
-std::thread g_windowCaptureThread;
+std::thread& g_windowCaptureThread = *new std::thread; // never destroyed, see g_monitorThread
 
 // Global window list cache for GUI (prevents UI blocking from expensive window enumeration)
 std::atomic<std::vector<WindowInfo>*> g_windowListCache{ nullptr };
@@ -39,6 +40,10 @@ struct DeferredOverlayReload {
 };
 std::vector<DeferredOverlayReload> g_deferredOverlayReloads;
 std::mutex g_deferredOverlayReloadsMutex;
+
+constexpr size_t kMaxWindowCaptureBytes = 100 * 1024 * 1024;
+constexpr auto kWindowCapturePassInterval = std::chrono::milliseconds(16);
+constexpr auto kMinWindowCapturePause = std::chrono::milliseconds(4);
 
 WindowOverlayCacheEntry::~WindowOverlayCacheEntry() {
     if (hBitmap) {
@@ -58,6 +63,40 @@ WindowOverlayCacheEntry::~WindowOverlayCacheEntry() {
 
 std::string GetExecutableNameFromWindow(HWND hwnd);
 
+static std::string GetWindowTitleUtf8(HWND hwnd) {
+    wchar_t title[256] = {};
+    return WideToUtf8(std::wstring(title, GetWindowTextW(hwnd, title, static_cast<int>(std::size(title)))));
+}
+
+static std::string GetWindowClassUtf8(HWND hwnd) {
+    wchar_t className[256] = {};
+    return WideToUtf8(std::wstring(className, GetClassNameW(hwnd, className, static_cast<int>(std::size(className)))));
+}
+
+// Older versions read window text in the ANSI code page and wrote those bytes to config.toml as if they were UTF-8.
+// Returns what such a config holds for this text after it was saved and loaded.
+static std::string GetLegacySavedWindowText(const std::string& text) {
+    if (std::all_of(text.begin(), text.end(), [](unsigned char c) { return c < 0x80; })) { return text; }
+
+    const std::wstring wide = Utf8ToWide(text);
+    const int size = WideCharToMultiByte(CP_ACP, 0, wide.data(), static_cast<int>(wide.size()), NULL, 0, NULL, NULL);
+    std::string ansi((std::max)(0, size), '\0');
+    WideCharToMultiByte(CP_ACP, 0, wide.data(), static_cast<int>(wide.size()), ansi.data(), size, NULL, NULL);
+
+    try {
+        toml::table saved;
+        saved.insert("text", ansi);
+        std::ostringstream out;
+        out << saved;
+        const toml::table loaded = toml::parse(out.str());
+        return loaded["text"].value_or(ansi);
+    } catch (const std::exception&) { return ansi; }
+}
+
+bool MatchesSavedWindowText(const std::string& savedText, const std::string& currentText) {
+    return !savedText.empty() && (savedText == currentText || savedText == GetLegacySavedWindowText(currentText));
+}
+
 HWND FindWindowByTitleAndClass(const std::string& title, const std::string& className, const std::string& executableName = "",
                                const std::string& matchPriority = "title") {
     struct EnumData {
@@ -66,6 +105,7 @@ HWND FindWindowByTitleAndClass(const std::string& title, const std::string& clas
         std::string targetExecutable;
         std::string matchPriority;
         HWND exactMatch = nullptr;
+        HWND legacyTitleMatch = nullptr;
         HWND classMatch = nullptr;
         HWND executableMatch = nullptr;
     };
@@ -85,26 +125,22 @@ HWND FindWindowByTitleAndClass(const std::string& title, const std::string& clas
             // Skip invisible windows
             if (!IsWindowVisible(hwnd)) { return TRUE; }
 
-            char windowTitle[256];
-            GetWindowTextA(hwnd, windowTitle, sizeof(windowTitle));
-            std::string title = windowTitle;
-
-            char windowClass[256];
-            GetClassNameA(hwnd, windowClass, sizeof(windowClass));
-            std::string className = windowClass;
-
-            std::string exeName = GetExecutableNameFromWindow(hwnd);
+            std::string title = GetWindowTitleUtf8(hwnd);
+            std::string className = GetWindowClassUtf8(hwnd);
 
             bool titleMatch = !data->targetTitle.empty() && title == data->targetTitle;
 
-            bool classMatch = !data->targetClass.empty() && className == data->targetClass;
+            bool classMatch = MatchesSavedWindowText(data->targetClass, className);
 
-            bool executableMatch = !data->targetExecutable.empty() && exeName == data->targetExecutable;
+            bool executableMatch = data->matchPriority == "title_executable" &&
+                                   MatchesSavedWindowText(data->targetExecutable, GetExecutableNameFromWindow(hwnd));
 
             if (titleMatch) {
                 data->exactMatch = hwnd;
                 return FALSE;
             }
+
+            if (data->legacyTitleMatch == NULL && MatchesSavedWindowText(data->targetTitle, title)) { data->legacyTitleMatch = hwnd; }
 
             if (classMatch && data->classMatch == NULL) { data->classMatch = hwnd; }
 
@@ -115,6 +151,8 @@ HWND FindWindowByTitleAndClass(const std::string& title, const std::string& clas
         reinterpret_cast<LPARAM>(&data));
 
     if (data.exactMatch) { return data.exactMatch; }
+
+    if (data.legacyTitleMatch) { return data.legacyTitleMatch; }
 
     if (matchPriority == "title_class" && data.classMatch) { return data.classMatch; }
 
@@ -235,6 +273,50 @@ void QueueOverlayReload(const std::string& overlayId, const WindowOverlayConfig&
     g_deferredOverlayReloads.push_back({ overlayId, config });
 }
 
+// Makes the cache follow the config, so a profile switch takes effect without a restart. New entries have no target
+// yet: UpdateAllWindowOverlays finds it without holding the cache lock.
+void ReconcileWindowOverlays(const Config& config) {
+    std::vector<GLuint> texturesToDelete;
+    {
+        std::lock_guard<std::mutex> lock(g_windowOverlayCacheMutex);
+
+        for (auto it = g_windowOverlayCache.begin(); it != g_windowOverlayCache.end();) {
+            const WindowOverlayConfig* overlay = FindWindowOverlayConfigIn(it->first, config);
+            WindowOverlayCacheEntry* entry = it->second.get();
+            if (overlay && entry && entry->windowTitle == overlay->windowTitle && entry->windowClass == overlay->windowClass &&
+                entry->executableName == overlay->executableName && entry->windowMatchPriority == overlay->windowMatchPriority) {
+                ++it;
+                continue;
+            }
+            if (entry && entry->glTextureId != 0) {
+                texturesToDelete.push_back(entry->glTextureId);
+                entry->glTextureId = 0;
+            }
+            it = g_windowOverlayCache.erase(it);
+        }
+
+        for (const auto& overlay : config.windowOverlays) {
+            auto& entry = g_windowOverlayCache[overlay.name];
+            if (!entry) {
+                entry = std::make_shared<WindowOverlayCacheEntry>();
+                entry->windowTitle = overlay.windowTitle;
+                entry->windowClass = overlay.windowClass;
+                entry->executableName = overlay.executableName;
+                entry->windowMatchPriority = overlay.windowMatchPriority;
+            }
+            entry->fps.store(overlay.fps, std::memory_order_relaxed);
+            entry->searchInterval.store(overlay.searchInterval, std::memory_order_relaxed);
+        }
+    }
+
+    // This runs on the capture thread, which has no GL context.
+    if (!texturesToDelete.empty()) {
+        std::lock_guard<std::mutex> lock(g_texturesToDeleteMutex);
+        g_texturesToDelete.insert(g_texturesToDelete.end(), texturesToDelete.begin(), texturesToDelete.end());
+        g_hasTexturesToDelete.store(true, std::memory_order_release);
+    }
+}
+
 void UpdateAllWindowOverlays() {
     auto now = std::chrono::steady_clock::now();
     struct PendingWindowSearch {
@@ -253,7 +335,6 @@ void UpdateAllWindowOverlays() {
             HWND target = entry->targetWindow.load(std::memory_order_relaxed);
             if (target && !IsWindow(target)) {
                 entry->targetWindow.store(NULL, std::memory_order_relaxed);
-                entry->lastSearchTime = now;
                 target = NULL;
             }
 
@@ -354,6 +435,60 @@ void UpdateWindowOverlay(const std::string& overlayId) {
     entry.lastSearchTime = std::chrono::steady_clock::now() - std::chrono::seconds(100);
 }
 
+bool IsWindowCaptureTooLarge(int width, int height) {
+    return static_cast<size_t>(width) * static_cast<size_t>(height) * 4 >= kMaxWindowCaptureBytes;
+}
+
+bool IsWindowResponding(HWND hwnd) {
+    if (IsHungAppWindow(hwnd)) { return false; }
+    constexpr UINT kResponseTimeoutMs = 500;
+    SetLastError(ERROR_SUCCESS);
+    return SendMessageTimeoutW(hwnd, WM_NULL, 0, 0, SMTO_ABORTIFHUNG | SMTO_NORMAL, kResponseTimeoutMs, nullptr) != 0 ||
+           GetLastError() != ERROR_TIMEOUT;
+}
+
+static std::chrono::microseconds GetWindowCaptureInterval(const WindowOverlayCacheEntry& entry, const WindowOverlayConfig& config) {
+    const int fps = std::max(1, entry.fps.load(std::memory_order_relaxed));
+    if (config.fpsExact) { return std::chrono::microseconds(1000000 / fps); }
+    return std::chrono::milliseconds(1000 / fps);
+}
+
+std::chrono::steady_clock::time_point GetScheduledWindowCaptureTime(std::chrono::steady_clock::time_point lastCapture,
+                                                                    std::chrono::steady_clock::time_point now,
+                                                                    std::chrono::microseconds interval) {
+    const auto elapsed = now - lastCapture;
+    return elapsed >= interval && elapsed < interval * 2 ? lastCapture + interval : now;
+}
+
+std::chrono::steady_clock::duration GetWindowCapturePause(std::chrono::steady_clock::time_point now,
+                                                          std::chrono::steady_clock::time_point nextCapture) {
+    return std::clamp<std::chrono::steady_clock::duration>(nextCapture - now, kMinWindowCapturePause, kWindowCapturePassInterval);
+}
+
+// Shows a dark blue square in place of a window that could not be captured.
+static void PublishWindowCaptureErrorFrame(WindowOverlayCacheEntry& entry) {
+    constexpr int kErrorSize = 64;
+    if (!entry.writeBuffer->pixelData || entry.writeBuffer->width != kErrorSize || entry.writeBuffer->height != kErrorSize) {
+        delete[] entry.writeBuffer->pixelData;
+        entry.writeBuffer->pixelData = nullptr;
+        entry.writeBuffer->pixelData = new unsigned char[kErrorSize * kErrorSize * 4];
+        entry.writeBuffer->width = kErrorSize;
+        entry.writeBuffer->height = kErrorSize;
+    }
+
+    unsigned char* pixels = entry.writeBuffer->pixelData;
+    for (int i = 0; i < kErrorSize * kErrorSize; i++) {
+        pixels[i * 4 + 0] = 0;
+        pixels[i * 4 + 1] = 32;
+        pixels[i * 4 + 2] = 96;
+        pixels[i * 4 + 3] = 255;
+    }
+
+    std::lock_guard<std::mutex> lock(entry.swapMutex);
+    entry.writeBuffer.swap(entry.readyBuffer);
+    entry.hasNewFrame.store(true, std::memory_order_release);
+}
+
 bool CaptureWindowContent(WindowOverlayCacheEntry& entry, const WindowOverlayConfig& config) {
     std::lock_guard<std::mutex> lock(entry.captureMutex);
 
@@ -382,18 +517,42 @@ bool CaptureWindowContent(WindowOverlayCacheEntry& entry, const WindowOverlayCon
     }
 
     auto now = std::chrono::steady_clock::now();
-    auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(now - entry.lastCaptureTime);
-    int targetInterval = 1000 / std::max(1, entry.fps.load(std::memory_order_relaxed));
+    if (now < entry.notRespondingUntil) { return false; }
 
-    if (elapsed.count() < targetInterval && !entry.needsUpdate.load(std::memory_order_relaxed)) {
+    const auto captureInterval = GetWindowCaptureInterval(entry, config);
+    const bool updateRequested = entry.needsUpdate.load(std::memory_order_relaxed);
+    if (now - entry.lastCaptureTime < captureInterval && !updateRequested) {
         return true;
     }
 
-    entry.lastCaptureTime = now;
+    entry.lastCaptureTime = config.fpsExact ? GetScheduledWindowCaptureTime(entry.lastCaptureTime, now, captureInterval) : now;
     entry.needsUpdate.store(false, std::memory_order_relaxed);
 
     targetHwnd = entry.targetWindow.load(std::memory_order_relaxed);
     if (!targetHwnd || !IsWindow(targetHwnd)) { return false; }
+
+    BOOL isCloaked = FALSE;
+    HRESULT hr = DwmGetWindowAttribute(targetHwnd, DWMWA_CLOAKED, &isCloaked, sizeof(isCloaked));
+    bool windowIsCloaked = SUCCEEDED(hr) && isCloaked;
+    bool windowIsIconic = IsIconic(targetHwnd);
+
+    // We avoid it for cloaked/iconic windows since they may not render properly
+    bool shouldAvoidPrintWindow = windowIsCloaked || windowIsIconic;
+
+    if (config.captureMethod != "BitBlt" && !shouldAvoidPrintWindow) {
+        const auto checkStart = std::chrono::steady_clock::now();
+        const bool fullCheck = checkStart >= entry.nextResponseCheck;
+        const bool responding = fullCheck ? IsWindowResponding(targetHwnd) : !IsHungAppWindow(targetHwnd);
+        const auto checkEnd = std::chrono::steady_clock::now();
+        if (!responding) {
+            entry.notRespondingUntil = checkEnd + std::chrono::seconds(1);
+            return false;
+        }
+        // A program that handles messages once per frame answers late, so asking it before every capture would slow the captures down.
+        if (fullCheck && checkEnd - checkStart > std::chrono::milliseconds(2)) {
+            entry.nextResponseCheck = checkEnd + std::chrono::seconds(1);
+        }
+    }
 
     if (config.forceUpdate) { ForceWindowOverlayRedraw(targetHwnd); }
 
@@ -407,6 +566,20 @@ bool CaptureWindowContent(WindowOverlayCacheEntry& entry, const WindowOverlayCon
 
     int captureWidth = windowWidth;
     int captureHeight = windowHeight;
+
+    if (IsWindowCaptureTooLarge(captureWidth, captureHeight)) {
+        const bool newSize = entry.tooLargeWidth != captureWidth || entry.tooLargeHeight != captureHeight;
+        if (newSize) {
+            entry.tooLargeWidth = captureWidth;
+            entry.tooLargeHeight = captureHeight;
+            Log("[WindowOverlay] The window of '" + config.name + "' is too large to capture: " + std::to_string(captureWidth) + "x" +
+                std::to_string(captureHeight));
+        }
+        if ((newSize || updateRequested) && config.captureMethod != "BitBlt") { PublishWindowCaptureErrorFrame(entry); }
+        return false;
+    }
+    entry.tooLargeWidth = 0;
+    entry.tooLargeHeight = 0;
 
     HDC hdcScreen = GetDC(NULL);
     HDC hdcMem = CreateCompatibleDC(hdcScreen);
@@ -433,14 +606,6 @@ bool CaptureWindowContent(WindowOverlayCacheEntry& entry, const WindowOverlayCon
 
     int oldROP = SetROP2(hdcMem, R2_COPYPEN);
 
-    BOOL isCloaked = FALSE;
-    HRESULT hr = DwmGetWindowAttribute(targetHwnd, DWMWA_CLOAKED, &isCloaked, sizeof(isCloaked));
-    bool windowIsCloaked = SUCCEEDED(hr) && isCloaked;
-    bool windowIsIconic = IsIconic(targetHwnd);
-
-    // We avoid it for cloaked/iconic windows since they may not render properly
-    bool shouldAvoidPrintWindow = windowIsCloaked || windowIsIconic;
-
     BOOL result = FALSE;
     HDC hdcWindow = NULL;
     bool usedPrintWindow = false;
@@ -452,7 +617,7 @@ bool CaptureWindowContent(WindowOverlayCacheEntry& entry, const WindowOverlayCon
     } else {
         // Windows 10+ method (default): Uses PrintWindow with PW_RENDERFULLCONTENT
         if (!shouldAvoidPrintWindow) {
-            result = PrintWindow(targetHwnd, hdcMem, PW_RENDERFULLCONTENT);
+            result = PrintWindow(targetHwnd, hdcMem, PW_RENDERFULLCONTENT | (config.captureWindowFrame ? 0 : PW_CLIENTONLY));
             usedPrintWindow = true;
         }
         if (!result) {
@@ -465,7 +630,8 @@ bool CaptureWindowContent(WindowOverlayCacheEntry& entry, const WindowOverlayCon
 
     bool success = false;
 
-    if (entry.width != captureWidth || entry.height != captureHeight) {
+    // A buffer is also missing if there was not enough memory for it last time.
+    if (!entry.pixelData || entry.width != captureWidth || entry.height != captureHeight) {
         if (entry.pixelData) {
             delete[] entry.pixelData;
             entry.pixelData = nullptr;
@@ -473,10 +639,9 @@ bool CaptureWindowContent(WindowOverlayCacheEntry& entry, const WindowOverlayCon
         entry.width = captureWidth;
         entry.height = captureHeight;
         size_t bufferSize = static_cast<size_t>(captureWidth) * static_cast<size_t>(captureHeight) * 4;
-        if (bufferSize > 0 && bufferSize < 100 * 1024 * 1024) {
-            entry.pixelData = new unsigned char[bufferSize];
-        } else {
-            Log("[WindowOverlay] Invalid buffer size: " + std::to_string(bufferSize));
+        entry.pixelData = new (std::nothrow) unsigned char[bufferSize];
+        if (!entry.pixelData) {
+            Log("[WindowOverlay] Not enough memory for a buffer of " + std::to_string(bufferSize) + " bytes");
             SelectObject(hdcMem, hOldBitmap);
             DeleteObject(hBitmap);
             DeleteDC(hdcMem);
@@ -537,7 +702,7 @@ bool CaptureWindowContent(WindowOverlayCacheEntry& entry, const WindowOverlayCon
 
     if (success) {
         // Copy to write buffer for thread-safe transfer to render thread (OpenGL path)
-        if (entry.writeBuffer->width != entry.width || entry.writeBuffer->height != entry.height) {
+        if (!entry.writeBuffer->pixelData || entry.writeBuffer->width != entry.width || entry.writeBuffer->height != entry.height) {
             if (entry.writeBuffer->pixelData) {
                 delete[] entry.writeBuffer->pixelData;
                 entry.writeBuffer->pixelData = nullptr;
@@ -545,7 +710,7 @@ bool CaptureWindowContent(WindowOverlayCacheEntry& entry, const WindowOverlayCon
             entry.writeBuffer->width = entry.width;
             entry.writeBuffer->height = entry.height;
             size_t bufferSize = static_cast<size_t>(entry.width) * static_cast<size_t>(entry.height) * 4;
-            if (bufferSize > 0 && bufferSize < 100 * 1024 * 1024) { entry.writeBuffer->pixelData = new unsigned char[bufferSize]; }
+            entry.writeBuffer->pixelData = new (std::nothrow) unsigned char[bufferSize];
         }
 
         if (entry.writeBuffer->pixelData && entry.pixelData) {
@@ -569,55 +734,7 @@ bool CaptureWindowContent(WindowOverlayCacheEntry& entry, const WindowOverlayCon
     ReleaseDC(NULL, hdcScreen);
 
     // If Windows 10+ method failed and capture failed, show error texture
-    if (!success && config.captureMethod != "BitBlt") {
-        // Capture failed with Windows 10+ method - create dark blue error texture
-        int errorWidth = 64;
-        int errorHeight = 64;
-
-        if (entry.width != errorWidth || entry.height != errorHeight) {
-            if (entry.pixelData) {
-                delete[] entry.pixelData;
-                entry.pixelData = nullptr;
-            }
-            entry.width = errorWidth;
-            entry.height = errorHeight;
-            size_t bufferSize = static_cast<size_t>(errorWidth) * static_cast<size_t>(errorHeight) * 4;
-            if (bufferSize > 0 && bufferSize < 1 * 1024 * 1024) {
-                entry.pixelData = new unsigned char[bufferSize];
-            }
-        }
-
-        for (int i = 0; i < errorWidth * errorHeight; i++) {
-            entry.pixelData[i * 4 + 0] = 0;
-            entry.pixelData[i * 4 + 1] = 32;
-            entry.pixelData[i * 4 + 2] = 96;
-            entry.pixelData[i * 4 + 3] = 255;
-        }
-
-        if (entry.writeBuffer->width != entry.width || entry.writeBuffer->height != entry.height) {
-            if (entry.writeBuffer->pixelData) {
-                delete[] entry.writeBuffer->pixelData;
-                entry.writeBuffer->pixelData = nullptr;
-            }
-            entry.writeBuffer->width = entry.width;
-            entry.writeBuffer->height = entry.height;
-            size_t bufferSize = static_cast<size_t>(entry.width) * static_cast<size_t>(entry.height) * 4;
-            if (bufferSize > 0 && bufferSize < 100 * 1024 * 1024) { entry.writeBuffer->pixelData = new unsigned char[bufferSize]; }
-        }
-
-        if (entry.writeBuffer->pixelData && entry.pixelData) {
-            size_t copySize = static_cast<size_t>(entry.width) * static_cast<size_t>(entry.height) * 4;
-            memcpy(entry.writeBuffer->pixelData, entry.pixelData, copySize);
-
-            // Swap write and ready buffers under lock
-            {
-                std::lock_guard<std::mutex> lock(entry.swapMutex);
-                entry.writeBuffer.swap(entry.readyBuffer);
-                // Signal that a new frame is available for the render thread
-                entry.hasNewFrame.store(true, std::memory_order_release);
-            }
-        }
-    }
+    if (!success && config.captureMethod != "BitBlt") { PublishWindowCaptureErrorFrame(entry); }
 
     return success;
 }
@@ -780,24 +897,35 @@ std::atomic<bool> g_windowOverlayInteractionActive{ false };
 std::string g_focusedWindowOverlayName;
 std::mutex g_focusedWindowOverlayMutex;
 
-static void CalculateWindowOverlayDimensions(const WindowOverlayConfig& config, int& displayW, int& displayH) {
-    std::lock_guard<std::mutex> lock(g_windowOverlayCacheMutex);
-    auto it = g_windowOverlayCache.find(config.name);
-    if (it != g_windowOverlayCache.end() && it->second) {
-        int texWidth = it->second->glTextureWidth;
-        int texHeight = it->second->glTextureHeight;
-        if (texWidth > 0 && texHeight > 0) {
-            auto cc = ResolveCrop(config.crop_top, config.crop_bottom, config.crop_left, config.crop_right,
-                                  config.cropToWidth, config.cropToHeight, texWidth, texHeight);
-            int croppedW = (std::max)(1, texWidth - cc.left - cc.right);
-            int croppedH = (std::max)(1, texHeight - cc.top - cc.bottom);
-            displayW = static_cast<int>(croppedW * config.scale);
-            displayH = static_cast<int>(croppedH * config.scale);
-            return;
-        }
+RECT GetWindowOverlayScreenRect(const WindowOverlayConfig& config, const ModeConfig& mode, const ModeViewportInfo& viewport, int croppedW,
+                                int croppedH, int screenWidth, int screenHeight) {
+    int displayW = (std::max)(1, static_cast<int>(croppedW * (config.separateScale ? config.scaleX : config.scale)));
+    int displayH = (std::max)(1, static_cast<int>(croppedH * (config.separateScale ? config.scaleY : config.scale)));
+    if (mode.relativeStretching && IsViewportRelativeAnchor(config.relativeTo) && viewport.valid && viewport.width > 0 &&
+        viewport.height > 0) {
+        displayW = (std::max)(1, static_cast<int>(displayW * (static_cast<float>(viewport.stretchWidth) / viewport.width)));
+        displayH = (std::max)(1, static_cast<int>(displayH * (static_cast<float>(viewport.stretchHeight) / viewport.height)));
     }
-    displayW = static_cast<int>(100 * config.scale);
-    displayH = static_cast<int>(100 * config.scale);
+
+    int x = 0, y = 0;
+    GetOverlayScreenPosition(config.relativeTo, config.x, config.y, displayW, displayH, viewport, screenWidth, screenHeight, x, y);
+    return { x, y, x + displayW, y + displayH };
+}
+
+void GetCroppedWindowOverlaySize(const WindowOverlayConfig& config, int& croppedW, int& croppedH) {
+    croppedW = 100;
+    croppedH = 100;
+
+    auto it = g_windowOverlayCache.find(config.name);
+    if (it == g_windowOverlayCache.end() || !it->second) { return; }
+    const int texWidth = it->second->glTextureWidth;
+    const int texHeight = it->second->glTextureHeight;
+    if (texWidth <= 0 || texHeight <= 0) { return; }
+
+    auto cc = ResolveCrop(config.crop_top, config.crop_bottom, config.crop_left, config.crop_right,
+                          config.cropToWidth, config.cropToHeight, texWidth, texHeight);
+    croppedW = (std::max)(1, texWidth - cc.left - cc.right);
+    croppedH = (std::max)(1, texHeight - cc.top - cc.bottom);
 }
 
 std::string GetWindowOverlayAtPoint(int x, int y, int screenWidth, int screenHeight) {
@@ -813,39 +941,24 @@ std::string GetWindowOverlayAtPoint(int x, int y, int screenWidth, int screenHei
 
     // Get the list of active window overlays for the current mode (use snapshot for thread safety)
     std::vector<std::pair<std::string, WindowOverlayConfig>> activeOverlays;
-    {
-        auto overlaySnap = GetConfigSnapshot();
-        const ModeConfig* mode = overlaySnap ? GetModeFromSnapshotOrFallback(*overlaySnap, currentModeId) : nullptr;
-        if (!mode) return "";
-
-        for (auto it = mode->sources.rbegin(); it != mode->sources.rend(); ++it) {
-            if (it->type != ModeSourceType::WindowOverlay) { continue; }
-            const std::string& overlayId = it->id;
-            const WindowOverlayConfig* config = FindWindowOverlayConfigIn(overlayId, *overlaySnap);
-            if (config && config->enableInteraction) { activeOverlays.emplace_back(overlayId, *config); }
-        }
+    auto overlaySnap = GetConfigSnapshot();
+    const ModeConfig* mode = overlaySnap ? GetModeFromSnapshotOrFallback(*overlaySnap, currentModeId) : nullptr;
+    if (!mode) return "";
+    for (auto it = mode->sources.rbegin(); it != mode->sources.rend(); ++it) {
+        if (it->type != ModeSourceType::WindowOverlay) { continue; }
+        const std::string& overlayId = it->id;
+        const WindowOverlayConfig* config = FindWindowOverlayConfigIn(overlayId, *overlaySnap);
+        if (config && config->enableInteraction) { activeOverlays.emplace_back(overlayId, *config); }
     }
 
     ModeViewportInfo viewport = GetCurrentModeViewport();
 
+    std::lock_guard<std::mutex> lock(g_windowOverlayCacheMutex);
     for (const auto& [overlayId, config] : activeOverlays) {
-        int displayW, displayH;
-        CalculateWindowOverlayDimensions(config, displayW, displayH);
-
-        int finalScreenX, finalScreenY;
-
-        bool isViewportRelative = IsViewportRelativeAnchor(config.relativeTo);
-
-        if (isViewportRelative && viewport.valid) {
-            GetRelativeCoordsForImageWithViewport(config.relativeTo, config.x, config.y, displayW, displayH, viewport.stretchX,
-                                                  viewport.stretchY, viewport.stretchWidth, viewport.stretchHeight, screenWidth,
-                                                  screenHeight, finalScreenX, finalScreenY);
-        } else {
-            GetRelativeCoordsForImage(config.relativeTo, config.x, config.y, displayW, displayH, screenWidth, screenHeight, finalScreenX,
-                                      finalScreenY);
-        }
-
-        if (x >= finalScreenX && x < finalScreenX + displayW && y >= finalScreenY && y < finalScreenY + displayH) { return overlayId; }
+        int croppedW, croppedH;
+        GetCroppedWindowOverlaySize(config, croppedW, croppedH);
+        const RECT rect = GetWindowOverlayScreenRect(config, *mode, viewport, croppedW, croppedH, screenWidth, screenHeight);
+        if (PtInRect(&rect, { x, y })) { return overlayId; }
     }
 
     return "";
@@ -860,16 +973,15 @@ HWND GetWindowOverlayHWND(const std::string& overlayName) {
 
 bool TranslateToWindowOverlayCoords(const std::string& overlayName, int screenX, int screenY, int screenWidth, int screenHeight, int& outX,
                                     int& outY) {
-    WindowOverlayConfig config;
     int texWidth = 0, texHeight = 0;
+    HWND targetHwnd = NULL;
 
     // Get config and texture dimensions (use snapshot for thread safety)
-    {
-        auto translateSnap = GetConfigSnapshot();
-        const WindowOverlayConfig* configPtr = translateSnap ? FindWindowOverlayConfigIn(overlayName, *translateSnap) : nullptr;
-        if (!configPtr) return false;
-        config = *configPtr;
-    }
+    auto translateSnap = GetConfigSnapshot();
+    const WindowOverlayConfig* configPtr = translateSnap ? FindWindowOverlayConfigIn(overlayName, *translateSnap) : nullptr;
+    const ModeConfig* mode = translateSnap ? GetModeFromSnapshotOrFallback(*translateSnap, GetPublishedCurrentModeId()) : nullptr;
+    if (!configPtr || !mode) return false;
+    const WindowOverlayConfig& config = *configPtr;
 
     {
         std::lock_guard<std::mutex> lock(g_windowOverlayCacheMutex);
@@ -877,6 +989,7 @@ bool TranslateToWindowOverlayCoords(const std::string& overlayName, int screenX,
         if (it == g_windowOverlayCache.end() || !it->second) return false;
         texWidth = it->second->glTextureWidth;
         texHeight = it->second->glTextureHeight;
+        targetHwnd = it->second->targetWindow.load(std::memory_order_relaxed);
     }
 
     if (texWidth <= 0 || texHeight <= 0) return false;
@@ -885,38 +998,26 @@ bool TranslateToWindowOverlayCoords(const std::string& overlayName, int screenX,
                           config.cropToWidth, config.cropToHeight, texWidth, texHeight);
     int croppedWidth = (std::max)(1, texWidth - cc.left - cc.right);
     int croppedHeight = (std::max)(1, texHeight - cc.top - cc.bottom);
-    int displayW = static_cast<int>(croppedWidth * config.scale);
-    int displayH = static_cast<int>(croppedHeight * config.scale);
 
-    if (displayW <= 0 || displayH <= 0) return false;
-
-    int overlayScreenX, overlayScreenY;
-
-    bool isViewportRelative = IsViewportRelativeAnchor(config.relativeTo);
-
-    if (isViewportRelative) {
-        ModeViewportInfo viewport = GetCurrentModeViewport();
-        if (viewport.valid) {
-            GetRelativeCoordsForImageWithViewport(config.relativeTo, config.x, config.y, displayW, displayH, viewport.stretchX,
-                                                  viewport.stretchY, viewport.stretchWidth, viewport.stretchHeight, screenWidth,
-                                                  screenHeight, overlayScreenX, overlayScreenY);
-        } else {
-            GetRelativeCoordsForImage(config.relativeTo, config.x, config.y, displayW, displayH, screenWidth, screenHeight, overlayScreenX,
-                                      overlayScreenY);
-        }
-    } else {
-        GetRelativeCoordsForImage(config.relativeTo, config.x, config.y, displayW, displayH, screenWidth, screenHeight, overlayScreenX,
-                                  overlayScreenY);
-    }
-
-    float relX = static_cast<float>(screenX - overlayScreenX) / displayW;
-    float relY = static_cast<float>(screenY - overlayScreenY) / displayH;
+    const RECT rect = GetWindowOverlayScreenRect(config, *mode, GetCurrentModeViewport(), croppedWidth, croppedHeight, screenWidth, screenHeight);
+    float relX = static_cast<float>(screenX - rect.left) / (rect.right - rect.left);
+    float relY = static_cast<float>(screenY - rect.top) / (rect.bottom - rect.top);
 
     relX = std::max(0.0f, std::min(1.0f, relX));
     relY = std::max(0.0f, std::min(1.0f, relY));
 
-    outX = config.crop_left + static_cast<int>(relX * croppedWidth);
-    outY = config.crop_top + static_cast<int>(relY * croppedHeight);
+    outX = cc.left + static_cast<int>(relX * croppedWidth);
+    outY = cc.top + static_cast<int>(relY * croppedHeight);
+
+    if (config.captureWindowFrame && config.captureMethod != "BitBlt") {
+        // The capture starts at the window corner, but the target expects client coordinates.
+        RECT windowRect;
+        POINT clientOrigin = { 0, 0 };
+        if (GetWindowRect(targetHwnd, &windowRect) && ClientToScreen(targetHwnd, &clientOrigin)) {
+            outX -= clientOrigin.x - windowRect.left;
+            outY -= clientOrigin.y - windowRect.top;
+        }
+    }
 
     return true;
 }
@@ -1000,7 +1101,8 @@ bool ForwardMouseToWindowOverlay(UINT uMsg, int screenX, int screenY, WPARAM wPa
 
         LPARAM wheelLParam = MAKELPARAM(targetScreenPos.x, targetScreenPos.y);
 
-        SendMessage(targetHwnd, uMsg, wParam, wheelLParam);
+        // Unlike SendMessage, this does not wait for the target, which may be busy.
+        SendNotifyMessage(targetHwnd, uMsg, wParam, wheelLParam);
         return true;
     }
 
@@ -1036,23 +1138,8 @@ bool ForwardKeyboardToWindowOverlay(UINT uMsg, WPARAM wParam, LPARAM lParam) {
         return false;
     }
 
+    // The target's own message loop turns this into WM_CHAR.
     PostMessage(targetHwnd, uMsg, wParam, lParam);
-
-    if (uMsg == WM_KEYDOWN) {
-        WCHAR charCode = 0;
-
-        if (wParam == VK_RETURN) {
-            charCode = '\r';
-        } else if (wParam == VK_TAB) {
-            charCode = '\t';
-        } else if (wParam == VK_BACK) {
-            charCode = '\b';
-        }
-
-        if (charCode != 0) {
-            PostMessage(targetHwnd, WM_CHAR, charCode, lParam);
-        }
-    }
 
     return true;
 }
@@ -1066,23 +1153,19 @@ std::string GetExecutableNameFromWindow(HWND hwnd) {
     HANDLE hProcess = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, processId);
     if (!hProcess) { return ""; }
 
-    char exePath[MAX_PATH];
+    std::wstring exePath(MAX_PATH, L'\0');
     DWORD size = MAX_PATH;
-    bool success = QueryFullProcessImageNameA(hProcess, 0, exePath, &size);
+    bool success = QueryFullProcessImageNameW(hProcess, 0, exePath.data(), &size);
+    if (!success && GetLastError() == ERROR_INSUFFICIENT_BUFFER) {
+        size = 32768; // The longest path Windows allows
+        exePath.resize(size);
+        success = QueryFullProcessImageNameW(hProcess, 0, exePath.data(), &size);
+    }
     CloseHandle(hProcess);
 
-    if (success && size > 0) {
-        const char* fileName = exePath;
-        for (const char* p = exePath + size - 1; p >= exePath; --p) {
-            if (*p == '\\' || *p == '/') {
-                fileName = p + 1;
-                break;
-            }
-        }
-        return std::string(fileName);
-    }
-
-    return "";
+    if (!success) { return ""; }
+    exePath.resize(size);
+    return WideToUtf8(exePath.substr(exePath.find_last_of(L"\\/") + 1));
 }
 
 BOOL CALLBACK EnumWindowsCallback(HWND hwnd, LPARAM lParam) {
@@ -1100,14 +1183,8 @@ BOOL CALLBACK EnumWindowsCallback(HWND hwnd, LPARAM lParam) {
     if (!IsWindowVisible(hwnd)) { return TRUE; }
 
     // Skip windows without titles (unless they have interesting classes)
-    char windowTitle[256] = { 0 };
-    GetWindowTextA(hwnd, windowTitle, sizeof(windowTitle) - 1);
-
-    char windowClass[256] = { 0 };
-    GetClassNameA(hwnd, windowClass, sizeof(windowClass) - 1);
-
-    std::string title = windowTitle;
-    std::string className = windowClass;
+    std::string title = GetWindowTitleUtf8(hwnd);
+    std::string className = GetWindowClassUtf8(hwnd);
     std::string executableName = GetExecutableNameFromWindow(hwnd);
 
     static const std::vector<std::string> excludedExecutables = { "TextInputHost.exe", "RazerAppEngine.exe" };
@@ -1164,12 +1241,17 @@ void WindowCaptureThreadFunc() {
         }
 
         auto lastWindowUpdateCheck = std::chrono::steady_clock::now();
-        const auto windowUpdateInterval = std::chrono::seconds(5);
+        // Each overlay's own search interval decides how often its window is looked up.
+        const auto windowUpdateInterval = std::chrono::milliseconds(250);
+        const auto windowUpdateIntervalHidden = std::chrono::seconds(5);
 
         auto lastWindowListUpdate = std::chrono::steady_clock::now();
         const auto windowListUpdateIntervalGuiOpen = std::chrono::milliseconds(500);
         const auto windowListUpdateIntervalGuiClosed = std::chrono::seconds(5);
 
+        std::chrono::steady_clock::time_point nextFixedPass;
+
+        uint64_t lastConfigVersion = UINT64_MAX;
         std::vector<std::pair<std::string, WindowOverlayConfig>> overlaysToCapture;
         while (!g_stopWindowCaptureThread) {
             overlaysToCapture.clear();
@@ -1177,7 +1259,8 @@ void WindowCaptureThreadFunc() {
                 auto now = std::chrono::steady_clock::now();
 
                 // Periodically update window handles in case windows were closed/reopened
-                if (now - lastWindowUpdateCheck >= windowUpdateInterval) {
+                const bool overlaysVisible = g_windowOverlaysVisible.load(std::memory_order_acquire);
+                if (now - lastWindowUpdateCheck >= (overlaysVisible ? windowUpdateInterval : windowUpdateIntervalHidden)) {
                     UpdateAllWindowOverlays();
                     lastWindowUpdateCheck = now;
                 }
@@ -1226,6 +1309,15 @@ void WindowCaptureThreadFunc() {
                     }
                 }
 
+                const uint64_t configVersion = g_configSnapshotVersion.load(std::memory_order_acquire);
+                if (configVersion != lastConfigVersion) {
+                    lastConfigVersion = configVersion;
+                    if (auto configSnap = GetConfigSnapshot()) {
+                        ReconcileWindowOverlays(*configSnap);
+                        UpdateAllWindowOverlays();
+                    }
+                }
+
                 {
                     // Use snapshot for thread-safe config access + cache lock for cache access
                     auto captureSnap = GetConfigSnapshot();
@@ -1246,8 +1338,13 @@ void WindowCaptureThreadFunc() {
                 }
                 // Locks released - now we can capture without blocking config/cache changes
 
+                // Overlays without fpsExact are checked 16 ms after the previous check ended, as in older versions.
+                const bool fixedPass = std::chrono::steady_clock::now() + std::chrono::milliseconds(1) >= nextFixedPass;
+                auto nextExactCapture = std::chrono::steady_clock::time_point::max();
+
                 for (auto& [overlayId, config] : overlaysToCapture) {
                     if (g_stopWindowCaptureThread) { break; }
+                    if (!config.fpsExact && !fixedPass) { continue; }
 
                     try {
                         // Get entry pointer with minimal lock duration
@@ -1263,14 +1360,20 @@ void WindowCaptureThreadFunc() {
                             // Capture without holding the cache mutex
                             // The entry's own captureMutex protects against concurrent modifications
                             // The shared_ptr copy keeps the entry alive even if it is erased from the cache meanwhile
-                            CaptureWindowContent(*entry, config);
+                            const bool capturing = CaptureWindowContent(*entry, config);
+                            if (capturing && config.fpsExact) {
+                                nextExactCapture =
+                                    (std::min)(nextExactCapture, entry->lastCaptureTime + GetWindowCaptureInterval(*entry, config));
+                            }
                         }
                     } catch (const std::exception& e) {
                         Log("Error capturing window content for overlay '" + overlayId + "': " + e.what());
                     } catch (...) { Log("Unknown error capturing window content for overlay '" + overlayId + "'"); }
                 }
 
-                std::this_thread::sleep_for(std::chrono::milliseconds(16));
+                const auto passEnd = std::chrono::steady_clock::now();
+                if (fixedPass) { nextFixedPass = passEnd + kWindowCapturePassInterval; }
+                std::this_thread::sleep_for(GetWindowCapturePause(passEnd, (std::min)(nextFixedPass, nextExactCapture)));
             } catch (const std::exception& e) { Log("Error in window capture thread: " + std::string(e.what())); } catch (...) {
                 Log("Unknown error in window capture thread");
             }

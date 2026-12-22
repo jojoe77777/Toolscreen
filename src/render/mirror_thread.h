@@ -10,6 +10,7 @@
 #include <mutex>
 #include <shared_mutex>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 // Need gui.h for Color and MirrorCaptureConfig used as value types in ThreadedMirrorConfig
@@ -62,6 +63,7 @@ struct ThreadedMirrorConfig {
     GradientConfig gradient;
     std::vector<Color> targetColors;
     Color outputColor;
+    bool hideWhenOutputTransparent = false;
     Color borderColor;
     float colorSensitivity = 0.0f;
     std::vector<MirrorCaptureConfig> input;
@@ -86,7 +88,8 @@ void SwapMirrorBuffers();
 // Render active mirror captures on the current GL thread using the mirror resources.
 // Returns true when at least one mirror produced a fresh front buffer during this call.
 bool RenderMirrorCapturesOnCurrentThread(const std::vector<ThreadedMirrorConfig>& activeMirrorConfigs, GLuint sourceTexture, int gameW,
-                                         int gameH, int screenW, int screenH, int finalX, int finalY, int finalW, int finalH);
+                                         int gameH, int screenW, int screenH, int finalX, int finalY, int finalW, int finalH,
+                                         bool stretchWithViewport = false);
 
 void BuildThreadedMirrorConfigs(const std::vector<MirrorConfig>& activeMirrors, std::vector<ThreadedMirrorConfig>& outConfigs);
 
@@ -104,8 +107,8 @@ void UpdateMirrorGroupOutputPosition(const std::vector<std::string>& mirrorIds, 
 void UpdateMirrorInputRegions(const std::string& mirrorName, const std::vector<MirrorCaptureConfig>& inputRegions);
 
 void UpdateMirrorCaptureSettings(const std::string& mirrorName, int captureWidth, int captureHeight, const MirrorBorderConfig& border,
-                                 const MirrorColors& colors, float colorSensitivity, bool rawOutput, bool colorPassthrough,
-                                 bool gradientOutput, const GradientConfig& gradient);
+                                 const MirrorColors& colors, bool hideWhenOutputTransparent, float colorSensitivity, bool rawOutput,
+                                 bool colorPassthrough, bool gradientOutput, const GradientConfig& gradient);
 
 // Invalidate cached mirror textures/state for mirrors that are no longer active in the current mode.
 void InvalidateMirrorTextureCaches(const std::vector<std::string>& mirrorNames);
@@ -117,6 +120,9 @@ void InitCaptureTexture(int width, int height);
 void EnsureCaptureTextureInitialized(int width, int height);
 void CleanupCaptureTexture();
 void CleanupMirrorCaptureGpuResources();
+// Deletes the capture resources of mirrors that are not in the list. Needs the GL context and g_mirrorInstancesMutex.
+void DiscardUnusedMirrorCaptureResources(const std::unordered_set<std::string>& mirrorNames);
+size_t GetMirrorCaptureResourceCountForTests();
 
 // Copy the current game texture into the shared mirror capture textures.
 void SubmitFrameCapture(GLuint gameTexture, int width, int height);

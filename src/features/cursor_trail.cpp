@@ -26,7 +26,6 @@ namespace {
 constexpr int kMaxStamps = 512;
 constexpr int kMaxStampsPerFrame = kMaxStamps / 4;
 constexpr int kMaxSpritePixels = 256;
-constexpr int kProceduralSpriteSize = 64;
 constexpr GLint kSpriteUnpackAlignment = 4;
 constexpr uint64_t kMaxSampleGapMs = 100;
 
@@ -44,6 +43,7 @@ struct TrailState {
 
     std::array<std::pair<float, float>, 3> samples{};
     int sampleCount = 0;
+    float carry = 0.0f; // distance since the last stamp
     uint64_t lastCallTimeMs = 0;
 
     DWORD lastThreadId = 0;
@@ -88,6 +88,7 @@ void ResetTrailBuffer() {
     g_trail.head = 0;
     g_trail.count = 0;
     g_trail.sampleCount = 0;
+    g_trail.carry = 0.0f;
     g_trail.lastUpdateFrameTag = 0;
 }
 
@@ -108,30 +109,6 @@ bool ReadFileBytes(const std::wstring& widePath, std::vector<unsigned char>& out
     CloseHandle(file);
     if (!ok || bytesRead != out.size()) { return false; }
     return true;
-}
-
-std::vector<unsigned char> BuildProceduralDot() {
-    const int w = kProceduralSpriteSize;
-    const int h = kProceduralSpriteSize;
-    std::vector<unsigned char> pixels(static_cast<size_t>(w) * h * 4, 0);
-    const float cx = (w - 1) * 0.5f;
-    const float cy = (h - 1) * 0.5f;
-    const float radius = (w * 0.5f) - 1.0f;
-    for (int y = 0; y < h; ++y) {
-        for (int x = 0; x < w; ++x) {
-            const float dx = x - cx;
-            const float dy = y - cy;
-            const float d = std::sqrt(dx * dx + dy * dy) / radius;
-            float a = 1.0f - std::clamp(d, 0.0f, 1.0f);
-            a = a * a;
-            const size_t idx = (static_cast<size_t>(y) * w + x) * 4;
-            pixels[idx + 0] = 255;
-            pixels[idx + 1] = 255;
-            pixels[idx + 2] = 255;
-            pixels[idx + 3] = static_cast<unsigned char>(std::clamp(a * 255.0f, 0.0f, 255.0f));
-        }
-    }
-    return pixels;
 }
 
 void UploadTexture(const unsigned char* rgba, int w, int h) {
@@ -158,6 +135,7 @@ void EnsureSpriteLoaded(const std::string& spritePath) {
             int w = 0;
             int h = 0;
             int channels = 0;
+            stbi_set_flip_vertically_on_load_thread(0);
             unsigned char* pixels = stbi_load_from_memory(bytes.data(), static_cast<int>(bytes.size()), &w, &h,
                                                           &channels, 4);
             if (pixels) {
@@ -178,8 +156,8 @@ void EnsureSpriteLoaded(const std::string& spritePath) {
     }
 
     if (!loadedFromFile) {
-        const std::vector<unsigned char> dot = BuildProceduralDot();
-        UploadTexture(dot.data(), kProceduralSpriteSize, kProceduralSpriteSize);
+        const std::vector<unsigned char> dot = BuildCursorTrailDot();
+        UploadTexture(dot.data(), kCursorTrailDotSize, kCursorTrailDotSize);
     }
 
     g_trail.cachedSpritePath = spritePath;
@@ -187,19 +165,15 @@ void EnsureSpriteLoaded(const std::string& spritePath) {
 }
 
 void EmitStampsAlongQuadBezier(float p0x, float p0y, float p1x, float p1y, float p2x, float p2y,
-                               int spacingPx, uint64_t now, float sizeBoost) {
+                               int spacingPx, bool carrySpacing, uint64_t now, float sizeBoost) {
     const float cx = p2x - p0x;
     const float cy = p2y - p0y;
     const float chord = std::sqrt(cx * cx + cy * cy);
     const float minSpacing = static_cast<float>(std::max(1, spacingPx));
-    if (chord < minSpacing) { return; }
+    const CursorTrailSteps steps = PlaceCursorTrailStamps(chord, minSpacing, kMaxStampsPerFrame, carrySpacing, g_trail.carry);
 
-    int steps = static_cast<int>(chord / minSpacing);
-    if (steps < 1) { steps = 1; }
-    if (steps > kMaxStampsPerFrame) { steps = kMaxStampsPerFrame; }
-
-    for (int i = 1; i <= steps; ++i) {
-        const float t = static_cast<float>(i) / static_cast<float>(steps);
+    for (int i = 0; i < steps.count; ++i) {
+        const float t = steps.At(i);
         const float omt = 1.0f - t;
         const float a = omt * omt;
         const float b = 2.0f * omt * t;
@@ -217,6 +191,30 @@ void EmitStampsAlongQuadBezier(float p0x, float p0y, float p1x, float p1y, float
 }
 
 } // namespace
+
+std::vector<unsigned char> BuildCursorTrailDot() {
+    const int w = kCursorTrailDotSize;
+    const int h = kCursorTrailDotSize;
+    std::vector<unsigned char> pixels(static_cast<size_t>(w) * h * 4, 0);
+    const float cx = (w - 1) * 0.5f;
+    const float cy = (h - 1) * 0.5f;
+    const float radius = (w * 0.5f) - 1.0f;
+    for (int y = 0; y < h; ++y) {
+        for (int x = 0; x < w; ++x) {
+            const float dx = x - cx;
+            const float dy = y - cy;
+            const float d = std::sqrt(dx * dx + dy * dy) / radius;
+            float a = 1.0f - std::clamp(d, 0.0f, 1.0f);
+            a = a * a;
+            const size_t idx = (static_cast<size_t>(y) * w + x) * 4;
+            pixels[idx + 0] = 255;
+            pixels[idx + 1] = 255;
+            pixels[idx + 2] = 255;
+            pixels[idx + 3] = static_cast<unsigned char>(std::clamp(a * 255.0f, 0.0f, 255.0f));
+        }
+    }
+    return pixels;
+}
 
 void RenderCursorTrail(HWND hwnd, int windowWidth, int windowHeight, const CursorTrailConfig& cfg, uint64_t frameTag) {
     if (!cfg.enabled) {
@@ -282,7 +280,9 @@ void RenderCursorTrail(HWND hwnd, int windowWidth, int windowHeight, const Curso
             }
         }
 
-        if (g_trail.sampleCount >= 2) {
+        if (g_trail.sampleCount < 2) {
+            g_trail.carry = 0.0f;
+        } else {
             const float s1x = g_trail.samples[1].first;
             const float s1y = g_trail.samples[1].second;
             const float s2x = g_trail.samples[2].first;
@@ -313,7 +313,8 @@ void RenderCursorTrail(HWND hwnd, int windowWidth, int windowHeight, const Curso
                 sizeBoost = 1.0f + intensity * velocityFraction;
             }
 
-            EmitStampsAlongQuadBezier(s1x, s1y, ctlX, ctlY, s2x, s2y, cfg.stampSpacingPx, now, sizeBoost);
+            EmitStampsAlongQuadBezier(s1x, s1y, ctlX, ctlY, s2x, s2y, cfg.stampSpacingPx, cfg.carryStampSpacing, now,
+                                      sizeBoost);
         }
     }
 

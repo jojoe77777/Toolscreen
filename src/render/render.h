@@ -250,14 +250,17 @@ void CleanupShaders();
 void DrawOverlayBorder(float nx1, float ny1, float nx2, float ny2, float borderWidth, float borderHeight, bool isDragging,
                        bool drawCorners);
 
-void RenderGameBorder(int x, int y, int w, int h, int borderWidth, int radius, const Color& color, int fullW, int fullH);
+void RenderGameBorder(int x, int y, int w, int h, int borderWidth, int radius, const Color& color, int fullW, int fullH,
+                      bool oldCorners = false);
 
 void DiscardAllGPUImages();
 void DiscardUnusedUserImageCaches();
+void DiscardBackgroundImage(const std::string& modeId);
 void CleanupGPUResources();
 void ProcessPendingDecodedImages();
 void UploadDecodedImageToGPU(const DecodedImageData& imgData);
 void UploadDecodedImageToGPU_Internal(const DecodedImageData& imgData);
+bool IsImageWithinTextureLimit(int width, int height, int maxTextureSize);
 void InitializeGPUResources();
 void CreateMirrorGPUResources(const MirrorConfig& conf);
 
@@ -285,10 +288,11 @@ void CollectActiveElementsForMode(const Config& config, const std::string& modeI
 bool RenderModeOverlaysForIntegrationTest(const Config& config, const ModeConfig& modeToRender, const GLState& s, int fullW,
                                           int fullH, int gameX, int gameY, int gameW, int gameH,
                                           bool excludeOnlyOnMyScreen = false, GLuint gameTextureId = 0,
-                                          bool renderGui = false);
+                                          bool renderGui = false, int renderW = 0, int renderH = 0);
 #ifdef TOOLSCREEN_GUI_INTEGRATION_TESTS
 const char* GetNinjabrainOverlayRenderEligibilityFailureForIntegrationTest(const std::string& modeId,
                                                                            bool excludeOnlyOnMyScreen = false);
+bool IsNinjabrainOverlayGrabbableForIntegrationTest();
 #endif
 void RenderMode(const ModeConfig* modeToRender, const GLState& s, int current_gameW, int current_gameH, bool skipAnimation = false,
                 bool excludeOnlyOnMyScreen = false);
@@ -319,6 +323,20 @@ void InitializeOverlayTextFont(const std::string& fontPath, float baseFontSize, 
 void SetOverlayTextFontSize(int sizePixels);
 
 bool GetImageSourceDimensions(const std::string& name, int& outW, int& outH);
+void SetImageKeepAspectRatioForTests(bool keep);
+// The mouse edits of the visual editor. Corners are 0 top left, 1 top right, 2 bottom left and 3 bottom right.
+void PinOverlayCorner(const std::string& relativeTo, const RECT& rect, int draggedCorner, POINT anchor, int& x, int& y);
+ResolvedCrop DragCropCorner(ResolvedCrop crop, int corner, int deltaX, int deltaY, bool cropToWidth, bool cropToHeight, int sourceW,
+                            int sourceH);
+float ResizeRelativeImageScale(float initialScale, float ratio);
+bool RestoreImageAspectRatio(ImageConfig& image, int croppedW, int croppedH);
+// Where the info panel of a selected overlay goes, away from the overlay's resize handles.
+POINT GetSelectionPanelPosition(const RECT& overlay, int panelW, int panelH, int screenW, int screenH);
+// Where the active renderer draws an image or browser overlay whose source is sourceW x sourceH before cropping.
+RECT GetImageScreenRect(const ImageConfig& image, const ModeConfig& mode, const GameViewportGeometry& geo, int sourceW, int sourceH,
+                        int fullW, int fullH);
+RECT GetBrowserOverlayScreenRect(const BrowserOverlayConfig& overlay, const ModeConfig& mode, const GameViewportGeometry& geo,
+                                 int sourceW, int sourceH, int fullW, int fullH);
 void PublishNativeImageSourceDimensions(
     const std::string& name, int width, int height);
 void PublishNativeMirrorGeometry(
@@ -326,7 +344,10 @@ void PublishNativeMirrorGeometry(
     int screenX, int screenY, int screenWidth, int screenHeight,
     bool hasFrameContent);
 bool GetCroppedImageDimensions(const ImageConfig& img, int& outCroppedW, int& outCroppedH);
-void CalculateImageDimensions(const ImageConfig& img, int& outW, int& outH);
+// Returns false when the image size is not known yet; outW and outH are then only a placeholder.
+bool CalculateImageDimensions(const ImageConfig& img, int& outW, int& outH);
+// Drags one corner (0 top-left, 1 top-right, 2 bottom-left, 3 bottom-right) by game pixels; the opposite corner stays put.
+void ResizeCaptureZone(MirrorCaptureConfig& zone, int& width, int& height, int corner, int dx, int dy, int gameW, int gameH);
 
 void SaveGLState(GLState* s);
 void RestoreGLState(const GLState& s);

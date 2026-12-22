@@ -288,7 +288,7 @@ bool TryObsBlitFramebufferRedirect(GLint readFBO,
 
     if (needsFenceWait && obsFence && glIsSync(obsFence)) { glWaitSync(obsFence, 0, GL_TIMEOUT_IGNORED); }
 
-    if (needsFenceWait) { glMemoryBarrier(GL_TEXTURE_FETCH_BARRIER_BIT | GL_FRAMEBUFFER_BARRIER_BIT); }
+    if (needsFenceWait && glMemoryBarrier) { glMemoryBarrier(GL_TEXTURE_FETCH_BARRIER_BIT | GL_FRAMEBUFFER_BARRIER_BIT); }
 
     if (g_obsRedirectFBO == 0) {
         glGenFramebuffers(1, &g_obsRedirectFBO);

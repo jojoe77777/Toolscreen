@@ -86,6 +86,21 @@ void FlipRgbaRowsInPlace(std::vector<std::uint8_t>& rgba, int width, int height,
     FlipRgbaRowsInPlace(rgba.data(), width, height, scratchRow);
 }
 
+// The decoder converts pixels in pairs and leaves the last column or row of an odd size empty.
+void FillOddEdges(std::uint8_t* rgba, int width, int height) {
+    const size_t stride = static_cast<size_t>(width) * 4u;
+    if (width % 2 != 0 && width > 1) {
+        for (int y = 0; y < height; ++y) {
+            std::uint8_t* rowEnd = rgba + static_cast<size_t>(y + 1) * stride;
+            std::copy_n(rowEnd - 8, 4, rowEnd - 4);
+        }
+    }
+    if (height % 2 != 0 && height > 1) {
+        std::uint8_t* lastRow = rgba + static_cast<size_t>(height - 1) * stride;
+        std::copy_n(lastRow - stride, stride, lastRow);
+    }
+}
+
 bool ConvertFrameToRgbaBuffer(plm_frame_t* frame, int width, int height, std::uint8_t* outRgba,
                               std::vector<std::uint8_t>& scratchRow) {
     if (!frame || width <= 0 || height <= 0 || !outRgba) {
@@ -95,6 +110,7 @@ bool ConvertFrameToRgbaBuffer(plm_frame_t* frame, int width, int height, std::ui
     const size_t frameBytes = static_cast<size_t>(width) * static_cast<size_t>(height) * 4u;
     std::fill_n(outRgba, frameBytes, static_cast<std::uint8_t>(255));
     plm_frame_to_rgba(frame, outRgba, width * 4);
+    FillOddEdges(outRgba, width, height);
     FlipRgbaRowsInPlace(outRgba, width, height, scratchRow);
     return true;
 }

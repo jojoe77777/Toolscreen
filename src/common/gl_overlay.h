@@ -44,6 +44,11 @@ public:
         glGetIntegerv(GL_ACTIVE_TEXTURE, &activeTexture_);
         glActiveTexture(GL_TEXTURE0);
         glGetIntegerv(GL_TEXTURE_BINDING_2D, &texture2D_);
+        if (HasSamplerObjects()) {
+            // A bound sampler overrides the texture's own filters; the game's mipmapped ones make our textures sample black.
+            glGetIntegerv(GL_SAMPLER_BINDING, &sampler_);
+            glBindSampler(0, 0);
+        }
         blend_ = glIsEnabled(GL_BLEND);
         depth_ = glIsEnabled(GL_DEPTH_TEST);
         cull_ = glIsEnabled(GL_CULL_FACE);
@@ -67,6 +72,7 @@ public:
         glBindVertexArray(static_cast<GLuint>(vao_));
         glActiveTexture(GL_TEXTURE0);
         BindTextureDirect(GL_TEXTURE_2D, static_cast<GLuint>(texture2D_));
+        if (HasSamplerObjects()) { glBindSampler(0, static_cast<GLuint>(sampler_)); }
         glActiveTexture(static_cast<GLenum>(activeTexture_));
         glUseProgram(static_cast<GLuint>(program_));
         if (blend_) glEnable(GL_BLEND); else glDisable(GL_BLEND);
@@ -81,8 +87,10 @@ public:
     ScopedState& operator=(const ScopedState&) = delete;
 
 private:
+    static bool HasSamplerObjects() { return GLEW_VERSION_3_3 || GLEW_ARB_sampler_objects; }
+
     GLint program_ = 0, vao_ = 0, arrayBuffer_ = 0, drawFramebuffer_ = 0;
-    GLint activeTexture_ = GL_TEXTURE0, texture2D_ = 0;
+    GLint activeTexture_ = GL_TEXTURE0, texture2D_ = 0, sampler_ = 0;
     GLint blendSrcRgb_ = GL_SRC_ALPHA, blendDstRgb_ = GL_ONE_MINUS_SRC_ALPHA;
     GLint blendSrcAlpha_ = GL_SRC_ALPHA, blendDstAlpha_ = GL_ONE_MINUS_SRC_ALPHA;
     GLboolean blend_ = GL_FALSE, depth_ = GL_FALSE, cull_ = GL_FALSE, scissor_ = GL_FALSE, stencil_ = GL_FALSE;
