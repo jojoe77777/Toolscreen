@@ -229,7 +229,6 @@ std::atomic<int64_t> g_lastGuiToggleTimeMs{ 0 };
 
 enum CapturingState { NONE = 0, DISABLED = 1, NORMAL = 2 };
 std::atomic<CapturingState> g_capturingMousePos{ CapturingState::NONE };
-std::atomic<std::pair<int, int>> g_nextMouseXY{ std::make_pair(-1, -1) };
 
 std::unordered_set<DWORD> g_hotkeyMainKeys;
 std::mutex g_hotkeyMainKeysMutex;
@@ -802,6 +801,8 @@ typedef BOOL(WINAPI* SETCURSORPOSPROC)(int, int);
 SETCURSORPOSPROC oSetCursorPos = NULL;
 SETCURSORPOSPROC g_oSetCursorPosThirdParty = NULL;
 std::atomic<void*> g_setCursorPosThirdPartyHookTarget{ nullptr };
+typedef BOOL(WINAPI* GETCURSORPOSPROC)(LPPOINT);
+GETCURSORPOSPROC oGetCursorPos = NULL;
 typedef BOOL(WINAPI* GETCLIENTRECTPROC)(HWND, LPRECT);
 GETCLIENTRECTPROC oGetClientRect = NULL;
 std::atomic<HWND> g_lastLegacyLwjglResizeSyncHwnd{ NULL };
@@ -2322,7 +2323,6 @@ static BOOL SetCursorPosHook_Impl(SETCURSORPOSPROC next, int X, int Y) {
     if (hwnd != NULL && !IsWindowInForegroundTree(hwnd)) {
         if (guiOpen || capturingState != CapturingState::NONE) {
             g_capturingMousePos.store(CapturingState::NONE, std::memory_order_release);
-            g_nextMouseXY.store(std::make_pair(-1, -1), std::memory_order_release);
             return TRUE;
         }
         return next(X, Y);
@@ -2340,38 +2340,6 @@ static BOOL SetCursorPosHook_Impl(SETCURSORPOSPROC next, int X, int Y) {
         return next(clientRectScreen.left + clientX, clientRectScreen.top + clientY);
     }
 
-    ModeViewportInfo viewport = GetCurrentModeViewport();
-    if (!viewport.valid) { return next(X, Y); }
-
-    if (capturingState == CapturingState::DISABLED) {
-        // Convert viewport center (client-space) into absolute screen coordinates only when needed.
-        int centerX = viewport.stretchX + viewport.stretchWidth / 2;
-        int centerY = viewport.stretchY + viewport.stretchHeight / 2;
-        int centerX_abs = X;
-        int centerY_abs = Y;
-        HWND hwnd = g_minecraftHwnd.load();
-        RECT clientRectScreen{};
-        if (GetWindowClientRectInScreen(hwnd, clientRectScreen)) {
-            centerX_abs = clientRectScreen.left + centerX;
-            centerY_abs = clientRectScreen.top + centerY;
-        } else {
-            RECT monRect{};
-            if (GetMonitorRectForWindow(hwnd, monRect)) {
-                centerX_abs = monRect.left + centerX;
-                centerY_abs = monRect.top + centerY;
-            }
-        }
-
-        g_nextMouseXY.store(std::make_pair(centerX_abs, centerY_abs));
-        return next(X, Y);
-    }
-
-    if (capturingState == CapturingState::NORMAL) {
-        auto [expectedX, expectedY] = g_nextMouseXY.load();
-        if (expectedX == -1 && expectedY == -1) { return next(X, Y); }
-        return next(expectedX, expectedY);
-    }
-
     return next(X, Y);
 }
 
@@ -2380,6 +2348,36 @@ BOOL WINAPI hkSetCursorPos(int X, int Y) { return SetCursorPosHook_Impl(oSetCurs
 BOOL WINAPI hkSetCursorPos_ThirdParty(int X, int Y) {
     SETCURSORPOSPROC next = g_oSetCursorPosThirdParty ? g_oSetCursorPosThirdParty : oSetCursorPos;
     return SetCursorPosHook_Impl(next, X, Y);
+}
+
+// Set while GLFW grabs the cursor. GLFW reads the cursor position during the grab and puts the cursor back there when
+// the next game GUI opens. A mouse move handled between the game's centering warp and that read would displace the
+// cursor (UCD), so the read reports the center instead. The release is left alone: GLFW's own saved position is what
+// makes intentional cursor manipulation (ICM) by refocusing or resizing the window work.
+struct GrabCenterOverride {
+    bool active = false;
+    POINT center{};
+};
+static thread_local GrabCenterOverride t_grabCenterOverride;
+
+BOOL WINAPI hkGetCursorPos(LPPOINT point) {
+    if (t_grabCenterOverride.active && point) {
+        *point = t_grabCenterOverride.center;
+        return TRUE;
+    }
+    return oGetCursorPos ? oGetCursorPos(point) : FALSE;
+}
+
+static bool TryGetViewportCenterOnScreen(HWND hwnd, POINT& center) {
+    const ModeViewportInfo viewport = GetCurrentModeViewport();
+    if (!viewport.valid) { return false; }
+
+    RECT originRect{};
+    if (!GetWindowClientRectInScreen(hwnd, originRect) && !GetMonitorRectForWindow(hwnd, originRect)) { return false; }
+
+    center.x = originRect.left + viewport.stretchX + viewport.stretchWidth / 2;
+    center.y = originRect.top + viewport.stretchY + viewport.stretchHeight / 2;
+    return true;
 }
 
 static BOOL GetClientRectHook_Impl(GETCLIENTRECTPROC next, HWND hWnd, LPRECT lpRect) {
@@ -2474,7 +2472,11 @@ static void ApplyGlfwCursorMode_Impl(GLFWSETINPUTMODE next, void* window, int va
     if (value == GLFW_CURSOR_DISABLED) {
         g_nativeCursorGrabbed.store(true, std::memory_order_release);
         g_capturingMousePos.store(CapturingState::DISABLED, std::memory_order_release);
+        HWND hwnd = g_minecraftHwnd.load(std::memory_order_relaxed);
+        t_grabCenterOverride.active = !g_isShuttingDown.load() && IsWindowInForegroundTree(hwnd) &&
+                                      TryGetViewportCenterOnScreen(hwnd, t_grabCenterOverride.center);
         next(window, GLFW_CURSOR, value);
+        t_grabCenterOverride.active = false;
     } else if (value == GLFW_CURSOR_NORMAL) {
         g_nativeCursorGrabbed.store(false, std::memory_order_release);
         g_capturingMousePos.store(CapturingState::NORMAL, std::memory_order_release);
@@ -2531,7 +2533,6 @@ static void GlfwSetInputModeHook_Impl(GLFWSETINPUTMODE next, void* window, int m
     if (guiOpen) {
         g_deferredGuiGlfwCursorMode.store(value, std::memory_order_release);
         UpdateGuiCursorRestoreState(value == GLFW_CURSOR_NORMAL);
-        g_nextMouseXY.store(std::make_pair(-1, -1), std::memory_order_release);
         g_capturingMousePos.store(CapturingState::NONE, std::memory_order_release);
         return;
     }
@@ -2933,7 +2934,6 @@ bool hkSdlSetWindowRelativeMouseMode(void* window, bool enabled) {
     if (g_showGui.load(std::memory_order_acquire)) {
         g_deferredGuiSdlRelativeMouseMode.store(enabled ? 1 : 0, std::memory_order_release);
         UpdateGuiCursorRestoreState(!enabled);
-        g_nextMouseXY.store(std::make_pair(-1, -1), std::memory_order_release);
         g_capturingMousePos.store(CapturingState::NONE, std::memory_order_release);
         return true;
     }
@@ -4578,6 +4578,7 @@ static void InstallGameWindowHooks(HWND gameWindow) {
         }
     }
     HOOK(hUser32, SetCursorPos);
+    HOOK(hUser32, GetCursorPos);
     HOOK(hUser32, GetClientRect);
     HOOK(hUser32, ClipCursor);
     HOOK(hUser32, SetCursor);
