@@ -677,7 +677,7 @@ if(TOOLSCREEN_ENABLE_JAR_PACKAGING OR TOOLSCREEN_ENABLE_EXE_PACKAGING)
     FetchContent_Declare(
         easyinjectbundled
         GIT_REPOSITORY https://github.com/jojoe77777/EasyInjectBundled.git
-        GIT_TAG 3fa4a8d8a6b2ad65ebff7b2c4b8277e7f46992e3
+        GIT_TAG fff32cc836d898244371a23a17aac1d4fcac9dee
     )
 
     FetchContent_GetProperties(easyinjectbundled)
@@ -792,7 +792,7 @@ if(TOOLSCREEN_ENABLE_JAR_PACKAGING OR TOOLSCREEN_ENABLE_EXE_PACKAGING)
         FetchContent_Declare(
             easyinjectbundled_exe
             GIT_REPOSITORY https://github.com/jojoe77777/EasyInjectBundled.git
-            GIT_TAG 3fa4a8d8a6b2ad65ebff7b2c4b8277e7f46992e3
+            GIT_TAG fff32cc836d898244371a23a17aac1d4fcac9dee
         )
 
         FetchContent_GetProperties(easyinjectbundled_exe)
