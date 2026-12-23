@@ -9,6 +9,7 @@
 #include "render/mirror_thread.h"
 #include "render/obs_thread.h"
 #include "common/font_assets.h"
+#include "common/lwjgl_thread_guard.h"
 #include "common/profiler.h"
 #include "common/resize_perf.h"
 #include "render/render.h"
@@ -5026,6 +5027,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
         g_inertInThisProcess = ShouldStayInertInProcess(GetEnvironmentVariableWide(VulkanHooks::kLayerHostPidVariable), GetCurrentProcessId(),
                                                         std::filesystem::path(exePath).filename().wstring(), GetModuleHandleW(L"jvm.dll") != NULL);
         if (g_inertInThisProcess) return TRUE;
+        LwjglThreadGuard::Start();
         GameTest::InitializeFromEnvironment();
         GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, (LPCSTR)DllMain,
                            &g_hModule);
@@ -5220,6 +5222,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
             while (!g_stopHookCompat.load(std::memory_order_acquire) && !g_isShuttingDown.load(std::memory_order_acquire)) {
                 HookChain::RefreshAllThirdPartyHookChains();
                 VulkanHooks::InstallIfAvailable();
+                LwjglThreadGuard::Restore();
 
                 for (int i = 0; i < 20; i++) {
                     if (g_stopHookCompat.load(std::memory_order_acquire) || g_isShuttingDown.load(std::memory_order_acquire)) break;
@@ -5275,6 +5278,8 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
             GameTest::RecordDetachComplete();
             return TRUE;
         }
+
+        LwjglThreadGuard::Stop();
 
         // Stop monitoring threads
         g_stopMonitoring = true;

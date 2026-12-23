@@ -1631,6 +1631,12 @@ toolscreen_configure_target_outputs(toolscreen_fake_glfw)
 add_dependencies(toolscreen_startup_lifecycle_tests toolscreen_fake_glfw)
 add_dependencies(toolscreen_gui_integration_tests toolscreen_fake_glfw)
 
+# Stand-in lwjgl.dll and jvm.dll for the startup tests.
+add_library(toolscreen_fake_lwjgl SHARED tests/fake_lwjgl.cpp)
+target_include_directories(toolscreen_fake_lwjgl PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+toolscreen_configure_target_outputs(toolscreen_fake_lwjgl)
+add_dependencies(toolscreen_startup_lifecycle_tests toolscreen_fake_lwjgl)
+
 if(MSVC)
     target_compile_options(toolscreen_startup_lifecycle_tests PRIVATE /W3 /MP /EHsc)
 endif()
@@ -1648,7 +1654,10 @@ foreach(test_case IN ITEMS
     vulkan_rejects_missing_exact_window
     vulkan_teardown_waits_for_recording
     renamed_glfw_is_found_from_the_game_window
-    glfw_that_owns_the_game_window_wins)
+    glfw_that_owns_the_game_window_wins
+    lwjgl_thread_calls_stay_off_until_it_is_ready
+    lwjgl_already_loaded_is_only_guarded_while_not_ready
+    lwjgl_guard_works_with_two_users_and_unload)
     add_test(NAME toolscreen_startup_lifecycle_${test_case}
         COMMAND $<TARGET_FILE:toolscreen_startup_lifecycle_tests> --run ${test_case})
 endforeach()

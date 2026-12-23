@@ -3,6 +3,7 @@
 #endif
 #include "MinHook.h"
 #include "base64.h"
+#include "../src/common/lwjgl_thread_guard.h"
 #include <jni.h>
 #include <Windows.h>
 #include <winternl.h>
@@ -23,6 +24,7 @@
 #include <mutex>
 #include <atomic>
 #include <algorithm>
+#include <chrono>
 #include <condition_variable>
 #include <cstring>
 #include <deque>
@@ -49,7 +51,7 @@ std::unordered_set<std::string> g_seenUncheckedHashes;
 std::unordered_set<std::wstring> g_loggedModules;
 
 #ifndef LIBLOGGER_VERSION_STR
-#define LIBLOGGER_VERSION_STR "1.1.1"
+#define LIBLOGGER_VERSION_STR "1.1.2"
 #endif
 
 // Version number
@@ -270,7 +272,9 @@ struct BcryptHashDeleter {
 };
 using ScopedBcryptHashHandle = std::unique_ptr<std::remove_pointer<BCRYPT_HASH_HANDLE>::type, BcryptHashDeleter>;
 
-std::wstring CalculateSHA512(LPCWSTR filePath) {
+// Also keeps the file's contents, so the import table can be read without reading the file again. They stay empty when
+// that is not possible.
+std::wstring CalculateSHA512(LPCWSTR filePath, std::vector<char>& contents) {
     BCRYPT_ALG_HANDLE hAlgRaw = nullptr;
     if (!BCRYPT_SUCCESS(BCryptOpenAlgorithmProvider(&hAlgRaw, BCRYPT_SHA512_ALGORITHM, nullptr, 0))) {
         return L"[Hash Failed: Algorithm Provider]";
@@ -288,19 +292,42 @@ std::wstring CalculateSHA512(LPCWSTR filePath) {
         return L"[Hash Failed: File Open]";
     }
 
-    BYTE buffer[8192]; // Increased buffer size for better performance
+    contents.clear();
+    LARGE_INTEGER fileSize = {};
+    if (GetFileSizeEx(hFile.get(), &fileSize) && fileSize.QuadPart <= std::numeric_limits<DWORD>::max()) {
+        try {
+            contents.resize(static_cast<size_t>(fileSize.QuadPart));
+        } catch (const std::exception&) {
+        }
+    }
+
+    BYTE buffer[8192]; // Used when the contents are not kept, and to find the end of the file.
+    constexpr size_t kMaxReadSize = 1024 * 1024;
+    size_t contentsRead = 0;
     DWORD bytesRead = 0;
     while (true) {
-        if (!ReadFile(hFile.get(), buffer, sizeof(buffer), &bytesRead, nullptr)) {
+        const bool keep = contentsRead < contents.size();
+        BYTE* target = keep ? reinterpret_cast<BYTE*>(contents.data()) + contentsRead : buffer;
+        const size_t readSize = keep ? std::min(contents.size() - contentsRead, kMaxReadSize) : sizeof(buffer);
+        if (!ReadFile(hFile.get(), target, static_cast<DWORD>(readSize), &bytesRead, nullptr)) {
+            contents.clear();
             return L"[Hash Failed: File Read]";
         }
         if (bytesRead == 0) {
             break;
         }
-        if (!BCRYPT_SUCCESS(BCryptHashData(hHash.get(), buffer, bytesRead, 0))) {
+        if (!BCRYPT_SUCCESS(BCryptHashData(hHash.get(), target, bytesRead, 0))) {
+            contents.clear();
             return L"[Hash Failed: Hashing Data]";
         }
+        if (keep) {
+            contentsRead += bytesRead;
+        } else {
+            contents.clear();
+            contentsRead = 0;
+        }
     }
+    contents.resize(contentsRead);
 
     DWORD hashSize = 0;
     DWORD cbData = 0;
@@ -738,8 +765,11 @@ std::vector<char> ReadPeFile(LPCWSTR filePath) {
     if (!file.read(buffer.data(), fileSize)) {
         throw std::runtime_error("PE Read Error: Could not read file content");
     }
+    return buffer;
+}
 
-    if (static_cast<size_t>(fileSize) < sizeof(IMAGE_DOS_HEADER)) {
+void CheckPeHeaders(const std::vector<char>& buffer) {
+    if (buffer.size() < sizeof(IMAGE_DOS_HEADER)) {
         throw std::runtime_error("PE Format Error: File too small for DOS header");
     }
 
@@ -764,8 +794,6 @@ std::vector<char> ReadPeFile(LPCWSTR filePath) {
     if (signature != IMAGE_NT_SIGNATURE) {
         throw std::runtime_error("PE Format Error: Invalid PE signature");
     }
-
-    return buffer;
 }
 
 bool HasBytes(const std::vector<char>& buffer, size_t offset, size_t byteCount) {
@@ -1004,22 +1032,38 @@ std::wstring GetFileTimestamp(LPCWSTR filePath, bool isCreationTime) {
     return ss.str();
 }
 
-ModuleInfo AnalyzeModule(const std::wstring& modulePath, bool checkSignature = true, const std::wstring& knownHash = L"") {
+struct ModuleFile {
+    std::wstring hash;
+    std::wstring importedModules;
+};
+
+ModuleFile ReadModuleFile(const std::wstring& modulePath) {
+    ModuleFile file;
+    std::vector<char> buffer;
+    file.hash = CalculateSHA512(modulePath.c_str(), buffer);
+    try {
+        if (buffer.empty()) {
+            buffer = ReadPeFile(modulePath.c_str());
+        }
+        CheckPeHeaders(buffer);
+        file.importedModules = GetImportedModules(buffer);
+    } catch (const std::exception& e) {
+        std::string err(e.what());
+        file.importedModules = ConvertCharToWchar(err.c_str());
+    } catch (...) {
+        file.importedModules = L"[Unknown Exception in AnalyzeModule]";
+    }
+    return file;
+}
+
+ModuleInfo AnalyzeModule(const std::wstring& modulePath, ModuleFile file, bool checkSignature = true) {
     ModuleInfo info;
     info.path = modulePath;
-    info.hash = knownHash.empty() ? CalculateSHA512(modulePath.c_str()) : knownHash;
+    info.hash = std::move(file.hash);
     info.signerName = checkSignature ? GetSignerName(modulePath.c_str()) : L"[Not Checked]";
     info.creationTime = GetFileTimestamp(modulePath.c_str(), true);
     info.modifiedTime = GetFileTimestamp(modulePath.c_str(), false);
-    try {
-        std::vector<char> buffer = ReadPeFile(modulePath.c_str());
-        info.importedModules = GetImportedModules(buffer);
-    } catch (const std::exception& e) {
-        std::string err(e.what());
-        info.importedModules = ConvertCharToWchar(err.c_str());
-    } catch (...) {
-        info.importedModules = L"[Unknown Exception in AnalyzeModule]";
-    }
+    info.importedModules = std::move(file.importedModules);
     return info;
 }
 
@@ -1093,6 +1137,7 @@ void RunJniLogWorker() {
     if (!WaitForProcessWindow()) {
         return;
     }
+    LwjglThreadGuard::Restore();
 
     JNIEnv* env = nullptr;
     while (!g_shuttingDown.load(std::memory_order_acquire) && env == nullptr) {
@@ -1103,12 +1148,16 @@ void RunJniLogWorker() {
     }
 
     while (env != nullptr) {
+        // An lwjgl.dll can also load, or get ready, after the first window.
+        LwjglThreadGuard::Restore();
         std::string message;
         {
             std::unique_lock<std::mutex> lock(g_jniLogMutex);
-            g_jniLogCondition.wait(lock, [] {
-                return g_shuttingDown.load(std::memory_order_acquire) || !g_jniLogQueue.empty();
-            });
+            if (!g_jniLogCondition.wait_for(lock, std::chrono::seconds(1), [] {
+                    return g_shuttingDown.load(std::memory_order_acquire) || !g_jniLogQueue.empty();
+                })) {
+                continue;
+            }
             if (g_shuttingDown.load(std::memory_order_relaxed) && g_jniLogQueue.empty()) {
                 break;
             }
@@ -1216,21 +1265,29 @@ void RunInitialScanOptimized() {
             return;
         }
 
+        const ULONGLONG scanStart = GetTickCount64();
+
         MODULEENTRY32W me32 = { sizeof(MODULEENTRY32W) };
         
         if (Module32FirstW(hModuleSnap.get(), &me32)) {
             do {
                 try {
-                    const std::wstring moduleHash = CalculateSHA512(me32.szExePath);
-                    if (IsValidSha512(moduleHash)) {
+                    // The game does its heaviest loading now, so reading and hashing let it go first, but not for long:
+                    // the log should be complete soon. A signature check at low priority can take 30 s on a busy CPU.
+                    if (GetTickCount64() - scanStart < 10000) {
+                        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+                    }
+                    ModuleFile file = ReadModuleFile(me32.szExePath);
+                    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL);
+                    if (IsValidSha512(file.hash)) {
                         std::lock_guard<std::mutex> lock(g_seenHashesMutex);
-                        if (g_loggedModules.count(LoggedModuleKey(me32.szExePath, moduleHash)) > 0) {
+                        if (g_loggedModules.count(LoggedModuleKey(me32.szExePath, file.hash)) > 0) {
                             continue;
                         }
                     }
 
                     // Analyze module and log immediately using JNI references
-                    ModuleInfo info = AnalyzeModule(me32.szExePath, true, moduleHash);
+                    ModuleInfo info = AnalyzeModule(me32.szExePath, std::move(file));
                     
                     std::string hash = ConvertWcharToChar(info.hash);
 
@@ -1347,12 +1404,12 @@ void HandleLoadedModule(HMODULE hModule) noexcept {
         // Defer expensive module analysis to the analysis worker.
         QueueModuleAnalysis([path = std::move(loadedPath)]() {
             try {
-                std::wstring hashW = CalculateSHA512(path.c_str());
-                std::string hash = ConvertWcharToChar(hashW);
+                ModuleFile file = ReadModuleFile(path);
+                std::string hash = ConvertWcharToChar(file.hash);
 
                 // Hash failures must not deduplicate unrelated modules under a
                 // shared error string.
-                if (IsValidSha512(hashW)) {
+                if (IsValidSha512(file.hash)) {
                     std::lock_guard<std::mutex> lock(g_seenHashesMutex);
                     if (g_seenHashes.count(hash) > 0) {
                         return;
@@ -1363,7 +1420,7 @@ void HandleLoadedModule(HMODULE hModule) noexcept {
                     ForgetQueuedModulePaths();
                 }
 
-                ModuleInfo info = AnalyzeModule(path);
+                ModuleInfo info = AnalyzeModule(path, std::move(file));
                 LogModuleToMinecraft(info);
                 std::lock_guard<std::mutex> lock(g_seenHashesMutex);
                 g_loggedModules.insert(LoggedModuleKey(info.path, info.hash));
@@ -1408,15 +1465,15 @@ thread_local std::vector<std::wstring>* g_hookedLoadModules = nullptr;
 void QueueUnhookedModule(std::wstring modulePath) {
     QueueModuleAnalysis([path = std::move(modulePath)]() {
         try {
-            const std::wstring hashW = CalculateSHA512(path.c_str());
-            if (IsValidSha512(hashW)) {
-                const std::string hash = ConvertWcharToChar(hashW);
+            ModuleFile file = ReadModuleFile(path);
+            if (IsValidSha512(file.hash)) {
+                const std::string hash = ConvertWcharToChar(file.hash);
                 std::lock_guard<std::mutex> lock(g_seenHashesMutex);
                 if (g_seenHashes.count(hash) > 0 || !g_seenUncheckedHashes.insert(hash).second) {
                     return;
                 }
             }
-            LogModuleToMinecraft(AnalyzeModule(path, false));
+            LogModuleToMinecraft(AnalyzeModule(path, std::move(file), false));
         } catch (const std::exception& e) {
             LogErrorToMinecraft("ModuleAnalysisError", std::string(e.what()));
         } catch (...) {
@@ -1522,7 +1579,7 @@ void HandleBlockedModule(const std::wstring& blockedPath) noexcept {
     try {
         QueueModuleAnalysis([path = blockedPath]() {
             try {
-                ModuleInfo info = AnalyzeModule(path);
+                ModuleInfo info = AnalyzeModule(path, ReadModuleFile(path));
                 LogModuleToMinecraft(info, "moduleBlocked");
             } catch (const std::exception& e) {
                 LogErrorToMinecraft("BlockedModuleAnalysisError", std::string(e.what()));
@@ -1671,11 +1728,13 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
         }
 
         StartDllNotifications();
+        LwjglThreadGuard::Start();
 
         // CreateThread returns without waiting for the new thread to run. Its
         // entry point starts after DllMain releases the loader lock.
         HANDLE backgroundThread = CreateThread(nullptr, 0, BackgroundWorkerThreadProc, nullptr, 0, nullptr);
         if (!backgroundThread) {
+            LwjglThreadGuard::Stop();
             StopDllNotifications();
             MH_DisableHook(MH_ALL_HOOKS);
             MH_Uninitialize();
@@ -1690,6 +1749,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
         // The OS is already tearing down the process when lpReserved is set;
         // avoid loader-lock work that cannot provide any useful cleanup.
         if (lpReserved == nullptr) {
+            LwjglThreadGuard::Stop();
             StopDllNotifications();
             MH_DisableHook(MH_ALL_HOOKS);
             MH_Uninitialize();

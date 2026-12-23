@@ -1,3 +1,4 @@
+#include "common/lwjgl_thread_guard.h"
 #include "hooks/glfw_module.h"
 
 #include <filesystem>
@@ -5,6 +6,7 @@
 #include <iostream>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -225,6 +227,106 @@ void GlfwThatOwnsTheGameWindowWins() {
     Expect(GlfwModule::FindForWindow(other) == standard, "a window GLFW did not create must fall back to glfw.dll");
 }
 
+// Copies of the stand-in LWJGL and Java VM, loaded from a folder of this process's own.
+struct FakeLwjgl {
+    std::filesystem::path directory =
+        std::filesystem::temp_directory_path() / (L"toolscreen_fake_lwjgl_" + std::to_wstring(GetCurrentProcessId()));
+    HMODULE jvm = nullptr;
+    std::vector<HMODULE> modules;
+
+    FakeLwjgl() { jvm = Load(L"java/jvm.dll"); }
+    ~FakeLwjgl() {
+        LwjglThreadGuard::Stop();
+        CallJvm("GuardStop");
+        for (HMODULE module : modules) FreeLibrary(module);
+        std::error_code ignored;
+        std::filesystem::remove_all(directory, ignored);
+    }
+
+    HMODULE Load(const wchar_t* fileName) {
+        wchar_t self[MAX_PATH]{};
+        GetModuleFileNameW(nullptr, self, MAX_PATH);
+        const auto target = directory / fileName;
+        std::filesystem::create_directories(target.parent_path());
+        std::filesystem::copy_file(std::filesystem::path(self).parent_path() / L"toolscreen_fake_lwjgl.dll", target);
+        HMODULE module = LoadLibraryW(target.c_str());
+        Expect(module != nullptr, "the stand-in LWJGL must load");
+        modules.push_back(module);
+        return module;
+    }
+
+    // Runs the thread guard of the second DLL.
+    void CallJvm(const char* name) { reinterpret_cast<void (*)()>(GetProcAddress(jvm, name))(); }
+
+    void FinishLoad(HMODULE module) {
+        void* vm = nullptr;
+        long count = 0;
+        reinterpret_cast<long(__stdcall*)(void**, long, long*)>(GetProcAddress(jvm, "JNI_GetCreatedJavaVMs"))(&vm, 1, &count);
+        reinterpret_cast<long(__stdcall*)(void*, void*)>(GetProcAddress(module, "JNI_OnLoad"))(vm, nullptr);
+    }
+
+    // Ends a thread and tells whether the module was told about it.
+    static bool SeesThreadEnd(HMODULE module) {
+        const auto ended = reinterpret_cast<long (*)(bool)>(GetProcAddress(module, "EndedThreads"));
+        const long before = ended(true) + ended(false);
+        std::thread([] {}).join();
+        return ended(true) + ended(false) != before;
+    }
+};
+
+void LwjglThreadCallsStayOffUntilItIsReady() {
+    FakeLwjgl fake;
+    LwjglThreadGuard::Start();
+    HMODULE lwjgl = fake.Load(L"a/lwjgl.dll");
+    HMODULE other = fake.Load(L"a/lwjgl_stb.dll");
+    Expect(!fake.SeesThreadEnd(lwjgl), "a thread that ends before JNI_OnLoad must not reach lwjgl.dll");
+    Expect(fake.SeesThreadEnd(other), "other DLLs must keep their thread notifications");
+    LwjglThreadGuard::Restore();
+    Expect(!fake.SeesThreadEnd(lwjgl), "a window before JNI_OnLoad must not turn the notifications on again");
+    fake.FinishLoad(lwjgl);
+    LwjglThreadGuard::Restore();
+    Expect(fake.SeesThreadEnd(lwjgl), "LWJGL must be told about ended threads again once it is ready");
+}
+
+void LwjglAlreadyLoadedIsOnlyGuardedWhileNotReady() {
+    FakeLwjgl fake;
+    HMODULE ready = fake.Load(L"a/lwjgl.dll");
+    HMODULE loading = fake.Load(L"b/lwjgl.dll");
+    HMODULE optedOut = fake.Load(L"c/lwjgl.dll");
+    DisableThreadLibraryCalls(optedOut);
+    fake.FinishLoad(ready);
+    LwjglThreadGuard::Start();
+    Expect(fake.SeesThreadEnd(ready), "an lwjgl.dll that is ready must be left alone");
+    Expect(!fake.SeesThreadEnd(loading), "a second lwjgl.dll that is still loading must be guarded");
+    fake.FinishLoad(loading);
+    fake.FinishLoad(optedOut);
+    LwjglThreadGuard::Restore();
+    Expect(fake.SeesThreadEnd(loading), "the second lwjgl.dll must get its notifications back");
+    Expect(!fake.SeesThreadEnd(optedOut), "notifications that something else turned off must stay off");
+}
+
+void LwjglGuardWorksWithTwoUsersAndUnload() {
+    FakeLwjgl fake;
+    fake.CallJvm("GuardStart");
+    LwjglThreadGuard::Start();
+    HMODULE lwjgl = fake.Load(L"a/lwjgl.dll");
+    for (int i = 0; i < 20; ++i) {
+        FreeLibrary(lwjgl);
+        lwjgl = LoadLibraryW((fake.directory / L"a/lwjgl.dll").c_str());
+    }
+    fake.modules.back() = lwjgl;
+    HMODULE second = fake.Load(L"b/lwjgl.dll");
+    Expect(!fake.SeesThreadEnd(lwjgl), "an lwjgl.dll loaded again must be guarded");
+    LwjglThreadGuard::Restore();
+    fake.CallJvm("GuardRestore");
+    Expect(!fake.SeesThreadEnd(lwjgl), "neither user may turn the notifications on too early");
+    fake.FinishLoad(lwjgl);
+    fake.FinishLoad(second);
+    fake.CallJvm("GuardRestore");
+    LwjglThreadGuard::Restore();
+    Expect(fake.SeesThreadEnd(lwjgl) && fake.SeesThreadEnd(second), "the notifications must come back when both DLLs use the guard");
+}
+
 struct TestCase { const char* name; std::function<void()> run; };
 const std::vector<TestCase>& Registry() {
     static const std::vector<TestCase> tests = {
@@ -238,6 +340,9 @@ const std::vector<TestCase>& Registry() {
         {"vulkan_teardown_waits_for_recording", VulkanTeardownWaitsForRecording},
         {"renamed_glfw_is_found_from_the_game_window", RenamedGlfwIsFoundFromTheGameWindow},
         {"glfw_that_owns_the_game_window_wins", GlfwThatOwnsTheGameWindowWins},
+        {"lwjgl_thread_calls_stay_off_until_it_is_ready", LwjglThreadCallsStayOffUntilItIsReady},
+        {"lwjgl_already_loaded_is_only_guarded_while_not_ready", LwjglAlreadyLoadedIsOnlyGuardedWhileNotReady},
+        {"lwjgl_guard_works_with_two_users_and_unload", LwjglGuardWorksWithTwoUsersAndUnload},
     };
     return tests;
 }
