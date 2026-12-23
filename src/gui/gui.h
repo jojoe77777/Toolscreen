@@ -1178,6 +1178,9 @@ void SwitchProfile(const std::string& newProfileName);
 void ApplyProfileFields(const Config& src, Config& dst);
 void ApplyProfileFields(const Config& src, Config& dst, const ProfileSectionSelection& sections);
 bool LoadProfilesConfig();
+// Names config.toml, profiles.toml or the active profile when it cannot be read right now, for example because another
+// program has it open. Empty when LoadConfig would not have to wait.
+std::string FindHeldConfigFile();
 void SaveProfilesConfig();
 bool EnsureProfilesConfigReady();
 bool CreateNewProfile(const std::string& name);

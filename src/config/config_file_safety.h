@@ -18,6 +18,9 @@ std::wstring GetTomlBackupPath(const std::wstring& path);
 // MoveFileExW that retries while antivirus, indexers or another instance briefly hold the file open.
 bool MovePathWithRetries(const std::wstring& fromPath, const std::wstring& toPath, unsigned long flags);
 
+// True while a read of `path` would have to wait: another program has the file open without sharing it, or access is denied.
+bool IsFileHeldByOtherProgram(const std::wstring& path);
+
 std::wstring MakeTempSiblingPath(const std::wstring& finalPath, const wchar_t* suffix);
 
 // Returns true when `source` is usable; otherwise returns false and sets `error` to the reason.

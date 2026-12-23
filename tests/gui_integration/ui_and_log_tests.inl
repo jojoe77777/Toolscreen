@@ -3208,6 +3208,17 @@ void RunMinecraftVersionIdsTest(TestRunMode runMode = TestRunMode::Automated) {
         { "fabric-loader-0.16.14-24w14a", "1.20.5 pre" },
         { "quilt-loader-0.20.0-beta.9-1.19.2", "1.19.2" },
         { "latest", "unknown" },
+        { "26.2-pre-2", "26.2.0 pre" },
+        { "1.21.4-rc3", "1.21.4 pre" },
+        { "26.2-forge-64.0.1", "26.2.0" },
+        { "1.20.1-forge-47.2.0", "1.20.1" },
+        { "26.2-OptiFine_HD_U_J8", "26.2.0" },
+        { "neoforge-21.1.77", "1.21.1" },
+        { "neoforge-20.4.237", "1.20.4" },
+        { "neoforge-21.0.167-beta", "1.21.0" },
+        { "neoforge-26.1.2.7-beta", "26.1.2" },
+        { "neoforge-26.2.0.0-alpha.1+snapshot-3", "26.2.0 pre" },
+        { "neoforge-0.25w14craftmine.3-beta", "unknown" },
     };
     for (const auto& [id, expected] : cases) {
         Expect(parse(id) == expected, "Expected " + id + " to be " + expected + ", but it was " + parse(id) + ".");
@@ -3217,6 +3228,63 @@ void RunMinecraftVersionIdsTest(TestRunMode runMode = TestRunMode::Automated) {
     WriteTextFileUtf8(root / "mmc-pack.json", R"({"components":[{"cachedName":"Minecraft","version":"24w14a"}]})");
     Expect(IsResolutionChangeSupported(ParseMinecraftVersionFromMMCPack((root / "mmc-pack.json").wstring())),
            "Modes should work in a snapshot instance.");
+
+    WriteTextFileUtf8(root / "mmc-pack.json",
+                      R"({"components":[{"uid":"org.lwjgl3","version":"3.3.3"},{"uid":"net.minecraft","version":"1.21.1"}]})");
+    const GameVersion unnamed = ParseMinecraftVersionFromMMCPack((root / "mmc-pack.json").wstring());
+    Expect(unnamed.valid && unnamed.minor == 21 && unnamed.patch == 1, "Expected the version of an instance without cached names.");
+    WriteTextFileUtf8(root / "mmc-pack.json", R"({"components":[{"uid":"net.minecraft","version":"1.8.9"},)"
+                                              R"({"cachedName":"Minecraft","uid":"custom.minecraft","version":"1.16.1"}]})");
+    Expect(ParseMinecraftVersionFromMMCPack((root / "mmc-pack.json").wstring()).minor == 16, "Expected the cached name to decide first.");
+
+    const std::filesystem::path arguments = root / "java arguments.txt";
+    WriteTextFileUtf8(arguments, "-cp \"a.jar\"\nnet.minecraft.client.main.Main\n--version\n\"1.21.4\"\n");
+    const std::wstring read = ReadJavaArgumentFiles(L"\"C:\\Java\\bin\\java.exe\" -Xmx2G \"@" + arguments.wstring() + L"\" @missing.txt @@escaped");
+    Expect(read.find(L"--version\n1.21.4\n") != std::wstring::npos, "Expected the version flag from the argument file.");
+    Expect(ReadJavaArgumentFiles(L"java.exe --version 1.21.4").empty(), "Expected nothing without an argument file.");
+}
+
+void RunLogEarlyInitLinesTest(TestRunMode runMode = TestRunMode::Automated) {
+    (void)runMode;
+    const std::filesystem::path root = PrepareCaseDirectory("log_early_init_lines");
+    ResetGlobalTestState(root);
+    FlushLogs();
+    const auto logged = [&](const std::function<void()>& write) {
+        {
+            std::lock_guard<std::mutex> lock(g_logFileMutex);
+            logFile.close();
+            logFile.clear();
+            logFile.open(root / "init.log", std::ios::binary | std::ios::trunc);
+        }
+        HoldInitLinesForTest();
+        LogCategory("init", "early line one");
+        LogCategory("init", "early line two");
+        write();
+        FlushLogs();
+        std::lock_guard<std::mutex> lock(g_logFileMutex);
+        logFile.close();
+        return ReadTextFileUtf8(root / "init.log");
+    };
+    const auto has = [](const std::string& text, const char* part) { return text.find(part) != std::string::npos; };
+
+    std::string text = logged([] { ReleaseHeldInitLines(true); });
+    Expect(has(text, "early line one") && has(text, "early line two"), "Expected early lines in the log when init logging is on.");
+    text = logged([] { ReleaseHeldInitLines(false); });
+    Expect(!has(text, "early line"), "Expected no early lines when init logging is off.");
+    text = logged([] {
+        LogLastHeldInitLine();
+        ReleaseHeldInitLines(false);
+    });
+    Expect(!has(text, "early line one") && has(text, "early line two"), "Expected the failure line without the lines before it.");
+
+    text = logged([] {
+        g_config.debug.logInit = true;
+        Expect(SaveConfigToTomlFile(g_config, (std::filesystem::path(g_toolscreenPath) / "config.toml").wstring()),
+               "Expected to write the config.");
+        LoadConfig();
+    });
+    ReleaseHeldInitLines(false);
+    Expect(has(text, "early line one"), "Expected loading a config with init logging on to write the early lines.");
 }
 
 void RunNewItemNameSkipsUsedNamesTest(TestRunMode runMode = TestRunMode::Automated) {

@@ -348,6 +348,10 @@ void QueueArchivedLogCompression(const std::wstring& archivedLogPath);
 void ProcessQueuedArchivedLogCompressions();
 
 void LogCategory(const char* category, const std::string& message);
+// "init" lines wait until the config is loaded. This writes them to the log or drops them.
+void ReleaseHeldInitLines(bool write);
+// Writes the newest waiting "init" line to the log at once.
+void LogLastHeldInitLine();
 
 std::wstring Utf8ToWide(const std::string& utf8_string);
 std::string WideToUtf8(const std::wstring& wstr);

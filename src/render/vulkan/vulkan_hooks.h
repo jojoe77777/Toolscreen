@@ -6,6 +6,7 @@
 #include <Windows.h>
 
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <memory>
 #include <unordered_map>
@@ -141,7 +142,10 @@ void RemoveInstance(TrackingSnapshot& snapshot, VkInstance instance);
 inline constexpr wchar_t kLayerHostPidVariable[] = L"TOOLSCREEN_LAYER_HOST_PID";
 
 std::shared_ptr<const TrackingSnapshot> GetSnapshot();
-bool InstallIfAvailable();
+// Hooks vulkan-1.dll if it is already loaded; normally it is not. Call before GetProcAddress is hooked.
+bool HookLoadedVulkanLoader();
+// Call every few seconds. Logs once that a game window has used Vulkan for some time without Toolscreen seeing it.
+bool WarnIfGameVulkanWasMissed(bool gameWindowUsesVulkan, std::chrono::steady_clock::time_point now);
 bool EnableProcessLocalObsRedirectLayer(HMODULE toolscreenModule);
 void NotifyModuleLoaded(HMODULE module);
 FARPROC InterceptLoaderGetProcAddress(HMODULE module, LPCSTR name, FARPROC realFunction);

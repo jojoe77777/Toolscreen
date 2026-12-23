@@ -603,29 +603,37 @@ void LoadConfig() {
 
     std::wstring configPath = g_toolscreenPath + L"\\config.toml";
 
-    RestoreFilesLeftAside(g_toolscreenPath);
-    RestoreFilesLeftAside(g_toolscreenPath + L"\\profiles");
-    if (!std::filesystem::exists(configPath)) {
-        Log("config.toml not found. Writing a default config file.");
-        WriteDefaultConfig(configPath);
-        if (!std::filesystem::exists(configPath)) {
-            std::string errorMessage = "FATAL: Could not create or read default config. Aborting load.";
-            Log(errorMessage);
-            g_configLoadFailed = true;
-            {
-                std::lock_guard<std::mutex> lock(g_configErrorMutex);
-                g_configLoadError = errorMessage;
-            }
-            return;
-        }
-    }
-
-    RemoveStaleConfigTempFiles(g_toolscreenPath);
-    RemoveStaleConfigTempFiles(g_toolscreenPath + L"\\profiles");
-    RemoveStaleConfigTempFiles(g_toolscreenPath + L"\\backups");
-    ExtractBundledFontAssets(std::filesystem::path(g_toolscreenPath), &LoadConfig);
+    const auto fail = [](const std::string& errorMessage) {
+        Log(errorMessage);
+        if (!logFile.is_open()) { OutputDebugStringA(("Toolscreen: " + errorMessage + "\n").c_str()); }
+        ReleaseHeldInitLines(true);
+        g_configLoadFailed = true;
+        std::lock_guard<std::mutex> lock(g_configErrorMutex);
+        g_configLoadError = errorMessage;
+    };
+    // An unreadable folder is not a missing file. Treating it as one would write the default config over the user's.
+    const auto isMissing = [&configPath] {
+        std::error_code error;
+        return std::filesystem::status(std::filesystem::path(configPath), error).type() == std::filesystem::file_type::not_found;
+    };
 
     try {
+        RestoreFilesLeftAside(g_toolscreenPath);
+        RestoreFilesLeftAside(g_toolscreenPath + L"\\profiles");
+        if (isMissing()) {
+            Log("config.toml not found. Writing a default config file.");
+            WriteDefaultConfig(configPath);
+            if (isMissing()) {
+                fail("FATAL: Could not create or read default config. Aborting load.");
+                return;
+            }
+        }
+
+        RemoveStaleConfigTempFiles(g_toolscreenPath);
+        RemoveStaleConfigTempFiles(g_toolscreenPath + L"\\profiles");
+        RemoveStaleConfigTempFiles(g_toolscreenPath + L"\\backups");
+        ExtractBundledFontAssets(std::filesystem::path(g_toolscreenPath), &LoadConfig);
+
         g_config = Config();
         g_sharedConfig = Config();
         {
@@ -947,15 +955,20 @@ void LoadConfig() {
 
         extern std::atomic<bool> g_configLoaded;
         g_configLoaded = true;
+        ReleaseHeldInitLines(g_config.debug.logInit);
         Log("Config loaded successfully and marked as ready.");
     } catch (const std::exception& e) {
-        std::string errorMessage = "Error parsing config.toml: " + SanitizePathForDisplay(std::string(e.what())) +
-                                   "\n\nPlease fix the error in the config file or delete it to generate a new one.";
-        Log(errorMessage);
-        g_configLoadFailed = true;
-        {
-            std::lock_guard<std::mutex> lock(g_configErrorMutex);
-            g_configLoadError = errorMessage;
+        const std::string reason = SanitizePathForDisplay(std::string(e.what()));
+        // The file can be free again by now.
+        const bool notReadable = reason.starts_with("could not read file") || dynamic_cast<const std::filesystem::filesystem_error*>(&e);
+        if (notReadable || IsFileHeldByOtherProgram(configPath)) {
+            fail("Could not open config.toml: " + reason +
+                 "\n\nAnother program is using the file, or you have no permission to read it. Your settings have not been changed.");
+        } else {
+            fail("Error parsing config.toml: " + reason +
+                 "\n\nPlease fix the error in the config file or delete it to generate a new one.");
         }
+    } catch (...) {
+        fail("Could not load config.toml: unknown error.");
     }
 }

@@ -24,7 +24,11 @@ using namespace VulkanHooks;
 
 std::atomic<std::shared_ptr<const TrackingSnapshot>> g_snapshot{ std::make_shared<const TrackingSnapshot>() };
 std::mutex g_trackingWriteMutex;
-std::atomic<bool> g_installed{ false };
+std::atomic<bool> g_exportsHooked{ false };
+std::atomic<bool> g_loaderCameFirst{ false };
+std::atomic<bool> g_instanceTracked{ false };
+// Keeps the export hooks apart from the hooks that dllmain.cpp enables all at once.
+constexpr ULONG_PTR kExportHookIdent = 0x54535600;
 std::atomic<bool> g_loggedFirstBlit{ false };
 std::atomic<bool> g_loggedFinalBlitDecision{ false };
 // Time Toolscreen spent in the current frame, for the performance overlay
@@ -35,7 +39,6 @@ std::atomic<PFN_vkGetDeviceProcAddr> g_realGetDeviceProcAddr{ nullptr };
 std::atomic<PFN_vkCreateInstance> g_realCreateInstance{ nullptr };
 std::atomic<PFN_vkDestroyInstance> g_realDestroyInstance{ nullptr };
 std::atomic<PFN_vkCreateDevice> g_realCreateDevice{ nullptr };
-std::atomic<PFN_vkDestroyDevice> g_realDestroyDevice{ nullptr };
 std::atomic<PFN_vkCreateWin32SurfaceKHR> g_realCreateWin32SurfaceKHR{ nullptr };
 std::atomic<PFN_vkDestroySurfaceKHR> g_realDestroySurfaceKHR{ nullptr };
 
@@ -50,6 +53,26 @@ void UpdateSnapshot(Fn&& fn) {
 template <typename T>
 T LoadDevice(PFN_vkGetDeviceProcAddr gdpa, VkDevice device, const char* name) {
     return gdpa ? reinterpret_cast<T>(gdpa(device, name)) : nullptr;
+}
+
+// The loader's own device functions. Unlike those from vkGetDeviceProcAddr they work for every device.
+template <auto Hook>
+std::atomic<decltype(Hook)> g_loaderFunction{ nullptr };
+
+// Passes a call through for a device or queue that is not tracked, such as one created before Toolscreen was loaded.
+template <auto Hook, typename... Args>
+auto CallLoader(const char* name, Args... args) -> decltype(Hook(args...)) {
+    auto function = g_loaderFunction<Hook>.load(std::memory_order_acquire);
+    if (!function) {
+        const auto snapshot = g_snapshot.load(std::memory_order_acquire);
+        const auto gipa = g_realGetInstanceProcAddr.load(std::memory_order_acquire);
+        if (gipa && snapshot->instance) function = reinterpret_cast<decltype(Hook)>(gipa(snapshot->instance, name));
+    }
+    if constexpr (std::is_void_v<decltype(Hook(args...))>) {
+        if (function) function(args...);
+    } else {
+        return function ? function(args...) : VK_ERROR_INITIALIZATION_FAILED;
+    }
 }
 
 DeviceDispatch BuildDeviceDispatch(VkPhysicalDevice physicalDevice, VkDevice device, PFN_vkGetDeviceProcAddr gdpa) {
@@ -174,7 +197,7 @@ VKAPI_ATTR void VKAPI_CALL hkDestroyFence(VkDevice, VkFence, const VkAllocationC
 VKAPI_ATTR VkResult VKAPI_CALL hkCreateSemaphore(VkDevice, const VkSemaphoreCreateInfo*, const VkAllocationCallbacks*, VkSemaphore*);
 VKAPI_ATTR void VKAPI_CALL hkDestroySemaphore(VkDevice, VkSemaphore, const VkAllocationCallbacks*);
 
-PFN_vkVoidFunction Substitute(const char* name, PFN_vkVoidFunction real) {
+PFN_vkVoidFunction Substitute(const char* name, PFN_vkVoidFunction real, bool fromDevice = false) {
     if (!name || !real) { return real; }
 #define SUBSTITUTE(vkName, hookName, storage) \
     if (strcmp(name, #vkName) == 0) {          \
@@ -187,34 +210,37 @@ PFN_vkVoidFunction Substitute(const char* name, PFN_vkVoidFunction real) {
     SUBSTITUTE(vkCreateInstance, hkCreateInstance, g_realCreateInstance)
     SUBSTITUTE(vkDestroyInstance, hkDestroyInstance, g_realDestroyInstance)
     SUBSTITUTE(vkCreateDevice, hkCreateDevice, g_realCreateDevice)
-    SUBSTITUTE(vkDestroyDevice, hkDestroyDevice, g_realDestroyDevice)
     SUBSTITUTE(vkCreateWin32SurfaceKHR, hkCreateWin32SurfaceKHR, g_realCreateWin32SurfaceKHR)
     SUBSTITUTE(vkDestroySurfaceKHR, hkDestroySurfaceKHR, g_realDestroySurfaceKHR)
 #undef SUBSTITUTE
 #define DEVICE_SUBSTITUTE(vkName, hookName) \
-    if (strcmp(name, #vkName) == 0) return reinterpret_cast<PFN_vkVoidFunction>(&hookName)
-    DEVICE_SUBSTITUTE(vkGetDeviceQueue, hkGetDeviceQueue);
-    DEVICE_SUBSTITUTE(vkGetDeviceQueue2, hkGetDeviceQueue2);
-    DEVICE_SUBSTITUTE(vkCreateSwapchainKHR, hkCreateSwapchainKHR);
-    DEVICE_SUBSTITUTE(vkDestroySwapchainKHR, hkDestroySwapchainKHR);
-    DEVICE_SUBSTITUTE(vkGetSwapchainImagesKHR, hkGetSwapchainImagesKHR);
-    DEVICE_SUBSTITUTE(vkCreateImage, hkCreateImage);
-    DEVICE_SUBSTITUTE(vkDestroyImage, hkDestroyImage);
-    DEVICE_SUBSTITUTE(vkCreateImageView, hkCreateImageView);
-    DEVICE_SUBSTITUTE(vkDestroyImageView, hkDestroyImageView);
-    DEVICE_SUBSTITUTE(vkCreateCommandPool, hkCreateCommandPool);
-    DEVICE_SUBSTITUTE(vkDestroyCommandPool, hkDestroyCommandPool);
-    DEVICE_SUBSTITUTE(vkAllocateCommandBuffers, hkAllocateCommandBuffers);
-    DEVICE_SUBSTITUTE(vkFreeCommandBuffers, hkFreeCommandBuffers);
-    DEVICE_SUBSTITUTE(vkQueueSubmit, hkQueueSubmit);
-    DEVICE_SUBSTITUTE(vkQueueSubmit2, hkQueueSubmit2);
-    DEVICE_SUBSTITUTE(vkQueueSubmit2KHR, hkQueueSubmit2KHR);
-    DEVICE_SUBSTITUTE(vkQueuePresentKHR, hkQueuePresentKHR);
-    DEVICE_SUBSTITUTE(vkCmdBlitImage, hkCmdBlitImage);
-    DEVICE_SUBSTITUTE(vkCreateFence, hkCreateFence);
-    DEVICE_SUBSTITUTE(vkDestroyFence, hkDestroyFence);
-    DEVICE_SUBSTITUTE(vkCreateSemaphore, hkCreateSemaphore);
-    DEVICE_SUBSTITUTE(vkDestroySemaphore, hkDestroySemaphore);
+    if (strcmp(name, #vkName) == 0) {        \
+        if (!fromDevice) g_loaderFunction<&hookName>.store(reinterpret_cast<PFN_##vkName>(real), std::memory_order_release); \
+        return reinterpret_cast<PFN_vkVoidFunction>(&hookName); \
+    }
+    DEVICE_SUBSTITUTE(vkDestroyDevice, hkDestroyDevice)
+    DEVICE_SUBSTITUTE(vkGetDeviceQueue, hkGetDeviceQueue)
+    DEVICE_SUBSTITUTE(vkGetDeviceQueue2, hkGetDeviceQueue2)
+    DEVICE_SUBSTITUTE(vkCreateSwapchainKHR, hkCreateSwapchainKHR)
+    DEVICE_SUBSTITUTE(vkDestroySwapchainKHR, hkDestroySwapchainKHR)
+    DEVICE_SUBSTITUTE(vkGetSwapchainImagesKHR, hkGetSwapchainImagesKHR)
+    DEVICE_SUBSTITUTE(vkCreateImage, hkCreateImage)
+    DEVICE_SUBSTITUTE(vkDestroyImage, hkDestroyImage)
+    DEVICE_SUBSTITUTE(vkCreateImageView, hkCreateImageView)
+    DEVICE_SUBSTITUTE(vkDestroyImageView, hkDestroyImageView)
+    DEVICE_SUBSTITUTE(vkCreateCommandPool, hkCreateCommandPool)
+    DEVICE_SUBSTITUTE(vkDestroyCommandPool, hkDestroyCommandPool)
+    DEVICE_SUBSTITUTE(vkAllocateCommandBuffers, hkAllocateCommandBuffers)
+    DEVICE_SUBSTITUTE(vkFreeCommandBuffers, hkFreeCommandBuffers)
+    DEVICE_SUBSTITUTE(vkQueueSubmit, hkQueueSubmit)
+    DEVICE_SUBSTITUTE(vkQueueSubmit2, hkQueueSubmit2)
+    DEVICE_SUBSTITUTE(vkQueueSubmit2KHR, hkQueueSubmit2KHR)
+    DEVICE_SUBSTITUTE(vkQueuePresentKHR, hkQueuePresentKHR)
+    DEVICE_SUBSTITUTE(vkCmdBlitImage, hkCmdBlitImage)
+    DEVICE_SUBSTITUTE(vkCreateFence, hkCreateFence)
+    DEVICE_SUBSTITUTE(vkDestroyFence, hkDestroyFence)
+    DEVICE_SUBSTITUTE(vkCreateSemaphore, hkCreateSemaphore)
+    DEVICE_SUBSTITUTE(vkDestroySemaphore, hkDestroySemaphore)
 #undef DEVICE_SUBSTITUTE
     return real;
 }
@@ -222,15 +248,21 @@ PFN_vkVoidFunction Substitute(const char* name, PFN_vkVoidFunction real) {
 VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL hkGetInstanceProcAddr(VkInstance instance, const char* name) {
     const auto gipa = g_realGetInstanceProcAddr.load(std::memory_order_acquire);
     PFN_vkVoidFunction real = gipa ? gipa(instance, name) : nullptr;
+    if (instance) {
+        // An instance from before Toolscreen was loaded cannot be tracked, so leave its functions alone.
+        const auto snapshot = g_snapshot.load(std::memory_order_acquire);
+        if (std::find(snapshot->instances.begin(), snapshot->instances.end(), instance) == snapshot->instances.end()) return real;
+    }
     return Substitute(name, real);
 }
 
 VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL hkGetDeviceProcAddr(VkDevice device, const char* name) {
     PFN_vkGetDeviceProcAddr gdpa = g_realGetDeviceProcAddr.load(std::memory_order_acquire);
     auto snapshot = g_snapshot.load(std::memory_order_acquire);
-    if (const DeviceDispatch* d = FindDevice(snapshot, device); d && d->getDeviceProcAddr) { gdpa = d->getDeviceProcAddr; }
+    const DeviceDispatch* d = FindDevice(snapshot, device);
+    if (d && d->getDeviceProcAddr) { gdpa = d->getDeviceProcAddr; }
     PFN_vkVoidFunction real = gdpa ? gdpa(device, name) : nullptr;
-    return Substitute(name, real);
+    return d ? Substitute(name, real, true) : real;
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL hkCreateWin32SurfaceKHR(
@@ -276,6 +308,7 @@ VKAPI_ATTR VkResult VKAPI_CALL hkCreateInstance(const VkInstanceCreateInfo* info
     VkResult result = createInstance(info, allocator, instance);
     if (result == VK_SUCCESS && instance && *instance) {
         UpdateSnapshot([&](TrackingSnapshot& s) { AddInstance(s, *instance); });
+        g_instanceTracked.store(true, std::memory_order_release);
         if (gipa) {
             g_realCreateDevice.store(reinterpret_cast<PFN_vkCreateDevice>(gipa(*instance, "vkCreateDevice")), std::memory_order_release);
             g_realDestroyInstance.store(reinterpret_cast<PFN_vkDestroyInstance>(gipa(*instance, "vkDestroyInstance")), std::memory_order_release);
@@ -376,7 +409,6 @@ VKAPI_ATTR VkResult VKAPI_CALL hkCreateDevice(VkPhysicalDevice physicalDevice, c
         }
         DeviceDispatch nativeDispatch = BuildDeviceDispatch(
             physicalDevice, *device, nativeGdpa ? nativeGdpa : gdpa);
-        g_realDestroyDevice.store(LoadDevice<PFN_vkDestroyDevice>(gdpa, *device, "vkDestroyDevice"), std::memory_order_release);
         UpdateSnapshot([&](TrackingSnapshot& s) {
             s.devices[*device] = dispatch;
             s.nativeDevices[*device] = nativeDispatch;
@@ -392,6 +424,9 @@ VKAPI_ATTR VkResult VKAPI_CALL hkCreateDevice(VkPhysicalDevice physicalDevice, c
 }
 
 VKAPI_ATTR void VKAPI_CALL hkDestroyDevice(VkDevice device, const VkAllocationCallbacks* allocator) {
+    auto snapshot = g_snapshot.load(std::memory_order_acquire);
+    const DeviceDispatch* d = FindDevice(snapshot, device);
+    if (!d) return CallLoader<&hkDestroyDevice>("vkDestroyDevice", device, allocator);
     // Defer native renderer teardown to the lower layer when it owns this
     // device. OBS's untouched upper DestroyDevice path can then retire its
     // capture fences before composition images are destroyed. The lower
@@ -406,14 +441,11 @@ VKAPI_ATTR void VKAPI_CALL hkDestroyDevice(VkDevice device, const VkAllocationCa
             lowerLayerOwnsDevice = getLower(device) != nullptr;
         }
     }
-    auto snapshot = g_snapshot.load(std::memory_order_acquire);
-    const DeviceDispatch* d = FindDevice(snapshot, device);
     if (!lowerLayerOwnsDevice) {
-        if (d && d->deviceWaitIdle) d->deviceWaitIdle(device);
+        if (d->deviceWaitIdle) d->deviceWaitIdle(device);
         VulkanRenderer::OnDeviceDestroyed(device);
     }
-    PFN_vkDestroyDevice destroy = d ? LoadDevice<PFN_vkDestroyDevice>(d->getDeviceProcAddr, device, "vkDestroyDevice")
-                                    : g_realDestroyDevice.load(std::memory_order_acquire);
+    PFN_vkDestroyDevice destroy = LoadDevice<PFN_vkDestroyDevice>(d->getDeviceProcAddr, device, "vkDestroyDevice");
     if (destroy) destroy(device, allocator);
     UpdateSnapshot([&](TrackingSnapshot& s) {
         s.devices.erase(device);
@@ -437,7 +469,8 @@ VKAPI_ATTR void VKAPI_CALL hkDestroyDevice(VkDevice device, const VkAllocationCa
 VKAPI_ATTR void VKAPI_CALL hkGetDeviceQueue(VkDevice device, uint32_t family, uint32_t index, VkQueue* queue) {
     auto snapshot = g_snapshot.load(std::memory_order_acquire);
     const DeviceDispatch* d = FindDevice(snapshot, device);
-    if (d && d->getDeviceQueue) d->getDeviceQueue(device, family, index, queue);
+    if (!d) return CallLoader<&hkGetDeviceQueue>("vkGetDeviceQueue", device, family, index, queue);
+    if (d->getDeviceQueue) d->getDeviceQueue(device, family, index, queue);
     if (queue && *queue) {
         UpdateSnapshot([&](TrackingSnapshot& s) { s.queues[*queue] = { device, family, index }; });
     }
@@ -446,7 +479,8 @@ VKAPI_ATTR void VKAPI_CALL hkGetDeviceQueue(VkDevice device, uint32_t family, ui
 VKAPI_ATTR void VKAPI_CALL hkGetDeviceQueue2(VkDevice device, const VkDeviceQueueInfo2* info, VkQueue* queue) {
     auto snapshot = g_snapshot.load(std::memory_order_acquire);
     const DeviceDispatch* d = FindDevice(snapshot, device);
-    if (d && d->getDeviceQueue2) d->getDeviceQueue2(device, info, queue);
+    if (!d) return CallLoader<&hkGetDeviceQueue2>("vkGetDeviceQueue2", device, info, queue);
+    if (d->getDeviceQueue2) d->getDeviceQueue2(device, info, queue);
     if (info && queue && *queue) {
         UpdateSnapshot([&](TrackingSnapshot& s) { s.queues[*queue] = { device, info->queueFamilyIndex, info->queueIndex }; });
     }
@@ -456,7 +490,8 @@ VKAPI_ATTR VkResult VKAPI_CALL hkCreateSwapchainKHR(VkDevice device, const VkSwa
                                                      const VkAllocationCallbacks* allocator, VkSwapchainKHR* swapchain) {
     auto snapshot = g_snapshot.load(std::memory_order_acquire);
     const DeviceDispatch* d = FindDevice(snapshot, device);
-    if (!d || !d->createSwapchainKHR) return VK_ERROR_INITIALIZATION_FAILED;
+    if (!d) return CallLoader<&hkCreateSwapchainKHR>("vkCreateSwapchainKHR", device, info, allocator, swapchain);
+    if (!d->createSwapchainKHR) return VK_ERROR_INITIALIZATION_FAILED;
     VkSwapchainCreateInfoKHR adjustedInfo{};
     const VkSwapchainCreateInfoKHR* createInfo = info;
     if (info) {
@@ -514,10 +549,11 @@ VKAPI_ATTR void VKAPI_CALL hkDestroySwapchainKHR(VkDevice device, VkSwapchainKHR
                                                   const VkAllocationCallbacks* allocator) {
     auto snapshot = g_snapshot.load(std::memory_order_acquire);
     const DeviceDispatch* d = FindDevice(snapshot, device);
+    if (!d) return CallLoader<&hkDestroySwapchainKHR>("vkDestroySwapchainKHR", device, swapchain, allocator);
     if (const auto it = snapshot->swapchains.find(swapchain); it != snapshot->swapchains.end()) {
         VulkanRenderer::OnSwapchainDestroyed(device, swapchain, it->second.images);
     }
-    if (d && d->destroySwapchainKHR) d->destroySwapchainKHR(device, swapchain, allocator);
+    if (d->destroySwapchainKHR) d->destroySwapchainKHR(device, swapchain, allocator);
     UpdateSnapshot([&](TrackingSnapshot& s) {
         s.swapchains.erase(swapchain);
         std::erase_if(s.images, [&](const auto& item) { return item.second.swapchain == swapchain; });
@@ -528,7 +564,8 @@ VKAPI_ATTR VkResult VKAPI_CALL hkGetSwapchainImagesKHR(VkDevice device, VkSwapch
                                                        VkImage* images) {
     auto snapshot = g_snapshot.load(std::memory_order_acquire);
     const DeviceDispatch* d = FindDevice(snapshot, device);
-    if (!d || !d->getSwapchainImagesKHR) return VK_ERROR_INITIALIZATION_FAILED;
+    if (!d) return CallLoader<&hkGetSwapchainImagesKHR>("vkGetSwapchainImagesKHR", device, swapchain, count, images);
+    if (!d->getSwapchainImagesKHR) return VK_ERROR_INITIALIZATION_FAILED;
     VkResult result = d->getSwapchainImagesKHR(device, swapchain, count, images);
     if ((result == VK_SUCCESS || result == VK_INCOMPLETE) && count && images) {
         const uint32_t imageCount = *count;
@@ -556,7 +593,8 @@ VKAPI_ATTR VkResult VKAPI_CALL hkCreateImage(VkDevice device, const VkImageCreat
                                               const VkAllocationCallbacks* allocator, VkImage* image) {
     auto snapshot = g_snapshot.load(std::memory_order_acquire);
     const DeviceDispatch* d = FindDevice(snapshot, device);
-    if (!d || !d->createImage) return VK_ERROR_INITIALIZATION_FAILED;
+    if (!d) return CallLoader<&hkCreateImage>("vkCreateImage", device, info, allocator, image);
+    if (!d->createImage) return VK_ERROR_INITIALIZATION_FAILED;
     VkResult result = d->createImage(device, info, allocator, image);
     if (result == VK_SUCCESS && info && image && *image) {
         ImageMetadata metadata{};
@@ -575,8 +613,9 @@ VKAPI_ATTR VkResult VKAPI_CALL hkCreateImage(VkDevice device, const VkImageCreat
 VKAPI_ATTR void VKAPI_CALL hkDestroyImage(VkDevice device, VkImage image, const VkAllocationCallbacks* allocator) {
     auto snapshot = g_snapshot.load(std::memory_order_acquire);
     const DeviceDispatch* d = FindDevice(snapshot, device);
+    if (!d) return CallLoader<&hkDestroyImage>("vkDestroyImage", device, image, allocator);
     VulkanRenderer::OnImageDestroyed(device, image);
-    if (d && d->destroyImage) d->destroyImage(device, image, allocator);
+    if (d->destroyImage) d->destroyImage(device, image, allocator);
     UpdateSnapshot([&](TrackingSnapshot& s) { s.images.erase(image); });
 }
 
@@ -584,21 +623,24 @@ VKAPI_ATTR VkResult VKAPI_CALL hkCreateImageView(VkDevice device, const VkImageV
                                                  const VkAllocationCallbacks* allocator, VkImageView* view) {
     auto snapshot = g_snapshot.load(std::memory_order_acquire);
     const DeviceDispatch* d = FindDevice(snapshot, device);
-    if (!d || !d->createImageView) return VK_ERROR_INITIALIZATION_FAILED;
+    if (!d) return CallLoader<&hkCreateImageView>("vkCreateImageView", device, info, allocator, view);
+    if (!d->createImageView) return VK_ERROR_INITIALIZATION_FAILED;
     return d->createImageView(device, info, allocator, view);
 }
 
 VKAPI_ATTR void VKAPI_CALL hkDestroyImageView(VkDevice device, VkImageView view, const VkAllocationCallbacks* allocator) {
     auto snapshot = g_snapshot.load(std::memory_order_acquire);
     const DeviceDispatch* d = FindDevice(snapshot, device);
-    if (d && d->destroyImageView) d->destroyImageView(device, view, allocator);
+    if (!d) return CallLoader<&hkDestroyImageView>("vkDestroyImageView", device, view, allocator);
+    if (d->destroyImageView) d->destroyImageView(device, view, allocator);
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL hkCreateCommandPool(VkDevice device, const VkCommandPoolCreateInfo* info,
                                                     const VkAllocationCallbacks* allocator, VkCommandPool* pool) {
     auto snapshot = g_snapshot.load(std::memory_order_acquire);
     const DeviceDispatch* d = FindDevice(snapshot, device);
-    if (!d || !d->createCommandPool) return VK_ERROR_INITIALIZATION_FAILED;
+    if (!d) return CallLoader<&hkCreateCommandPool>("vkCreateCommandPool", device, info, allocator, pool);
+    if (!d->createCommandPool) return VK_ERROR_INITIALIZATION_FAILED;
     VkResult result = d->createCommandPool(device, info, allocator, pool);
     if (result == VK_SUCCESS && pool && *pool) {
         UpdateSnapshot([&](TrackingSnapshot& s) {
@@ -613,7 +655,8 @@ VKAPI_ATTR VkResult VKAPI_CALL hkCreateCommandPool(VkDevice device, const VkComm
 VKAPI_ATTR void VKAPI_CALL hkDestroyCommandPool(VkDevice device, VkCommandPool pool, const VkAllocationCallbacks* allocator) {
     auto snapshot = g_snapshot.load(std::memory_order_acquire);
     const DeviceDispatch* d = FindDevice(snapshot, device);
-    if (d && d->destroyCommandPool) d->destroyCommandPool(device, pool, allocator);
+    if (!d) return CallLoader<&hkDestroyCommandPool>("vkDestroyCommandPool", device, pool, allocator);
+    if (d->destroyCommandPool) d->destroyCommandPool(device, pool, allocator);
     UpdateSnapshot([&](TrackingSnapshot& s) {
         s.commandPools.erase(pool);
         s.commandPoolFamilies.erase(pool);
@@ -626,7 +669,8 @@ VKAPI_ATTR VkResult VKAPI_CALL hkAllocateCommandBuffers(VkDevice device, const V
                                                         VkCommandBuffer* buffers) {
     auto snapshot = g_snapshot.load(std::memory_order_acquire);
     const DeviceDispatch* d = FindDevice(snapshot, device);
-    if (!d || !d->allocateCommandBuffers) return VK_ERROR_INITIALIZATION_FAILED;
+    if (!d) return CallLoader<&hkAllocateCommandBuffers>("vkAllocateCommandBuffers", device, info, buffers);
+    if (!d->allocateCommandBuffers) return VK_ERROR_INITIALIZATION_FAILED;
     VkResult result = d->allocateCommandBuffers(device, info, buffers);
     if (result == VK_SUCCESS && info && buffers) {
         UpdateSnapshot([&](TrackingSnapshot& s) {
@@ -647,7 +691,8 @@ VKAPI_ATTR void VKAPI_CALL hkFreeCommandBuffers(VkDevice device, VkCommandPool p
                                                  const VkCommandBuffer* buffers) {
     auto snapshot = g_snapshot.load(std::memory_order_acquire);
     const DeviceDispatch* d = FindDevice(snapshot, device);
-    if (d && d->freeCommandBuffers) d->freeCommandBuffers(device, pool, count, buffers);
+    if (!d) return CallLoader<&hkFreeCommandBuffers>("vkFreeCommandBuffers", device, pool, count, buffers);
+    if (d->freeCommandBuffers) d->freeCommandBuffers(device, pool, count, buffers);
     if (buffers) {
         UpdateSnapshot([&](TrackingSnapshot& s) {
             for (uint32_t i = 0; i < count; ++i) {
@@ -684,9 +729,9 @@ std::vector<VkCommandBuffer> CollectSubmittedCommandBuffers(uint32_t submitCount
 VKAPI_ATTR VkResult VKAPI_CALL hkQueueSubmit(VkQueue queue, uint32_t submitCount, const VkSubmitInfo* submits, VkFence fence) {
     auto snapshot = g_snapshot.load(std::memory_order_acquire);
     auto queueIt = snapshot->queues.find(queue);
-    if (queueIt == snapshot->queues.end()) return VK_ERROR_INITIALIZATION_FAILED;
-    const DeviceDispatch* d = FindDevice(snapshot, queueIt->second.device);
-    if (!d || !d->queueSubmit) return VK_ERROR_INITIALIZATION_FAILED;
+    const DeviceDispatch* d = queueIt == snapshot->queues.end() ? nullptr : FindDevice(snapshot, queueIt->second.device);
+    if (!d) return CallLoader<&hkQueueSubmit>("vkQueueSubmit", queue, submitCount, submits, fence);
+    if (!d->queueSubmit) return VK_ERROR_INITIALIZATION_FAILED;
     VkResult result = d->queueSubmit(queue, submitCount, submits, fence);
     if (result == VK_SUCCESS && RendererHooksReady()) {
         auto buffers = CollectSubmittedCommandBuffers(submitCount, submits);
@@ -698,9 +743,9 @@ VKAPI_ATTR VkResult VKAPI_CALL hkQueueSubmit(VkQueue queue, uint32_t submitCount
 VKAPI_ATTR VkResult VKAPI_CALL hkQueueSubmit2(VkQueue queue, uint32_t submitCount, const VkSubmitInfo2* submits, VkFence fence) {
     auto snapshot = g_snapshot.load(std::memory_order_acquire);
     auto queueIt = snapshot->queues.find(queue);
-    if (queueIt == snapshot->queues.end()) return VK_ERROR_INITIALIZATION_FAILED;
-    const DeviceDispatch* d = FindDevice(snapshot, queueIt->second.device);
-    PFN_vkQueueSubmit2 submit = d ? d->queueSubmit2 : nullptr;
+    const DeviceDispatch* d = queueIt == snapshot->queues.end() ? nullptr : FindDevice(snapshot, queueIt->second.device);
+    if (!d) return CallLoader<&hkQueueSubmit2>("vkQueueSubmit2", queue, submitCount, submits, fence);
+    PFN_vkQueueSubmit2 submit = d->queueSubmit2;
     if (!submit) return VK_ERROR_EXTENSION_NOT_PRESENT;
     VkResult result = submit(queue, submitCount, submits, fence);
     if (result == VK_SUCCESS && RendererHooksReady()) {
@@ -713,9 +758,9 @@ VKAPI_ATTR VkResult VKAPI_CALL hkQueueSubmit2(VkQueue queue, uint32_t submitCoun
 VKAPI_ATTR VkResult VKAPI_CALL hkQueueSubmit2KHR(VkQueue queue, uint32_t submitCount, const VkSubmitInfo2* submits, VkFence fence) {
     auto snapshot = g_snapshot.load(std::memory_order_acquire);
     auto queueIt = snapshot->queues.find(queue);
-    if (queueIt == snapshot->queues.end()) return VK_ERROR_INITIALIZATION_FAILED;
-    const DeviceDispatch* d = FindDevice(snapshot, queueIt->second.device);
-    PFN_vkQueueSubmit2KHR submit = d ? d->queueSubmit2KHR : nullptr;
+    const DeviceDispatch* d = queueIt == snapshot->queues.end() ? nullptr : FindDevice(snapshot, queueIt->second.device);
+    if (!d) return CallLoader<&hkQueueSubmit2KHR>("vkQueueSubmit2KHR", queue, submitCount, submits, fence);
+    PFN_vkQueueSubmit2KHR submit = d->queueSubmit2KHR;
     if (!submit) return VK_ERROR_EXTENSION_NOT_PRESENT;
     VkResult result = submit(queue, submitCount, submits, fence);
     if (result == VK_SUCCESS && RendererHooksReady()) {
@@ -728,9 +773,9 @@ VKAPI_ATTR VkResult VKAPI_CALL hkQueueSubmit2KHR(VkQueue queue, uint32_t submitC
 VKAPI_ATTR VkResult VKAPI_CALL hkQueuePresentKHR(VkQueue queue, const VkPresentInfoKHR* presentInfo) {
     auto snapshot = g_snapshot.load(std::memory_order_acquire);
     auto queueIt = snapshot->queues.find(queue);
-    if (queueIt == snapshot->queues.end()) return VK_ERROR_INITIALIZATION_FAILED;
-    const DeviceDispatch* d = FindDevice(snapshot, queueIt->second.device);
-    if (!d || !d->queuePresentKHR) return VK_ERROR_EXTENSION_NOT_PRESENT;
+    const DeviceDispatch* d = queueIt == snapshot->queues.end() ? nullptr : FindDevice(snapshot, queueIt->second.device);
+    if (!d) return CallLoader<&hkQueuePresentKHR>("vkQueuePresentKHR", queue, presentInfo);
+    if (!d->queuePresentKHR) return VK_ERROR_EXTENSION_NOT_PRESENT;
     if (!RendererHooksReady()) return d->queuePresentKHR(queue, presentInfo);
     GameTest::OnRenderThreadFrame();
 
@@ -778,15 +823,8 @@ VKAPI_ATTR void VKAPI_CALL hkCmdBlitImage(VkCommandBuffer commandBuffer, VkImage
         // (for example, before the redirect layer was attached). Never drop a
         // recording call just because tracking is incomplete; the loader's
         // instance entry point is still a valid pass-through trampoline.
-        if (const auto gipa = g_realGetInstanceProcAddr.load(std::memory_order_acquire); gipa && snapshot->instance) {
-            auto fallback = reinterpret_cast<PFN_vkCmdBlitImage>(
-                gipa(snapshot->instance, "vkCmdBlitImage"));
-            if (fallback) {
-                fallback(commandBuffer, source, sourceLayout, destination,
-                         destinationLayout, regionCount, regions, filter);
-            }
-        }
-        return;
+        return CallLoader<&hkCmdBlitImage>("vkCmdBlitImage", commandBuffer, source, sourceLayout, destination, destinationLayout,
+                                           regionCount, regions, filter);
     }
     if (!RendererHooksReady()) {
         dispatch->cmdBlitImage(commandBuffer, source, sourceLayout, destination, destinationLayout, regionCount, regions, filter);
@@ -869,13 +907,15 @@ VKAPI_ATTR VkResult VKAPI_CALL hkCreate##Kind(VkDevice device, const Vk##Kind##C
                                                const VkAllocationCallbacks* allocator, Vk##Kind* value) { \
     auto snapshot = g_snapshot.load(std::memory_order_acquire); \
     const DeviceDispatch* d = FindDevice(snapshot, device); \
-    if (!d || !d->field) return VK_ERROR_INITIALIZATION_FAILED; \
+    if (!d) return CallLoader<&hkCreate##Kind>("vkCreate" #Kind, device, info, allocator, value); \
+    if (!d->field) return VK_ERROR_INITIALIZATION_FAILED; \
     return d->field(device, info, allocator, value); \
 } \
 VKAPI_ATTR void VKAPI_CALL hkDestroy##Kind(VkDevice device, Vk##Kind value, const VkAllocationCallbacks* allocator) { \
     auto snapshot = g_snapshot.load(std::memory_order_acquire); \
     const DeviceDispatch* d = FindDevice(snapshot, device); \
-    if (d && d->destroy##Kind) d->destroy##Kind(device, value, allocator); \
+    if (!d) return CallLoader<&hkDestroy##Kind>("vkDestroy" #Kind, device, value, allocator); \
+    if (d->destroy##Kind) d->destroy##Kind(device, value, allocator); \
 }
 DEFINE_SYNC_CREATE(fence, Fence, createFence)
 DEFINE_SYNC_CREATE(semaphore, Semaphore, createSemaphore)
@@ -899,11 +939,55 @@ std::shared_ptr<const TrackingSnapshot> GetSnapshot() {
     return g_snapshot.load(std::memory_order_acquire);
 }
 
-bool InstallIfAvailable() {
-    // LWJGL installation completes lazily when it asks Windows for
-    // vkGetInstanceProcAddr. Avoid modifying exports in a DLL that has only
-    // just returned from LoadLibrary.
-    return g_installed.load(std::memory_order_acquire);
+bool HookLoadedVulkanLoader() {
+    // Normally the loader is not here yet, and LWJGL's lookup of vkGetInstanceProcAddr is answered with a hook. If it is
+    // already loaded, LWJGL may keep the real addresses, so hook the functions behind them instead. The loader stays loaded
+    // from then on because a reload would drop the hooks.
+    HMODULE loader = nullptr;
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_PIN, L"vulkan-1.dll", &loader) || !loader) return false;
+    g_loaderCameFirst.store(true, std::memory_order_release);
+
+    // A second Toolscreen copy in the game answers lookups through the normal GetProcAddress with its own functions.
+    auto getProcAddress = reinterpret_cast<decltype(&GetProcAddress)>(GetProcAddress(GetModuleHandleW(L"kernelbase.dll"), "GetProcAddress"));
+    if (!getProcAddress) getProcAddress = &GetProcAddress;
+
+    // MinHook writes the trampolines into these pointers while the other threads are stopped.
+    static_assert(sizeof(g_realGetInstanceProcAddr) == sizeof(void*) && sizeof(g_realCreateInstance) == sizeof(void*));
+    MH_STATUS status = MH_CreateHookEx(kExportHookIdent, reinterpret_cast<void*>(getProcAddress(loader, "vkGetInstanceProcAddr")),
+                                       reinterpret_cast<void*>(&hkGetInstanceProcAddr), reinterpret_cast<void**>(&g_realGetInstanceProcAddr));
+    if (status == MH_OK) {
+        status = MH_CreateHookEx(kExportHookIdent, reinterpret_cast<void*>(getProcAddress(loader, "vkCreateInstance")),
+                                 reinterpret_cast<void*>(&hkCreateInstance), reinterpret_cast<void**>(&g_realCreateInstance));
+    }
+    if (status == MH_OK) status = MH_EnableHookEx(kExportHookIdent, MH_ALL_HOOKS);
+    if (status != MH_OK) {
+        MH_RemoveHookEx(kExportHookIdent, MH_ALL_HOOKS);
+        g_realGetInstanceProcAddr.store(nullptr, std::memory_order_release);
+        g_realCreateInstance.store(nullptr, std::memory_order_release);
+        Log(std::string("[VULKAN] WARNING: vulkan-1.dll was loaded before Toolscreen and could not be hooked (") + MH_StatusToString(status) +
+            "). If the game has already looked up its Vulkan functions, Toolscreen will not work with Vulkan in this session.");
+        return false;
+    }
+    g_exportsHooked.store(true, std::memory_order_release);
+    Log("[VULKAN] vulkan-1.dll was loaded before Toolscreen; hooked its functions. Vulkan instances created from now on are tracked.");
+    return true;
+}
+
+bool WarnIfGameVulkanWasMissed(bool gameWindowUsesVulkan, std::chrono::steady_clock::time_point now) {
+    // Only used by the thread that waits for the game window.
+    static std::chrono::steady_clock::time_point firstSeen{};
+    static bool warned = false;
+    if (!gameWindowUsesVulkan || g_instanceTracked.load(std::memory_order_acquire) || GetRenderBackend() != RenderBackend::Unknown ||
+        !GetModuleHandleW(L"vulkan-1.dll")) {
+        firstSeen = {};
+        return false;
+    }
+    if (firstSeen == std::chrono::steady_clock::time_point{}) firstSeen = now;
+    if (warned || now - firstSeen < std::chrono::seconds(10)) return false;
+    warned = true;
+    Log("[VULKAN] WARNING: Toolscreen was loaded after the game had started Vulkan. It cannot draw or react to hotkeys in this "
+        "session. Restart the game.");
+    return true;
 }
 
 bool EnableProcessLocalObsRedirectLayer(HMODULE toolscreenModule) {
@@ -1081,11 +1165,16 @@ FARPROC InterceptLoaderGetProcAddress(HMODULE module, LPCSTR name, FARPROC realF
         return realFunction;
     }
 
+    // The hooks are in the functions themselves. Every lookup must return the same address because Minecraft 26.x compares
+    // the ones that LWJGL and SDL got.
+    if (g_exportsHooked.load(std::memory_order_acquire)) return realFunction;
+
     PFN_vkVoidFunction real = reinterpret_cast<PFN_vkVoidFunction>(realFunction);
     if (strcmp(name, "vkGetInstanceProcAddr") == 0) {
         g_realGetInstanceProcAddr.store(reinterpret_cast<PFN_vkGetInstanceProcAddr>(realFunction), std::memory_order_release);
-        g_installed.store(true, std::memory_order_release);
-        Log("[VULKAN] LWJGL requested vkGetInstanceProcAddr; proc-address interception is active.");
+        if (!g_loaderCameFirst.load(std::memory_order_acquire)) {
+            Log("[VULKAN] LWJGL requested vkGetInstanceProcAddr; proc-address interception is active.");
+        }
     }
     return reinterpret_cast<FARPROC>(Substitute(name, real));
 }
@@ -1110,8 +1199,8 @@ PFN_vkVoidFunction LoadRealFunction(const char* name, void* userData) {
 }
 
 void Shutdown() {
+    if (g_exportsHooked.exchange(false, std::memory_order_acq_rel)) MH_RemoveHookEx(kExportHookIdent, MH_ALL_HOOKS);
     VulkanRenderer::Shutdown();
-    g_installed.store(false, std::memory_order_release);
 }
 
 } // namespace VulkanHooks

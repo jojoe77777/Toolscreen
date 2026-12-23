@@ -512,6 +512,9 @@ void ApplyPendingInitialInputState(HWND hwnd) {
     Log("Applied deferred input state: the game window reached the foreground without a focus message.");
 }
 
+static std::mutex g_hookNamesMutex;
+static std::map<void*, std::string> g_hookNames;
+
 template <typename T> bool CreateHookOrDie(LPVOID pTarget, LPVOID pDetour, T** ppOriginal, const char* hookName) {
     if (pTarget == NULL) {
         std::string warnMsg = std::string("WARNING: ") + hookName + " function not found (NULL pointer)";
@@ -524,6 +527,59 @@ template <typename T> bool CreateHookOrDie(LPVOID pTarget, LPVOID pDetour, T** p
         return false;
     }
     LogCategory("init", "Created hook for " + std::string(hookName));
+    std::lock_guard<std::mutex> lock(g_hookNamesMutex);
+    g_hookNames[pTarget] = hookName;
+    return true;
+}
+
+static std::mutex g_enableHooksMutex;
+static std::vector<std::pair<void*, HRESULT>> g_failedHooks; // Written by MinHook during MH_EnableHook(MH_ALL_HOOKS).
+static std::set<void*> g_reportedHooks;
+std::atomic<size_t> g_failedHookCount{ 0 };
+
+static void WINAPI RecordFailedHook(LPVOID target, HRESULT result) { g_failedHooks.emplace_back(target, result); }
+
+// By default one function that cannot be hooked makes MinHook drop all the others too.
+void KeepHooksIndependent() { MH_SetBulkOperationMode(TRUE, &RecordFailedHook); }
+
+// Enables all created hooks and logs each one that failed, once. A hook that failed still calls the real function, so the
+// others can work without it. Returns false when MinHook could not enable any.
+bool EnableCreatedHooks() {
+    std::vector<std::pair<void*, HRESULT>> newFailures;
+    std::vector<void*> recovered;
+    MH_STATUS status = MH_OK;
+    {
+        std::lock_guard<std::mutex> lock(g_enableHooksMutex);
+        g_failedHooks.clear();
+        status = MH_EnableHook(MH_ALL_HOOKS);
+        if (status == MH_OK || status == MH_ERROR_PARTIAL_FAILURE) {
+            std::set<void*> failed;
+            for (const auto& failure : g_failedHooks) {
+                failed.insert(failure.first);
+                if (!g_reportedHooks.contains(failure.first)) { newFailures.push_back(failure); }
+            }
+            std::set_difference(g_reportedHooks.begin(), g_reportedHooks.end(), failed.begin(), failed.end(), std::back_inserter(recovered));
+            g_failedHookCount = failed.size();
+            g_reportedHooks = std::move(failed);
+        }
+    }
+    // Not under the lock: describing an address can load a DLL, which can end up here again.
+    if (status != MH_OK && status != MH_ERROR_PARTIAL_FAILURE) {
+        Log("ERROR: Could not enable the hooks (" + std::string(MH_StatusToString(status)) + ").");
+        return false;
+    }
+    const auto nameOf = [](void* target) {
+        std::lock_guard<std::mutex> lock(g_hookNamesMutex);
+        const auto it = g_hookNames.find(target);
+        return it != g_hookNames.end() ? it->second : std::string("a function");
+    };
+    for (const auto& [target, result] : newFailures) {
+        std::ostringstream reason;
+        reason << "0x" << std::hex << static_cast<unsigned long>(result);
+        Log("ERROR: Could not hook " + nameOf(target) + " at " + HookChain::DescribeAddressWithOwner(target) + " (" + reason.str() +
+            "). The other hooks stay active.");
+    }
+    for (void* target : recovered) { Log("Hooked " + nameOf(target) + " after an earlier failure."); }
     return true;
 }
 
@@ -2800,14 +2856,10 @@ static bool TryInstallGlfwHooks(HMODULE glfw) {
     g_glfwGetWindowAttribProc.store(reinterpret_cast<GLFWGETWINDOWATTRIBPROC>(GetProcAddress(glfw, "glfwGetWindowAttrib")),
                                     std::memory_order_release);
     CreateHookOrDie(GetProcAddress(glfw, "glfwDestroyWindow"), &hkglfwDestroyWindow, &oglfwDestroyWindow, "glfwDestroyWindow");
-    if (g_minHookEnabled.load(std::memory_order_acquire) && MH_EnableHook(createWindow) != MH_OK) {
-        Log("ERROR: Failed to enable late glfwCreateWindow hook.");
-        return false;
-    }
-    // MH_EnableHook(MH_ALL_HOOKS) will enable these during initial startup.
-    // Once startup completed, enable the remaining per-function hooks too.
+    // InstallGameWindowHooks enables these during initial startup.
+    // Once startup completed, enable them here.
     if (g_minHookEnabled.load(std::memory_order_acquire)) {
-        MH_EnableHook(MH_ALL_HOOKS);
+        EnableCreatedHooks();
     }
     g_glfwHooksInstalled.store(true, std::memory_order_release);
     LogCategory("init", "[WINDOW] Installed GLFW create-window readiness hook.");
@@ -3328,7 +3380,7 @@ static bool TryInstallSdlHooks(HMODULE sdl) {
     CreateHookOrDie(GetProcAddress(sdl, "SDL_SetWindowSize"), &hkSdlSetWindowSize, &oSdlSetWindowSize, "SDL_SetWindowSize");
 
     if (g_minHookEnabled.load(std::memory_order_acquire)) {
-        MH_EnableHook(MH_ALL_HOOKS);
+        EnableCreatedHooks();
     }
     InstallSdlGuiInputFilter(sdl);
     g_sdlHooksInstalled.store(true, std::memory_order_release);
@@ -4892,12 +4944,83 @@ FARPROC WINAPI hkGetProcAddress(HMODULE module, LPCSTR name) {
 
 static constexpr auto kGameWindowHookDelay = std::chrono::seconds(2);
 
+// Runs one part of the startup. An exception that leaves DllMain or a thread ends the game.
+template <typename Step> static void RunStartupStep(const char* name, Step&& step) {
+    const auto report = [name](const char* reason) {
+        const std::string message = std::string("[STARTUP] ERROR: ") + name + " failed: " + SanitizePathForDisplay(std::string(reason));
+        Log(message);
+        FlushLogsBestEffort(500);
+        if (!logFile.is_open()) { OutputDebugStringA(("Toolscreen: " + message + "\n").c_str()); }
+    };
+    try {
+        step();
+    } catch (const std::exception& e) {
+        try { report(e.what()); } catch (...) {}
+    } catch (...) {
+        try { report("unknown error"); } catch (...) {}
+    }
+}
+
+static void LoadConfigAndTexts() {
+    RunStartupStep("Loading the config", [] { LoadConfig(); });
+    RunStartupStep("Loading the texts", [] {
+        LoadLangs();
+        LogCategory("init", "Languages list loaded.");
+
+        if (LoadTranslationOrEnglish(g_config.lang)) {
+            LogCategory("init", "Loaded translations for language: " + g_config.lang);
+        }
+    });
+}
+
+static void StartConfigThreads() {
+    RunStartupStep("Starting the overlay threads", [] {
+        if (g_config.ninjabrainOverlay.enabled) {
+            StartNinjabrainClient();
+        }
+
+        StartWindowCaptureThread();
+        StartBrowserOverlayThread();
+    });
+}
+
+// Set by DllMain when another program kept the config from being read. The game cannot load a DLL or start a thread
+// while DllMain waits, so the hook thread loads the config instead. No game-window hook, and so nothing that uses the
+// config, exists before that. g_configLoadFailed is set meanwhile, which keeps the defaults from being saved.
+static std::string g_heldConfigFile;
+
+static bool HoldConfigLoadIfNeeded() {
+    constexpr ULONGLONG kMaxWaitMs = 100;
+    const ULONGLONG start = GetTickCount64();
+    RunStartupStep("Checking the config files", [] { g_heldConfigFile = FindHeldConfigFile(); });
+    while (!g_heldConfigFile.empty() && GetTickCount64() - start < kMaxWaitMs) {
+        Sleep(5);
+        RunStartupStep("Checking the config files", [] { g_heldConfigFile = FindHeldConfigFile(); });
+    }
+    if (g_heldConfigFile.empty()) return false;
+    Log("[STARTUP] Another program is using " + g_heldConfigFile + ", or it cannot be read. The config loads once it can be read.");
+    g_configLoadFailed = true;
+    return true;
+}
+
+// The last attempt, right before the hooks are installed, waits as long as LoadConfig does and then shows its error.
+static void LoadHeldConfig(bool lastAttempt) {
+    if (g_heldConfigFile.empty() || (!lastAttempt && !FindHeldConfigFile().empty())) return;
+    g_heldConfigFile.clear();
+    g_configLoadFailed = false;
+    LoadConfigAndTexts();
+    StartConfigThreads();
+}
+
 // Blocks until one game window has existed continuously for
 // kGameWindowHookDelay. A window that disappears early (such as a bootstrap
 // window) restarts the wait. Returns the window, or NULL on shutdown.
 static HWND WaitForStableGameWindow() {
     HWND tracked = NULL;
-    auto firstSeen = std::chrono::steady_clock::now();
+    const auto waitStart = std::chrono::steady_clock::now();
+    auto firstSeen = waitStart;
+    int windowsLogged = 0;
+    bool warned = false;
     while (!g_stopHookCompat.load(std::memory_order_acquire) && !g_isShuttingDown.load(std::memory_order_acquire)) {
         const bool trackedAlive = tracked && IsWindow(tracked);
         if (!trackedAlive || !IsWindowVisible(tracked)) {
@@ -4906,9 +5029,18 @@ static HWND WaitForStableGameWindow() {
             if (candidate != tracked && (!trackedAlive || (candidate && IsWindowVisible(candidate)))) {
                 tracked = candidate;
                 firstSeen = std::chrono::steady_clock::now();
-                if (tracked) LogCategory("init", "[WINDOW] Game window found; waiting 2s before installing hooks.");
+                if (tracked && windowsLogged++ < 5) {
+                    wchar_t className[64]{};
+                    GetClassNameW(tracked, className, 64);
+                    Log("[STARTUP] Game window found (class " + WideToUtf8(className) + "); waiting 2s before installing hooks.");
+                }
             }
         }
+        if (!tracked && !warned && std::chrono::steady_clock::now() - waitStart >= std::chrono::seconds(60)) {
+            warned = true;
+            Log("[STARTUP] WARNING: No game window after 60s. The overlay starts when one opens.");
+        }
+        LoadHeldConfig(false);
         if (tracked && std::chrono::steady_clock::now() - firstSeen >= kGameWindowHookDelay) {
             return tracked;
         }
@@ -4990,9 +5122,9 @@ static void InstallGameWindowHooks(HWND gameWindow) {
                     "WARNING: glBlitFramebuffer not found in opengl32.dll - will attempt to hook via WGL/GLEW after context init");
     }
 
-    if (MH_EnableHook(MH_ALL_HOOKS) != MH_OK) {
-        Log("ERROR: MH_EnableHook(MH_ALL_HOOKS) failed!");
-        return;
+    for (int attempt = 0; !EnableCreatedHooks(); ++attempt) {
+        if (attempt == 3) return;
+        std::this_thread::sleep_for(std::chrono::milliseconds(250));
     }
     g_minHookEnabled.store(true, std::memory_order_release);
     // Close the GetModuleHandle/LoadLibrary-hook handoff: GLFW may have
@@ -5007,7 +5139,43 @@ static void InstallGameWindowHooks(HWND gameWindow) {
     }
 
     g_gameWindowHooksReady.store(true, std::memory_order_release);
-    LogCategory("init", "Game-window hooks enabled.");
+    const size_t failedHooks = g_failedHookCount;
+    Log("[STARTUP] Game-window hooks enabled" + (failedHooks ? ", " + std::to_string(failedHooks) + " failed." : std::string(".")));
+}
+
+static void HookThreadMain() {
+    const HWND gameWindow = WaitForStableGameWindow();
+    if (!gameWindow) return;
+    LoadHeldConfig(true);
+    InstallGameWindowHooks(gameWindow);
+    GameTest::StartRunner(gameWindow);
+    std::this_thread::sleep_for(std::chrono::milliseconds(500));
+    int hookRetriesLeft = 5;
+    while (!g_stopHookCompat.load(std::memory_order_acquire) && !g_isShuttingDown.load(std::memory_order_acquire)) {
+        // Another program may have been changing the same function at that moment.
+        if (g_failedHookCount > 0 && hookRetriesLeft-- > 0) { EnableCreatedHooks(); }
+        HookChain::RefreshAllThirdPartyHookChains();
+        VulkanHooks::WarnIfGameVulkanWasMissed(IsTrackedGlfwNoApiWindow() || IsTrackedSdlNoApiWindow(),
+                                               std::chrono::steady_clock::now());
+        LwjglThreadGuard::Restore();
+
+        for (int i = 0; i < 20; i++) {
+            if (g_stopHookCompat.load(std::memory_order_acquire) || g_isShuttingDown.load(std::memory_order_acquire)) break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
+    }
+}
+
+static uint64_t FileTimeNow() {
+    FILETIME now{};
+    GetSystemTimePreciseAsFileTime(&now);
+    return (static_cast<uint64_t>(now.dwHighDateTime) << 32) | now.dwLowDateTime;
+}
+
+static uint64_t ProcessStartFileTime() {
+    FILETIME start{}, exit{}, kernel{}, user{};
+    GetProcessTimes(GetCurrentProcess(), &start, &exit, &kernel, &user);
+    return (static_cast<uint64_t>(start.dwHighDateTime) << 32) | start.dwLowDateTime;
 }
 
 // Programs started from the game inherit the Vulkan layer variables, so the Vulkan loader loads this DLL into them too.
@@ -5018,7 +5186,126 @@ bool ShouldStayInertInProcess(const std::wstring& layerHostPid, DWORD ownPid, co
 
 static bool g_inertInThisProcess = false;
 
-BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserved) {
+// Tells a second copy that this one checks for other copies. Versions without this export start in any case.
+extern "C" __declspec(dllexport) void ToolscreenAllowsOneCopyPerProcess() {}
+
+static HANDLE g_activeCopyMarker = NULL; // Windows closes it when the process ends.
+
+// Two injectors can load Toolscreen from different folders. Both copies would hook and draw, so the later one stays inactive.
+// Returns the path of the copy that is already there, or an empty string.
+std::wstring FindActiveCopy(HMODULE self, HANDLE& marker) {
+    const std::wstring name = L"Local\\ToolscreenActiveCopy-" + std::to_wstring(GetCurrentProcessId());
+    marker = CreateMutexW(NULL, FALSE, name.c_str());
+    const bool markerTaken = marker != NULL && GetLastError() == ERROR_ALREADY_EXISTS;
+
+    HMODULE modules[1024];
+    DWORD bytes = 0;
+    if (!EnumProcessModules(GetCurrentProcess(), modules, sizeof(modules), &bytes)) { bytes = 0; }
+    const size_t count = (std::min<size_t>)(bytes / sizeof(HMODULE), std::size(modules));
+    std::wstring other;
+    for (size_t i = 0; i < count && other.empty(); ++i) {
+        if (modules[i] == self) continue;
+        const bool hasCheck = GetProcAddress(modules[i], "ToolscreenAllowsOneCopyPerProcess") != nullptr;
+        wchar_t path[MAX_PATH]{};
+        GetModuleFileNameW(modules[i], path, MAX_PATH);
+        const wchar_t* leaf = wcsrchr(path, L'\\');
+        // Another new copy that is still waiting to start does not have the marker, and will stay inactive itself.
+        if (hasCheck ? markerTaken : (leaf && _wcsicmp(leaf + 1, L"Toolscreen.dll") == 0)) { other = path; }
+    }
+    if (markerTaken && other.empty()) { other = L"unknown path"; }
+    if (!other.empty() && marker) {
+        CloseHandle(marker);
+        marker = NULL;
+    }
+    return other;
+}
+
+// The active copy keeps latest.log open, so this copy writes a log of its own next to it.
+static void LogInactiveCopy(HMODULE self, const std::wstring& other) {
+    wchar_t path[MAX_PATH]{};
+    GetModuleFileNameW(self, path, MAX_PATH);
+    const std::string message = "[STARTUP] This copy of Toolscreen v" + GetToolscreenVersionString() + " (" +
+                                WideToUtf8(SanitizePathForDisplay(std::wstring(path))) +
+                                ") stays inactive, because another copy is already running in this game: " +
+                                WideToUtf8(SanitizePathForDisplay(other));
+    OutputDebugStringA(("Toolscreen: " + message + "\n").c_str());
+    const std::wstring toolscreenPath = GetToolscreenPath();
+    LogSession session;
+    if (toolscreenPath.empty() || !AcquireLatestLogSession(toolscreenPath + L"\\logs", session)) return;
+    std::ofstream(std::filesystem::path(session.logFilePath), std::ios::binary) << BuildLogSessionHeader(session) << message << "\n";
+    ReleaseLatestLogSession(session);
+}
+
+static void OpenLatestLog() {
+    g_toolscreenPath = GetToolscreenPath();
+    if (!g_toolscreenPath.empty()) {
+        std::wstring logsDir = g_toolscreenPath + L"\\logs";
+        std::wstring latestLogPath = logsDir + L"\\latest.log";
+
+        if (GetFileAttributesW(latestLogPath.c_str()) != INVALID_FILE_ATTRIBUTES) {
+            HANDLE hFile =
+                CreateFileW(latestLogPath.c_str(), GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+            if (hFile != INVALID_HANDLE_VALUE) {
+                FILETIME lastWriteTime;
+                if (GetFileTime(hFile, NULL, NULL, &lastWriteTime)) {
+                    FILETIME localFileTime;
+                    FileTimeToLocalFileTime(&lastWriteTime, &localFileTime);
+                    SYSTEMTIME st;
+                    FileTimeToSystemTime(&localFileTime, &st);
+
+                    WCHAR timestamp[32];
+                    swprintf_s(timestamp, L"%04d%02d%02d_%02d%02d%02d", st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
+
+                    std::wstring archivedLogPath = logsDir + L"\\" + timestamp + L".log";
+
+                    CloseHandle(hFile);
+
+                    if (GetFileAttributesW(archivedLogPath.c_str()) != INVALID_FILE_ATTRIBUTES) {
+                        for (int counter = 1; counter < 100; counter++) {
+                            std::wstring altPath = logsDir + L"\\" + timestamp + L"_" + std::to_wstring(counter) + L".log";
+                            if (GetFileAttributesW(altPath.c_str()) == INVALID_FILE_ATTRIBUTES) {
+                                archivedLogPath = altPath;
+                                break;
+                            }
+                        }
+                    }
+
+                    if (!MoveFileW(latestLogPath.c_str(), archivedLogPath.c_str())) {
+                        Log("WARNING: Could not rename old log to " + WideToUtf8(archivedLogPath) +
+                            ", error code: " + std::to_string(GetLastError()));
+                    } else {
+                        // The managed log worker owns compression lifetime;
+                        // do not leave detached code running across DLL unload.
+                        QueueArchivedLogCompression(archivedLogPath);
+                    }
+                } else {
+                    CloseHandle(hFile);
+                }
+            }
+        }
+
+        if (AcquireLatestLogSession(logsDir, g_logSession)) {
+            {
+                std::lock_guard<std::mutex> lock(g_logFileMutex);
+                logFile.open(std::filesystem::path(g_logSession.logFilePath), std::ios_base::out | std::ios_base::trunc);
+                if (logFile.is_open()) {
+                    logFile << BuildLogSessionHeader(g_logSession);
+                    logFile.flush();
+                }
+            }
+
+            if (logFile.is_open()) {
+                StartLogThread();
+            } else {
+                ReleaseLatestLogSession(g_logSession);
+            }
+        }
+
+        g_modeFilePath = g_toolscreenPath + L"\\mode.txt";
+    }
+}
+
+BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserved) try {
     if (g_inertInThisProcess) return TRUE;
     if (ul_reason_for_call == DLL_PROCESS_ATTACH) {
         DisableThreadLibraryCalls(hModule);
@@ -5027,6 +5314,12 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
         g_inertInThisProcess = ShouldStayInertInProcess(GetEnvironmentVariableWide(VulkanHooks::kLayerHostPidVariable), GetCurrentProcessId(),
                                                         std::filesystem::path(exePath).filename().wstring(), GetModuleHandleW(L"jvm.dll") != NULL);
         if (g_inertInThisProcess) return TRUE;
+        if (const std::wstring other = FindActiveCopy(hModule, g_activeCopyMarker); !other.empty()) {
+            g_inertInThisProcess = true;
+            LogInactiveCopy(hModule, other);
+            return TRUE;
+        }
+        const uint64_t attachStart = FileTimeNow();
         LwjglThreadGuard::Start();
         GameTest::InitializeFromEnvironment();
         GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, (LPCSTR)DllMain,
@@ -5051,80 +5344,19 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
             Log("Warning: Failed to create high-resolution waitable timer. FPS limiting may be less precise.");
         }
 
-        g_toolscreenPath = GetToolscreenPath();
-        if (!g_toolscreenPath.empty()) {
-            std::wstring logsDir = g_toolscreenPath + L"\\logs";
-            std::wstring latestLogPath = logsDir + L"\\latest.log";
-
-            if (GetFileAttributesW(latestLogPath.c_str()) != INVALID_FILE_ATTRIBUTES) {
-                HANDLE hFile =
-                    CreateFileW(latestLogPath.c_str(), GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
-                if (hFile != INVALID_HANDLE_VALUE) {
-                    FILETIME lastWriteTime;
-                    if (GetFileTime(hFile, NULL, NULL, &lastWriteTime)) {
-                        FILETIME localFileTime;
-                        FileTimeToLocalFileTime(&lastWriteTime, &localFileTime);
-                        SYSTEMTIME st;
-                        FileTimeToSystemTime(&localFileTime, &st);
-
-                        WCHAR timestamp[32];
-                        swprintf_s(timestamp, L"%04d%02d%02d_%02d%02d%02d", st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
-
-                        std::wstring archivedLogPath = logsDir + L"\\" + timestamp + L".log";
-
-                        CloseHandle(hFile);
-
-                        if (GetFileAttributesW(archivedLogPath.c_str()) != INVALID_FILE_ATTRIBUTES) {
-                            for (int counter = 1; counter < 100; counter++) {
-                                std::wstring altPath = logsDir + L"\\" + timestamp + L"_" + std::to_wstring(counter) + L".log";
-                                if (GetFileAttributesW(altPath.c_str()) == INVALID_FILE_ATTRIBUTES) {
-                                    archivedLogPath = altPath;
-                                    break;
-                                }
-                            }
-                        }
-
-                        if (!MoveFileW(latestLogPath.c_str(), archivedLogPath.c_str())) {
-                            Log("WARNING: Could not rename old log to " + WideToUtf8(archivedLogPath) +
-                                ", error code: " + std::to_string(GetLastError()));
-                        } else {
-                            // The managed log worker owns compression lifetime;
-                            // do not leave detached code running across DLL unload.
-                            QueueArchivedLogCompression(archivedLogPath);
-                        }
-                    } else {
-                        CloseHandle(hFile);
-                    }
-                }
-            }
-
-            if (AcquireLatestLogSession(logsDir, g_logSession)) {
-                {
-                    std::lock_guard<std::mutex> lock(g_logFileMutex);
-                    logFile.open(std::filesystem::path(g_logSession.logFilePath), std::ios_base::out | std::ios_base::trunc);
-                    if (logFile.is_open()) {
-                        logFile << BuildLogSessionHeader(g_logSession);
-                        logFile.flush();
-                    }
-                }
-
-                if (logFile.is_open()) {
-                    StartLogThread();
-                } else {
-                    ReleaseLatestLogSession(g_logSession);
-                }
-            }
-
-            g_modeFilePath = g_toolscreenPath + L"\\mode.txt";
-        }
+        RunStartupStep("Opening the log", [] { OpenLatestLog(); });
+        if (!logFile.is_open()) { OutputDebugStringA("Toolscreen: Could not open a log file in the toolscreen folder.\n"); }
         LogCategory("init", "--- DLL instance attached ---");
         LogVersionInfo();
         if (g_toolscreenPath.empty()) { Log("FATAL: Could not get toolscreen directory."); }
         
-        g_gameVersion = GetGameVersionFromCommandLine();
+        RunStartupStep("Detecting the game version", [] { g_gameVersion = GetGameVersionFromCommandLine(); });
         // Layer activation is capability-based: it is inert for OpenGL-only
         // clients and works when a launcher omits a Minecraft version flag.
-        VulkanHooks::EnableProcessLocalObsRedirectLayer(hModule);
+        RunStartupStep("Enabling the Vulkan layer", [hModule] {
+            // On failure its newest line says why.
+            if (!VulkanHooks::EnableProcessLocalObsRedirectLayer(hModule)) { LogLastHeldInitLine(); }
+        });
         GameVersion minVersion(1, 16, 1);
         GameVersion maxVersion(1, 18, 2);
 
@@ -5143,14 +5375,8 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
             LogCategory("init", "No game version detected from command line.");
         }
 
-        LoadConfig();
-
-        LoadLangs();
-        LogCategory("init", "Languages list loaded.");
-
-        if (LoadTranslationOrEnglish(g_config.lang)) {
-            LogCategory("init", "Loaded translations for language: " + g_config.lang);
-        }
+        const bool configHeld = HoldConfigLoadIfNeeded();
+        if (!configHeld) { LoadConfigAndTexts(); }
 
         WCHAR dir[MAX_PATH];
         if (GetCurrentDirectoryW(MAX_PATH, dir) > 0) {
@@ -5178,23 +5404,23 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
 
         // Use std::thread instead of CreateThread to ensure proper CRT per-thread
         // initialization (locale facets, errno, etc.). CreateThread skips CRT init which
-        g_monitorThread = std::thread([]() { FileMonitorThread(nullptr); });
-        g_imageMonitorThread = std::thread([]() {
-            // Opens every installed font, so it must not hold up DllMain.
-            LoadSystemFontAssets();
-            ImageMonitorThread(nullptr);
+        RunStartupStep("Starting the monitor threads", [] {
+            g_monitorThread = std::thread([]() { FileMonitorThread(nullptr); });
+            g_imageMonitorThread = std::thread([]() {
+                // Opens every installed font, so it must not hold up DllMain.
+                RunStartupStep("Loading the system fonts", [] { LoadSystemFontAssets(); });
+                ImageMonitorThread(nullptr);
+            });
         });
-        if (g_config.ninjabrainOverlay.enabled) {
-            StartNinjabrainClient();
-        }
-
-        StartWindowCaptureThread();
-        StartBrowserOverlayThread();
+        if (!configHeld) { StartConfigThreads(); }
 
         if (MH_Initialize() != MH_OK) {
             Log("ERROR: MH_Initialize() failed!");
             return TRUE;
         }
+        // Before the hooks become independent: its two hooks only work as a pair.
+        VulkanHooks::HookLoadedVulkanLoader();
+        KeepHooksIndependent();
 
         // Vulkan context capture is the one hook that must run before the game
         // window exists: LWJGL resolves vkGetInstanceProcAddr and creates its
@@ -5208,30 +5434,16 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
         } else {
             LogCategory("init", "Vulkan capture hook enabled; remaining hooks wait for the game window.");
         }
-        VulkanHooks::InstallIfAvailable();
 
         // Waits for the game window, installs the remaining hooks, then
         // periodically detects third-party detours (prolog or IAT) and chains behind them.
         g_stopHookCompat.store(false, std::memory_order_release);
         g_hookCompatThread = std::thread([]() {
-            const HWND gameWindow = WaitForStableGameWindow();
-            if (!gameWindow) return;
-            InstallGameWindowHooks(gameWindow);
-            GameTest::StartRunner(gameWindow);
-            std::this_thread::sleep_for(std::chrono::milliseconds(500));
-            while (!g_stopHookCompat.load(std::memory_order_acquire) && !g_isShuttingDown.load(std::memory_order_acquire)) {
-                HookChain::RefreshAllThirdPartyHookChains();
-                VulkanHooks::InstallIfAvailable();
-                LwjglThreadGuard::Restore();
-
-                for (int i = 0; i < 20; i++) {
-                    if (g_stopHookCompat.load(std::memory_order_acquire) || g_isShuttingDown.load(std::memory_order_acquire)) break;
-                    std::this_thread::sleep_for(std::chrono::milliseconds(100));
-                }
-            }
+            _set_se_translator(SEHTranslator);
+            RunStartupStep("The hook thread", [] { HookThreadMain(); });
         });
 
-        {
+        RunStartupStep("Reading the input settings", [] {
             const InputSettingOverride::Lock lock;
             RestoreAbandonedInputSettings();
 
@@ -5239,7 +5451,9 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
             SaveOriginalWindowsMouseSpeed();
 
             SaveOriginalKeyRepeatSettings();
-        }
+        });
+        Log("[STARTUP] Loaded " + std::to_string(static_cast<int64_t>(attachStart - ProcessStartFileTime()) / 10000) + "ms after the game process started, in " +
+            std::to_string(static_cast<int64_t>(FileTimeNow() - attachStart) / 10000) + "ms.");
 
     } else if (ul_reason_for_call == DLL_PROCESS_DETACH) {
         // We should do MINIMAL cleanup here. Windows will automatically clean up:
@@ -5329,6 +5543,14 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
         }
 
         ReleaseLatestLogSession(g_logSession);
+        if (g_activeCopyMarker) {
+            CloseHandle(g_activeCopyMarker);
+            g_activeCopyMarker = NULL;
+        }
     }
+    return TRUE;
+} catch (...) {
+    // An exception that leaves DllMain ends the game. FALSE would unload the DLL under its running threads.
+    RunStartupStep(ul_reason_for_call == DLL_PROCESS_ATTACH ? "Starting Toolscreen" : "Stopping Toolscreen", [] { throw; });
     return TRUE;
 }

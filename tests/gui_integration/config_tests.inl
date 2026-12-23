@@ -3530,3 +3530,87 @@ void RunConfigLoadBinaryGarbageResetToDefaultsTest(TestRunMode runMode = TestRun
                       runMode);
     ClearConfigRecoveryNotices();
 }
+
+void RunConfigLoadUnreadableFolderTest(TestRunMode runMode = TestRunMode::Automated) {
+    (void)runMode;
+    const std::filesystem::path root = PrepareCaseDirectory("config_load_unreadable_folder");
+    ResetGlobalTestState(root);
+    WriteTextFileUtf8(root / "config.toml", "configVersion = 7\n# The user's own file\n");
+    const std::string before = ReadTextFileUtf8(root / "config.toml");
+
+    std::wstring folder = root.wstring();
+    const auto setAccess = [&](const wchar_t* sddl) {
+        PSECURITY_DESCRIPTOR descriptor = nullptr;
+        BOOL present = FALSE, defaulted = FALSE;
+        PACL acl = nullptr;
+        const bool set = ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, SDDL_REVISION_1, &descriptor, nullptr) &&
+                         GetSecurityDescriptorDacl(descriptor, &present, &acl, &defaulted) &&
+                         SetNamedSecurityInfoW(folder.data(), SE_FILE_OBJECT,
+                                               DACL_SECURITY_INFORMATION | UNPROTECTED_DACL_SECURITY_INFORMATION, nullptr, nullptr, acl,
+                                               nullptr) == ERROR_SUCCESS;
+        LocalFree(descriptor);
+        return set;
+    };
+    struct RestoreAccess {
+        const decltype(setAccess)& set;
+        ~RestoreAccess() { set(L"D:"); }
+    } restore{ setAccess };
+    // Everyone is denied reading and writing the folder and the files in it. The rights to change this stay.
+    Expect(setAccess(L"D:(D;OICI;0x1201bf;;;WD)"), "Expected to change the folder's access.");
+    Expect(FindHeldConfigFile() == "config.toml", "Expected the unreadable config to be reported.");
+    LoadConfig();
+    Expect(g_configLoadFailed.load() && !g_configLoaded.load(), "Expected an unreadable folder to be a load error.");
+    {
+        std::lock_guard<std::mutex> lock(g_configErrorMutex);
+        Expect(g_configLoadError.find("Could not open config.toml") != std::string::npos &&
+                   g_configLoadError.find("delete it") == std::string::npos,
+               "Expected the error screen to name the access problem, but it was: " + g_configLoadError);
+    }
+    Expect(setAccess(L"D:"), "Expected to restore the folder's access.");
+    Expect(ReadTextFileUtf8(root / "config.toml") == before, "Expected the config file to stay as it was.");
+    LoadConfig();
+    ExpectConfigLoadSucceeded("config-load-unreadable-folder");
+}
+
+void RunConfigLoadHeldFileTest(TestRunMode runMode = TestRunMode::Automated) {
+    (void)runMode;
+    const std::filesystem::path root = PrepareCaseDirectory("config_load_held_file");
+    ResetGlobalTestState(root);
+    Expect(FindHeldConfigFile().empty(), "Missing files are not held.");
+    LoadConfig();
+    ExpectConfigLoadSucceeded("config-load-held-file");
+    Expect(FindHeldConfigFile().empty(), "Expected readable files.");
+
+    const auto heldWhileOpen = [](const std::filesystem::path& path) {
+        const HANDLE file = CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+        Expect(file != INVALID_HANDLE_VALUE, "Expected to open " + path.string() + ".");
+        const std::string held = FindHeldConfigFile();
+        CloseHandle(file);
+        return held;
+    };
+    Expect(heldWhileOpen(root / "config.toml") == "config.toml", "Expected the locked config to be found.");
+    Expect(heldWhileOpen(root / "profiles.toml") == "profiles.toml", "Expected the locked profile list to be found.");
+    const std::string active = g_profilesConfig.activeProfile;
+    Expect(heldWhileOpen(root / "profiles" / (active + ".toml")) == "profile " + active, "Expected the locked active profile to be found.");
+    WriteTextFileUtf8(root / "profiles" / "Unused.toml", "");
+    Expect(heldWhileOpen(root / "profiles" / "Unused.toml").empty(), "A profile that is not in use does not delay the start.");
+    Expect(FindHeldConfigFile().empty(), "Expected the files to be readable again.");
+
+    // A program can also share the file but lock its contents, as Java's FileLock does.
+    const std::string before = ReadTextFileUtf8(root / "config.toml");
+    const HANDLE locked = CreateFileW((root / "config.toml").c_str(), GENERIC_READ | GENERIC_WRITE,
+                                      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, 0, nullptr);
+    Expect(locked != INVALID_HANDLE_VALUE && LockFile(locked, 0, 0, MAXDWORD, 0), "Expected to lock the contents of config.toml.");
+    const std::string held = FindHeldConfigFile();
+    LoadConfig();
+    CloseHandle(locked);
+    Expect(held == "config.toml", "Expected locked contents to be found.");
+    {
+        std::lock_guard<std::mutex> lock(g_configErrorMutex);
+        Expect(g_configLoadFailed.load() && g_configLoadError.find("delete it") == std::string::npos,
+               "Expected no advice to delete a locked config, but the error was: " + g_configLoadError);
+    }
+    Expect(ReadTextFileUtf8(root / "config.toml") == before, "Expected the locked config to stay as it was.");
+    LoadConfig();
+    Expect(!g_configLoadFailed.load(), "Expected the config to load once it is unlocked.");
+}

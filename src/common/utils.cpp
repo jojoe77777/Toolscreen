@@ -1185,7 +1185,56 @@ void FlushLogs() { WriteLogsToFile(); }
 // an SRW-lock-backed std::mutex owned by a dead thread is never released, so never wait on it indefinitely.
 void FlushLogsBestEffort(int lockTimeoutMs) { WriteLogsToFile(lockTimeoutMs); }
 
+static void SubmitLogLine(std::string formatted);
+
+// "init" lines from before the config is loaded. Until then nobody knows whether debug.logInit is on.
+static std::mutex g_heldInitLinesMutex;
+static std::vector<std::string> g_heldInitLines;
+static std::atomic<bool> g_holdInitLines{ true };
+
+static bool HoldInitLine(const std::string& message) {
+    constexpr size_t kMaxHeldLines = 200;
+    // Without the lock first: at process exit a thread that Windows ended may still own it.
+    if (!g_holdInitLines) return false;
+    std::lock_guard<std::mutex> lock(g_heldInitLinesMutex);
+    if (!g_holdInitLines) return false;
+    if (g_heldInitLines.size() < kMaxHeldLines) { g_heldInitLines.push_back("[" + GetTimestamp() + "] " + message); }
+    return true;
+}
+
+void ReleaseHeldInitLines(bool write) {
+    std::vector<std::string> lines;
+    {
+        std::lock_guard<std::mutex> lock(g_heldInitLinesMutex);
+        g_holdInitLines = false;
+        lines.swap(g_heldInitLines);
+    }
+    if (!write) return;
+    for (std::string& line : lines) { SubmitLogLine(std::move(line)); }
+}
+
+void LogLastHeldInitLine() {
+    std::string line;
+    {
+        std::lock_guard<std::mutex> lock(g_heldInitLinesMutex);
+        if (g_heldInitLines.empty()) return;
+        line = std::move(g_heldInitLines.back());
+        g_heldInitLines.pop_back();
+    }
+    SubmitLogLine(SanitizePathForDisplay(line));
+}
+
+#ifdef TOOLSCREEN_GUI_INTEGRATION_TESTS
+void HoldInitLinesForTest() {
+    std::lock_guard<std::mutex> lock(g_heldInitLinesMutex);
+    g_heldInitLines.clear();
+    g_holdInitLines = true;
+}
+#endif
+
 void LogCategory(const char* category, const std::string& message) {
+    if (strcmp(category, "init") == 0 && HoldInitLine(message)) return;
+
     bool enabled = false;
     if (strcmp(category, "mode_switch") == 0)
         enabled = g_config.debug.logModeSwitch;
@@ -1224,9 +1273,7 @@ void LogCategory(const char* category, const std::string& message) {
 
 // True lock-free log submission using two-phase commit:
 // 1. Atomically claim a slot with CAS on g_logClaimIndex
-void Log(const std::string& message) {
-    std::string formatted = "[" + GetTimestamp() + "] " + message;
-
+static void SubmitLogLine(std::string formatted) {
     // Atomically claim a slot using CAS loop
     size_t claimPos, nextClaimPos;
     do {
@@ -1246,6 +1293,8 @@ void Log(const std::string& message) {
     // Mark slot as ready (release ensures data write is visible before ready flag)
     entry.ready.store(true, std::memory_order_release);
 }
+
+void Log(const std::string& message) { SubmitLogLine("[" + GetTimestamp() + "] " + message); }
 
 void Log(const std::wstring& message) { Log(WideToUtf8(message)); }
 

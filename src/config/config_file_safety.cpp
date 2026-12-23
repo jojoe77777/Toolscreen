@@ -361,6 +361,20 @@ bool ParseTomlSource(const std::string& source, toml::table& outTable, std::stri
 #endif
 }
 
+bool IsFileHeldByOtherProgram(const std::wstring& path) {
+    const HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                                    OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) {
+        return IsTransientFileError(GetLastError());
+    }
+    // The file can also be shared while its contents are locked.
+    char firstByte = 0;
+    DWORD read = 0;
+    const bool held = !ReadFile(file, &firstByte, 1, &read, nullptr) && IsTransientFileError(GetLastError());
+    CloseHandle(file);
+    return held;
+}
+
 std::wstring GetTomlBackupPath(const std::wstring& path) {
     return path + L".bak";
 }
@@ -418,7 +432,8 @@ TomlFileLoadStatus LoadTomlFileWithRecovery(const std::wstring& path, const std:
 
     std::string primaryError;
     if (readResult == ReadResult::Failed) {
-        primaryError = "could not read file (error " + std::to_string(GetLastError()) + ")";
+        const DWORD readError = GetLastError();
+        primaryError = "could not read file (error " + std::to_string(readError) + ": " + WindowsErrorText(readError) + ")";
         // Do not treat a file we could not open (locked by another program) as damaged and move it aside.
         if (outError) *outError = primaryError;
         return TomlFileLoadStatus::Unrecoverable;

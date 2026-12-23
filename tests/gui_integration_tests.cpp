@@ -35,6 +35,8 @@
 
 #include <GL/glew.h>
 #include <Windows.h>
+#include <AclAPI.h>
+#include <sddl.h>
 
 #include <filesystem>
 #include <fstream>
@@ -58,6 +60,12 @@
 
 extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam);
 extern std::atomic<bool> g_configLoaded;
+void KeepHooksIndependent();
+bool EnableCreatedHooks();
+extern std::atomic<size_t> g_failedHookCount;
+std::wstring FindActiveCopy(HMODULE self, HANDLE& marker);
+void HoldInitLinesForTest();
+std::wstring ReadJavaArgumentFiles(const std::wstring& commandLine);
 extern std::atomic<HWND> g_subclassedHwnd;
 extern std::atomic<bool> g_nativeCursorGrabbed;
 extern std::atomic<void*> g_lastSdlCursorWindow;

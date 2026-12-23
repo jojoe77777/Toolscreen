@@ -798,6 +798,145 @@ void RunVulkanFakeDriverTrackingTest(TestRunMode runMode = TestRunMode::Automate
     Expect(VulkanHooks::GetSnapshot()->instance == VK_NULL_HANDLE, "No instance should be left.");
 }
 
+HMODULE LoadFakeVulkanLoader() {
+    wchar_t self[MAX_PATH]{};
+    GetModuleFileNameW(nullptr, self, MAX_PATH);
+    HMODULE loader = LoadLibraryW((std::filesystem::path(self).parent_path() / L"fake_vulkan" / L"vulkan-1.dll").c_str());
+    Expect(loader != nullptr, "Failed to load the stand-in Vulkan loader.");
+    return loader;
+}
+
+void RunVulkanMissedByToolscreenWarningTest(TestRunMode runMode = TestRunMode::Automated) {
+    (void)runMode;
+    ScopeExit cleanup([] { SetRenderBackendForTests(RenderBackend::Unknown); });
+    SetRenderBackendForTests(RenderBackend::Unknown);
+    const auto start = std::chrono::steady_clock::now();
+    const auto check = [&](bool vulkanWindow, int second) {
+        return VulkanHooks::WarnIfGameVulkanWasMissed(vulkanWindow, start + std::chrono::seconds(second));
+    };
+
+    if (GetModuleHandleW(L"vulkan-1.dll")) { std::cout << "SKIP (the Vulkan loader is already loaded)" << std::endl; return; }
+    Expect(!check(true, 0) && !check(true, 100), "A game that did not load Vulkan should not be reported.");
+    HMODULE loader = LoadFakeVulkanLoader();
+    ScopeExit freeLoader([&]() { FreeLibrary(loader); });
+    Expect(!check(false, 200) && !check(false, 300), "An OpenGL window should not be reported although Vulkan is loaded.");
+    SetRenderBackendForTests(RenderBackend::OpenGL);
+    Expect(!check(true, 400) && !check(true, 500), "Nothing should be reported once the game has drawn OpenGL frames.");
+    SetRenderBackendForTests(RenderBackend::Unknown);
+    Expect(!check(true, 600) && !check(true, 605), "A Vulkan window should get some seconds before it is reported.");
+    Expect(!check(false, 606) && !check(true, 612), "A window that went away should start the wait again.");
+    Expect(check(true, 625), "A Vulkan window without a tracked instance should be reported.");
+    Expect(!check(true, 700), "The report should come once.");
+}
+
+// Answers lookups in the Vulkan loader with other functions, as another Toolscreen copy in the same game does.
+decltype(&GetProcAddress) g_getProcAddressBelowOtherCopy = nullptr;
+FARPROC WINAPI GetProcAddressOfOtherCopy(HMODULE module, LPCSTR name) {
+    const FARPROC real = g_getProcAddressBelowOtherCopy(module, name);
+    const bool vulkan = reinterpret_cast<uintptr_t>(name) > 0xFFFFu && std::string_view(name).starts_with("vk");
+    return vulkan ? reinterpret_cast<FARPROC>(+[](VkInstance, const char*) -> PFN_vkVoidFunction { return nullptr; }) : real;
+}
+
+// LWJGL has read the addresses of the loader's functions before Toolscreen is loaded.
+void RunVulkanLoaderBeforeToolscreenTest(TestRunMode runMode = TestRunMode::Automated) {
+    (void)runMode;
+    if (GetModuleHandleW(L"vulkan-1.dll")) { std::cout << "SKIP (the Vulkan loader is already loaded)" << std::endl; return; }
+    Expect(!VulkanHooks::HookLoadedVulkanLoader(), "Nothing should be hooked before the Vulkan loader is there.");
+    HMODULE loader = LoadFakeVulkanLoader();
+    const auto isLoaderFunction = [&](auto function) {
+        HMODULE module = nullptr;
+        GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                           reinterpret_cast<LPCWSTR>(function), &module);
+        return module == loader;
+    };
+    const auto calls = reinterpret_cast<int (*)()>(GetProcAddress(loader, "FakeVulkanCalls"));
+    const auto getInstanceProcAddr = reinterpret_cast<PFN_vkGetInstanceProcAddr>(GetProcAddress(loader, "vkGetInstanceProcAddr"));
+    const auto createInstance = reinterpret_cast<PFN_vkCreateInstance>(getInstanceProcAddr(VK_NULL_HANDLE, "vkCreateInstance"));
+    VkInstance earlyInstance = VK_NULL_HANDLE, instance = VK_NULL_HANDLE;
+    createInstance(nullptr, nullptr, &earlyInstance);
+
+    const MH_STATUS initialized = MH_Initialize();
+    Expect(initialized == MH_OK || initialized == MH_ERROR_ALREADY_INITIALIZED, "MinHook should be ready.");
+    void* const lookup = reinterpret_cast<void*>(GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "GetProcAddress"));
+    Expect(MH_CreateHook(lookup, reinterpret_cast<void*>(&GetProcAddressOfOtherCopy), reinterpret_cast<void**>(&g_getProcAddressBelowOtherCopy)) == MH_OK &&
+               MH_EnableHook(lookup) == MH_OK, "Failed to stand in for another Toolscreen copy.");
+    const bool hooked = VulkanHooks::HookLoadedVulkanLoader();
+    MH_RemoveHook(lookup);
+    Expect(hooked, "A loaded Vulkan loader should be hooked.");
+
+    // Minecraft 26.x compares the address that SDL got with the one that LWJGL gets.
+    const FARPROC plain = reinterpret_cast<FARPROC>(getInstanceProcAddr);
+    Expect(VulkanHooks::InterceptLoaderGetProcAddress(loader, "vkGetInstanceProcAddr", plain) == plain,
+           "Lookups before and after Toolscreen should give the same address.");
+    Expect(isLoaderFunction(getInstanceProcAddr(earlyInstance, "vkCreateDevice")) && isLoaderFunction(getInstanceProcAddr(earlyInstance, "vkCreateImage")),
+           "An instance from before Toolscreen should keep the loader's functions.");
+    Expect(VulkanHooks::GetSnapshot()->instance == VK_NULL_HANDLE, "The early instance should not be tracked.");
+
+    const int callsBefore = calls();
+    Expect(createInstance(nullptr, nullptr, &instance) == VK_SUCCESS && calls() == callsBefore + 1, "The loader should create the instance once.");
+    Expect(VulkanHooks::GetSnapshot()->instance == instance, "An instance created through an old address should be tracked.");
+    const auto createDevice = reinterpret_cast<PFN_vkCreateDevice>(getInstanceProcAddr(instance, "vkCreateDevice"));
+    const auto getDeviceProcAddr = reinterpret_cast<PFN_vkGetDeviceProcAddr>(getInstanceProcAddr(instance, "vkGetDeviceProcAddr"));
+    VkDeviceCreateInfo deviceInfo{ VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO };
+    VkDevice device = VK_NULL_HANDLE;
+    createDevice(reinterpret_cast<VkPhysicalDevice>(0x10), &deviceInfo, nullptr, &device);
+    Expect(VulkanHooks::GetSnapshot()->devices.contains(device), "The device should be tracked.");
+
+    // A device from before Toolscreen must keep working.
+    const auto earlyDevice = reinterpret_cast<VkDevice>(0x20);
+    const auto earlyQueue = reinterpret_cast<VkQueue>(0x30);
+    Expect(!isLoaderFunction(getDeviceProcAddr(device, "vkCreateImage")), "A tracked device should get Toolscreen's functions.");
+    Expect(isLoaderFunction(getDeviceProcAddr(earlyDevice, "vkCreateImage")), "An untracked device should get the loader's functions.");
+    const auto expectPassThrough = [&]<typename Function, typename... Args>(Function, const char* name, Args... args) {
+        const auto function = reinterpret_cast<Function>(getInstanceProcAddr(instance, name));
+        Expect(!isLoaderFunction(function), std::string(name) + " should be hooked.");
+        const int before = calls();
+        if constexpr (std::is_void_v<decltype(function(args...))>) {
+            function(args...);
+        } else {
+            Expect(function(args...) == VK_SUCCESS, std::string(name) + " should succeed for an untracked device.");
+        }
+        Expect(calls() == before + 1, std::string(name) + " should reach the loader for an untracked device.");
+    };
+    const VkAllocationCallbacks* allocator = nullptr;
+    VkSwapchainCreateInfoKHR swapchainInfo{ VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR };
+    VkImageCreateInfo imageInfo{ VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO };
+    VkSubmitInfo submit{ VK_STRUCTURE_TYPE_SUBMIT_INFO };
+    VkPresentInfoKHR present{ VK_STRUCTURE_TYPE_PRESENT_INFO_KHR };
+    VkImage image = VK_NULL_HANDLE;
+    VkQueue queue = VK_NULL_HANDLE;
+    uint32_t count = 0;
+#define EXPECT_PASS_THROUGH(name, ...) expectPassThrough(PFN_##name{}, #name, __VA_ARGS__)
+    EXPECT_PASS_THROUGH(vkGetDeviceQueue, earlyDevice, 0u, 0u, &queue);
+    EXPECT_PASS_THROUGH(vkGetDeviceQueue2, earlyDevice, static_cast<const VkDeviceQueueInfo2*>(nullptr), &queue);
+    EXPECT_PASS_THROUGH(vkCreateSwapchainKHR, earlyDevice, &swapchainInfo, allocator, static_cast<VkSwapchainKHR*>(nullptr));
+    EXPECT_PASS_THROUGH(vkGetSwapchainImagesKHR, earlyDevice, VkSwapchainKHR{}, &count, &image);
+    EXPECT_PASS_THROUGH(vkDestroySwapchainKHR, earlyDevice, VkSwapchainKHR{}, allocator);
+    EXPECT_PASS_THROUGH(vkCreateImage, earlyDevice, &imageInfo, allocator, &image);
+    EXPECT_PASS_THROUGH(vkDestroyImage, earlyDevice, VkImage{}, allocator);
+    EXPECT_PASS_THROUGH(vkCreateImageView, earlyDevice, static_cast<const VkImageViewCreateInfo*>(nullptr), allocator, static_cast<VkImageView*>(nullptr));
+    EXPECT_PASS_THROUGH(vkDestroyImageView, earlyDevice, VkImageView{}, allocator);
+    EXPECT_PASS_THROUGH(vkCreateCommandPool, earlyDevice, static_cast<const VkCommandPoolCreateInfo*>(nullptr), allocator, static_cast<VkCommandPool*>(nullptr));
+    EXPECT_PASS_THROUGH(vkDestroyCommandPool, earlyDevice, VkCommandPool{}, allocator);
+    EXPECT_PASS_THROUGH(vkAllocateCommandBuffers, earlyDevice, static_cast<const VkCommandBufferAllocateInfo*>(nullptr), static_cast<VkCommandBuffer*>(nullptr));
+    EXPECT_PASS_THROUGH(vkFreeCommandBuffers, earlyDevice, VkCommandPool{}, 0u, static_cast<const VkCommandBuffer*>(nullptr));
+    EXPECT_PASS_THROUGH(vkQueueSubmit, earlyQueue, 1u, &submit, VkFence{});
+    EXPECT_PASS_THROUGH(vkQueueSubmit2, earlyQueue, 0u, static_cast<const VkSubmitInfo2*>(nullptr), VkFence{});
+    EXPECT_PASS_THROUGH(vkQueueSubmit2KHR, earlyQueue, 0u, static_cast<const VkSubmitInfo2*>(nullptr), VkFence{});
+    EXPECT_PASS_THROUGH(vkQueuePresentKHR, earlyQueue, &present);
+    EXPECT_PASS_THROUGH(vkCmdBlitImage, reinterpret_cast<VkCommandBuffer>(0x40), image, VK_IMAGE_LAYOUT_GENERAL, image, VK_IMAGE_LAYOUT_GENERAL, 0u,
+                        static_cast<const VkImageBlit*>(nullptr), VK_FILTER_LINEAR);
+    EXPECT_PASS_THROUGH(vkCreateFence, earlyDevice, static_cast<const VkFenceCreateInfo*>(nullptr), allocator, static_cast<VkFence*>(nullptr));
+    EXPECT_PASS_THROUGH(vkDestroyFence, earlyDevice, VkFence{}, allocator);
+    EXPECT_PASS_THROUGH(vkCreateSemaphore, earlyDevice, static_cast<const VkSemaphoreCreateInfo*>(nullptr), allocator, static_cast<VkSemaphore*>(nullptr));
+    EXPECT_PASS_THROUGH(vkDestroySemaphore, earlyDevice, VkSemaphore{}, allocator);
+    EXPECT_PASS_THROUGH(vkDestroyDevice, earlyDevice, allocator);
+#undef EXPECT_PASS_THROUGH
+
+    VulkanHooks::Shutdown();
+    Expect(isLoaderFunction(getInstanceProcAddr(instance, "vkCreateDevice")), "The loader's functions should be restored when Toolscreen is unloaded.");
+}
+
 void RunVulkanGuiHotkeyMouseButtonsTest(TestRunMode runMode = TestRunMode::Automated) {
     (void)runMode;
     for (const DWORD button : { VK_LBUTTON, VK_RBUTTON, VK_MBUTTON }) {

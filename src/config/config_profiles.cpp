@@ -783,6 +783,20 @@ bool LoadProfilesConfig() {
     return status == TomlFileLoadStatus::Loaded || status == TomlFileLoadStatus::Recovered;
 }
 
+std::string FindHeldConfigFile() {
+    if (g_toolscreenPath.empty()) return std::string();
+    if (IsFileHeldByOtherProgram(g_toolscreenPath + L"\\config.toml")) return "config.toml";
+    if (IsFileHeldByOtherProgram(GetProfilesConfigPath())) return "profiles.toml";
+
+    std::string activeProfile = kDefaultProfileName;
+    std::ostringstream source;
+    source << std::ifstream(std::filesystem::path(GetProfilesConfigPath()), std::ios::binary).rdbuf();
+    toml::table tbl;
+    std::string ignored;
+    if (ParseTomlSource(source.str(), tbl, ignored)) { activeProfile = tbl["activeProfile"].value_or(activeProfile); }
+    return IsFileHeldByOtherProgram(GetProfilePath(activeProfile)) ? "profile " + activeProfile : std::string();
+}
+
 void SaveProfilesConfig() {
     std::lock_guard<std::mutex> lock(g_profilesMutex);
     if (!SaveProfilesConfigLocked()) {

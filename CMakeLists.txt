@@ -1142,6 +1142,7 @@ set(TOOLSCREEN_GUI_INTEGRATION_TEST_CASES
     log-compression-roundtrip
     log-concurrent-flush-keeps-lines
     log-windows-error-text
+    log-early-init-lines
     settings-validate-image-file-non-ascii-path
     settings-validate-image-file-missing-share
     settings-upload-redacts-browser-overlays
@@ -1357,6 +1358,8 @@ set(TOOLSCREEN_GUI_INTEGRATION_TEST_CASES
     config-load-window-overlay-color-key-default-sensitivity
     config-load-browser-overlay-color-key-default-sensitivity
     config-load-repairs-bundled-font
+    config-load-unreadable-folder
+    config-load-held-file
     mode-mirror-render-screen-anchors
     mode-mirror-render-viewport-anchors
     mode-mirror-render-screen-anchor-size-matrix
@@ -1467,7 +1470,9 @@ set(TOOLSCREEN_GUI_INTEGRATION_TEST_CASES
     vulkan-camera-releases-imports-before-unmap
     vulkan-gui-hotkey-poll-ignores-gaps
     vulkan-gui-hotkey-mouse-buttons
+    vulkan-missed-by-toolscreen-warning
     vulkan-fake-driver-tracking
+    vulkan-loader-before-toolscreen
     hook-input-override-record
     hook-game-texture-matches-render-size
     hook-present-blit-without-direct-state-access
@@ -1481,6 +1486,8 @@ set(TOOLSCREEN_GUI_INTEGRATION_TEST_CASES
     hook-sdl-display-change-resends-mode-size
     hook-sdl-grabbed-mouse-stays-in-window
     hook-sdl-fullscreen-exit-restores-size
+    hook-failure-keeps-others
+    hook-second-copy
     profile-apply-fields-roundtrip
     profile-keeps-drawing-settings
     profile-profiles-config-roundtrip
@@ -1636,6 +1643,16 @@ add_library(toolscreen_fake_lwjgl SHARED tests/fake_lwjgl.cpp)
 target_include_directories(toolscreen_fake_lwjgl PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 toolscreen_configure_target_outputs(toolscreen_fake_lwjgl)
 add_dependencies(toolscreen_startup_lifecycle_tests toolscreen_fake_lwjgl)
+
+# Stand-in vulkan-1.dll. It has its own folder so that no other test loads it instead of the real one.
+add_library(toolscreen_fake_vulkan_loader SHARED tests/fake_vulkan_loader.cpp)
+target_include_directories(toolscreen_fake_vulkan_loader PRIVATE ${vulkan_headers_SOURCE_DIR}/include)
+set_target_properties(toolscreen_fake_vulkan_loader PROPERTIES
+    OUTPUT_NAME vulkan-1
+    RUNTIME_OUTPUT_DIRECTORY "${TOOLSCREEN_ARTIFACT_ROOT}/$<CONFIG>/fake_vulkan"
+    ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/lib/$<CONFIG>/fake_vulkan"
+)
+add_dependencies(toolscreen_gui_integration_tests toolscreen_fake_vulkan_loader)
 
 if(MSVC)
     target_compile_options(toolscreen_startup_lifecycle_tests PRIVATE /W3 /MP /EHsc)

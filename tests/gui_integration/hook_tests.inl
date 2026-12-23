@@ -724,3 +724,68 @@ void RunHookSdlFullscreenExitRestoresSizeTest(TestRunMode runMode = TestRunMode:
     game.ApplyWindowed(false);
     expectSize(thin, "With the setting off");
 }
+
+static int WINAPI ReplacementForFailureTest() { return 2; }
+
+void RunHookFailureKeepsOthersTest(TestRunMode runMode = TestRunMode::Automated) {
+    (void)runMode;
+    // A function that returns 1 and can be hooked, and one that is too short: a single ret before other code.
+    auto* code = static_cast<unsigned char*>(VirtualAlloc(nullptr, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
+    Expect(code != nullptr, "Expected memory for the test functions.");
+    std::memset(code, 0xCC, 4096);
+    const unsigned char good[] = { 0xB8, 1, 0, 0, 0, 0x90, 0x90, 0x90, 0x90, 0xC3 };
+    const unsigned char tooShort[] = { 0xC3, 0x93, 0x48, 0x89, 0xC8, 0xC3, 0x48, 0x31, 0xC0, 0xC3 };
+    std::memcpy(code, good, sizeof(good));
+    std::memcpy(code + 256, tooShort, sizeof(tooShort));
+    std::memcpy(code + 512, good, sizeof(good));
+
+    const MH_STATUS initialized = MH_Initialize();
+    void* original = nullptr;
+    for (size_t offset : { 0, 256, 512 }) {
+        Expect(MH_CreateHook(code + offset, reinterpret_cast<void*>(&ReplacementForFailureTest), &original) == MH_OK,
+               "Expected to create the test hook.");
+    }
+    KeepHooksIndependent();
+    const bool enabled = EnableCreatedHooks();
+    const size_t failed = g_failedHookCount;
+    const auto call = [&](size_t offset) { return reinterpret_cast<int(WINAPI*)()>(code + offset)(); };
+    const int first = call(0), last = call(512);
+    const bool shortUntouched = std::memcmp(code + 256, tooShort, sizeof(tooShort)) == 0;
+    const bool enabledAgain = EnableCreatedHooks();
+    const size_t failedAgain = g_failedHookCount;
+    // The function can be hooked now, as when another program was changing it before.
+    std::memcpy(code + 256, good, sizeof(good));
+    const bool enabledLate = EnableCreatedHooks() && g_failedHookCount == 0 && call(256) == 2 && call(0) == 2;
+
+    MH_SetBulkOperationMode(FALSE, nullptr);
+    for (size_t offset : { 0, 256, 512 }) { MH_RemoveHook(code + offset); }
+    if (initialized == MH_OK) { MH_Uninitialize(); }
+    VirtualFree(code, 0, MEM_RELEASE);
+    Expect(enabled && first == 2 && last == 2, "Expected the other hooks to work when one cannot be installed.");
+    Expect(failed == 1 && shortUntouched, "Expected the function that cannot be hooked to stay unchanged and be counted.");
+    Expect(enabledAgain && failedAgain == 1, "Expected another attempt to be safe.");
+    Expect(enabledLate, "Expected a later attempt to install the missing hook.");
+}
+
+void RunHookSecondCopyTest(TestRunMode runMode = TestRunMode::Automated) {
+    (void)runMode;
+    const std::filesystem::path root = PrepareCaseDirectory("hook_second_copy");
+    HMODULE self = GetModuleHandleW(nullptr);
+    HANDLE first = NULL;
+    Expect(FindActiveCopy(self, first).empty() && first != NULL, "Expected the first copy to start.");
+    HANDLE second = NULL;
+    Expect(!FindActiveCopy(self, second).empty() && second == NULL, "Expected the second copy to find the first one.");
+    CloseHandle(first);
+    Expect(FindActiveCopy(self, first).empty() && first != NULL, "Expected a copy to start after the first one was unloaded.");
+    CloseHandle(first);
+
+    // Any Toolscreen.dll without the new export counts as an older version.
+    wchar_t exe[MAX_PATH]{};
+    GetModuleFileNameW(nullptr, exe, MAX_PATH);
+    std::filesystem::copy_file(std::filesystem::path(exe).parent_path() / "toolscreen_fake_glfw.dll", root / "Toolscreen.dll");
+    HMODULE old = LoadLibraryW((root / "Toolscreen.dll").c_str());
+    Expect(old != nullptr, "Expected the stand-in for an older version to load.");
+    const std::wstring found = FindActiveCopy(self, first);
+    FreeLibrary(old);
+    Expect(std::filesystem::path(found).filename() == L"Toolscreen.dll" && first == NULL, "Expected an older version to be found.");
+}
