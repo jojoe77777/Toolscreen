@@ -24,6 +24,7 @@
 #include <mutex>
 #include <atomic>
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <condition_variable>
 #include <cstring>
@@ -31,6 +32,7 @@
 #include <functional>
 #include <limits>
 #include <type_traits>
+#include <unordered_map>
 #include <unordered_set>
 #include <mscat.h>
 
@@ -47,8 +49,85 @@ std::mutex g_seenHashesMutex;
 std::unordered_set<std::string> g_seenHashes;
 // Modules logged without a signature check. Kept apart so a later load that does check signatures still logs the signer.
 std::unordered_set<std::string> g_seenUncheckedHashes;
-// Path and hash of each module the analysis worker has logged with its signer, so the initial scan does not repeat it.
-std::unordered_set<std::wstring> g_loggedModules;
+
+// Size and times of a file. While they stay the same, results for the file are kept instead of reading it again.
+struct FileStamp {
+    ULONGLONG size = 0;
+    ULONGLONG created = 0;
+    ULONGLONG modified = 0;
+    bool operator==(const FileStamp& other) const {
+        return size == other.size && created == other.created && modified == other.modified;
+    }
+};
+
+// Takes WIN32_FILE_ATTRIBUTE_DATA or BY_HANDLE_FILE_INFORMATION.
+template <typename Data>
+FileStamp MakeFileStamp(const Data& data) {
+    const auto join = [](DWORD high, DWORD low) { return (static_cast<ULONGLONG>(high) << 32) | low; };
+    FileStamp stamp;
+    stamp.size = join(data.nFileSizeHigh, data.nFileSizeLow);
+    stamp.created = join(data.ftCreationTime.dwHighDateTime, data.ftCreationTime.dwLowDateTime);
+    stamp.modified = join(data.ftLastWriteTime.dwHighDateTime, data.ftLastWriteTime.dwLowDateTime);
+    return stamp;
+}
+
+bool ReadFileStamp(const std::wstring& path, FileStamp& stamp) {
+    WIN32_FILE_ATTRIBUTE_DATA data = {};
+    if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &data)) {
+        return false;
+    }
+    stamp = MakeFileStamp(data);
+    return true;
+}
+
+constexpr size_t kMaxCachedFiles = 8192;
+
+// Files that have been hashed, by path. signerKnown: this content is logged with its signer. pathLogged: under this path.
+struct AnalyzedFile {
+    FileStamp stamp;
+    bool signerKnown;
+    bool pathLogged;
+};
+std::mutex g_analyzedFilesMutex;
+std::unordered_map<std::wstring, AnalyzedFile> g_analyzedFiles;
+
+bool FindAnalyzedFile(const std::wstring& path, const FileStamp& stamp, AnalyzedFile& file) {
+    std::lock_guard<std::mutex> lock(g_analyzedFilesMutex);
+    const auto it = g_analyzedFiles.find(path);
+    if (it == g_analyzedFiles.end() || !(it->second.stamp == stamp)) {
+        return false;
+    }
+    file = it->second;
+    return true;
+}
+
+AnalyzedFile& AnalyzedFileEntry(const std::wstring& path, const FileStamp& stamp) {
+    if (g_analyzedFiles.size() >= kMaxCachedFiles) {
+        g_analyzedFiles.clear();
+    }
+    AnalyzedFile& entry = g_analyzedFiles[path];
+    if (!(entry.stamp == stamp)) {
+        entry = AnalyzedFile{ stamp };
+    }
+    return entry;
+}
+
+void RememberAnalyzedFile(const std::wstring& path, const FileStamp& stamp, bool signerKnown) {
+    std::lock_guard<std::mutex> lock(g_analyzedFilesMutex);
+    AnalyzedFile& entry = AnalyzedFileEntry(path, stamp);
+    entry.signerKnown = entry.signerKnown || signerKnown;
+}
+
+// The initial scan and the analysis worker can reach the same file at once. The first one to claim it logs it.
+bool ClaimFileForLogging(const std::wstring& path, const FileStamp& stamp) {
+    std::lock_guard<std::mutex> lock(g_analyzedFilesMutex);
+    AnalyzedFile& entry = AnalyzedFileEntry(path, stamp);
+    if (entry.pathLogged) {
+        return false;
+    }
+    entry.signerKnown = entry.pathLogged = true;
+    return true;
+}
 
 #ifndef LIBLOGGER_VERSION_STR
 #define LIBLOGGER_VERSION_STR "1.1.2"
@@ -229,6 +308,7 @@ LoadLibraryExW_t pOriginalLoadLibraryExW = nullptr;
 
 typedef HMODULE(WINAPI* LoadLibraryExA_t)(LPCSTR lpLibFileName, HANDLE hFile, DWORD dwFlags);
 LoadLibraryExA_t pOriginalLoadLibraryExA = nullptr;
+LoadLibraryExW_t pOriginalKernelBaseLoadLibraryExW = nullptr;
 
 // Trust verification may load supporting Windows DLLs. Let those nested loads
 // pass through so the LoadLibrary hooks do not recursively verify themselves.
@@ -350,7 +430,7 @@ std::wstring CalculateSHA512(LPCWSTR filePath, std::vector<char>& contents) {
     return result;
 }
 
-// LoadLibrary calls wait for this check, so it must not go online for revocation lists or certificates.
+// Signature checks never go online for revocation lists or certificates.
 constexpr DWORD kOfflineTrustFlags = WTD_REVOCATION_CHECK_NONE | WTD_CACHE_ONLY_URL_RETRIEVAL;
 
 std::wstring GetSignerName(LPCWSTR filePath) {
@@ -610,24 +690,267 @@ std::wstring ResolveLoadLibraryPath(LPCWSTR requestedPath) {
 std::wstring GetLoadedModulePath(HMODULE hModule);
 
 HMODULE PinModuleLoadedFromPath(const std::wstring& resolvedPath) noexcept {
-    HMODULE loaded = nullptr;
-    if (!GetModuleHandleExW(0, resolvedPath.c_str(), &loaded) || !loaded) {
-        return nullptr;
-    }
-    try {
-        const std::wstring loadedPath = GetLoadedModulePath(loaded);
-        if (!loadedPath.empty() &&
-            CompareStringOrdinal(loadedPath.c_str(), -1, resolvedPath.c_str(), -1, TRUE) == CSTR_EQUAL) {
-            return loaded;
+    // Windows opens the file to find a module by its full path, and only compares names to find it by its name. Search by
+    // path only when another module with the same name is loaded.
+    const wchar_t* separator = wcsrchr(resolvedPath.c_str(), L'\\');
+    for (const wchar_t* name : { separator ? separator + 1 : resolvedPath.c_str(), resolvedPath.c_str() }) {
+        HMODULE loaded = nullptr;
+        if (!GetModuleHandleExW(0, name, &loaded) || !loaded) {
+            return nullptr;
         }
-    } catch (...) {
+        try {
+            const std::wstring loadedPath = GetLoadedModulePath(loaded);
+            if (!loadedPath.empty() &&
+                CompareStringOrdinal(loadedPath.c_str(), -1, resolvedPath.c_str(), -1, TRUE) == CSTR_EQUAL) {
+                return loaded;
+            }
+        } catch (...) {
+        }
+        FreeLibrary(loaded);
     }
-    FreeLibrary(loaded);
     return nullptr;
 }
 
+bool IsFullPath(LPCWSTR path) {
+    return path && path[0] != L'\0' && (path[1] == L':' || (path[0] == L'\\' && path[1] == L'\\'));
+}
+
+// A full path that names one file as it is: nothing to search for, no extension to add.
+bool IsPlainFullPath(LPCWSTR path) {
+    if (!IsFullPath(path) || wcschr(path, L'/') || wcsstr(path, L"\\.")) {
+        return false;
+    }
+    const wchar_t* name = wcsrchr(path, L'\\');
+    return name && wcschr(name, L'.');
+}
+
+// Reads the signature embedded in a file, and nothing else but its headers. Empty for a file without one.
+std::string ReadEmbeddedSignature(LPCWSTR filePath, FileStamp& stamp, bool& hasStamp) {
+    hasStamp = false;
+    ScopedHandle file(CreateFileW(filePath, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                                  OPEN_EXISTING, 0, nullptr));
+    if (file.get() == INVALID_HANDLE_VALUE) {
+        return {};
+    }
+    BY_HANDLE_FILE_INFORMATION information = {};
+    if (GetFileInformationByHandle(file.get(), &information)) {
+        stamp = MakeFileStamp(information);
+        hasStamp = true;
+    }
+    const auto readAt = [&file](LONGLONG offset, void* data, DWORD size) {
+        LARGE_INTEGER position;
+        position.QuadPart = offset;
+        DWORD bytesRead = 0;
+        return SetFilePointerEx(file.get(), position, nullptr, FILE_BEGIN) &&
+            ReadFile(file.get(), data, size, &bytesRead, nullptr) && bytesRead == size;
+    };
+
+    IMAGE_DOS_HEADER dosHeader = {};
+    if (!readAt(0, &dosHeader, sizeof(dosHeader)) || dosHeader.e_magic != IMAGE_DOS_SIGNATURE || dosHeader.e_lfanew < 0) {
+        return {};
+    }
+#ifdef _WIN64
+    constexpr WORD kOptionalHeaderMagic = IMAGE_NT_OPTIONAL_HDR64_MAGIC;
+#else
+    constexpr WORD kOptionalHeaderMagic = IMAGE_NT_OPTIONAL_HDR32_MAGIC;
+#endif
+    // A DLL of another bitness fails to load anyway.
+    IMAGE_NT_HEADERS ntHeaders = {};
+    if (!readAt(dosHeader.e_lfanew, &ntHeaders, sizeof(ntHeaders)) || ntHeaders.Signature != IMAGE_NT_SIGNATURE ||
+        ntHeaders.OptionalHeader.Magic != kOptionalHeaderMagic ||
+        ntHeaders.OptionalHeader.NumberOfRvaAndSizes <= IMAGE_DIRECTORY_ENTRY_SECURITY) {
+        return {};
+    }
+
+    // This directory holds a file offset instead of an RVA.
+    const IMAGE_DATA_DIRECTORY& signature = ntHeaders.OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_SECURITY];
+    constexpr DWORD kMaxSignatureSize = 16 * 1024 * 1024;
+    if (signature.VirtualAddress == 0 || signature.Size == 0 || signature.Size > kMaxSignatureSize) {
+        return {};
+    }
+    std::string data(signature.Size, '\0');
+    if (!readAt(signature.VirtualAddress, &data[0], signature.Size)) {
+        return {};
+    }
+    return data;
+}
+
+// True when a blocked vendor's name occurs anywhere in the signature. Nearly every DLL is done after this.
+bool SignatureMentionsBlockedVendor(std::string text) {
+    // Certificates store names with one or two bytes per character. Without the zero bytes both look the same.
+    const auto toLower = [](wchar_t c) { return static_cast<char>(c >= L'A' && c <= L'Z' ? c - L'A' + L'a' : c); };
+    text.erase(std::remove(text.begin(), text.end(), '\0'), text.end());
+    std::transform(text.begin(), text.end(), text.begin(), [&](char c) { return toLower(static_cast<unsigned char>(c)); });
+    for (const wchar_t* blockedVendor : kBlockedSignerVendors) {
+        std::string name;
+        for (const wchar_t* c = blockedVendor; *c != L'\0'; ++c) {
+            name.push_back(toLower(*c));
+        }
+        if (text.find(name) != std::string::npos) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Appends the signer names of a PKCS #7 signature and of the signatures nested in it. The names are not verified: that
+// would need the whole file, and offline some valid signatures cannot be verified.
+void AppendSignerNames(const BYTE* data, DWORD size, std::wstring& names, int depth = 0) {
+    CRYPT_DATA_BLOB blob = { size, const_cast<BYTE*>(data) };
+    HCERTSTORE store = nullptr;
+    HCRYPTMSG message = nullptr;
+    if (!CryptQueryObject(CERT_QUERY_OBJECT_BLOB, &blob, CERT_QUERY_CONTENT_FLAG_PKCS7_SIGNED, CERT_QUERY_FORMAT_FLAG_BINARY,
+                          0, nullptr, nullptr, nullptr, &store, &message, nullptr)) {
+        return;
+    }
+    const std::unique_ptr<void, void (*)(void*)> storeCloser(store, [](void* s) { CertCloseStore(s, 0); });
+    const std::unique_ptr<void, void (*)(void*)> messageCloser(message, [](void* m) { CryptMsgClose(m); });
+    const auto getParameter = [message](DWORD type, DWORD index) {
+        DWORD length = 0;
+        std::vector<BYTE> value;
+        if (CryptMsgGetParam(message, type, index, nullptr, &length) && length > 0) {
+            value.resize(length);
+            if (!CryptMsgGetParam(message, type, index, value.data(), &length)) {
+                value.clear();
+            }
+        }
+        return value;
+    };
+
+    const std::vector<BYTE> count = getParameter(CMSG_SIGNER_COUNT_PARAM, 0);
+    const DWORD signerCount = count.size() >= sizeof(DWORD) ? *reinterpret_cast<const DWORD*>(count.data()) : 0;
+    for (DWORD index = 0; index < signerCount; ++index) {
+        std::vector<BYTE> signer = getParameter(CMSG_SIGNER_CERT_INFO_PARAM, index);
+        PCCERT_CONTEXT certificate = signer.empty() ? nullptr :
+            CertGetSubjectCertificateFromStore(store, X509_ASN_ENCODING | PKCS_7_ASN_ENCODING,
+                                               reinterpret_cast<PCERT_INFO>(signer.data()));
+        if (certificate) {
+            wchar_t name[256] = {};
+            CertGetNameStringW(certificate, CERT_NAME_SIMPLE_DISPLAY_TYPE, 0, nullptr, name, static_cast<DWORD>(std::size(name)));
+            CertFreeCertificateContext(certificate);
+            names += name;
+            names += L"; ";
+        }
+
+        const std::vector<BYTE> attributeData = getParameter(CMSG_SIGNER_UNAUTH_ATTR_PARAM, index);
+        if (attributeData.empty() || depth >= 4) {
+            continue;
+        }
+        const auto* attributes = reinterpret_cast<const CRYPT_ATTRIBUTES*>(attributeData.data());
+        for (DWORD i = 0; i < attributes->cAttr; ++i) {
+            const CRYPT_ATTRIBUTE& attribute = attributes->rgAttr[i];
+            if (std::strcmp(attribute.pszObjId, szOID_NESTED_SIGNATURE) != 0) {
+                continue;
+            }
+            for (DWORD v = 0; v < attribute.cValue; ++v) {
+                AppendSignerNames(attribute.rgValue[v].pbData, attribute.rgValue[v].cbData, names, depth + 1);
+            }
+        }
+    }
+}
+
+// The signer names in an embedded signature, separated by "; ".
+std::wstring GetClaimedSigners(const std::string& signature) {
+    std::wstring names;
+    constexpr size_t kHeaderSize = offsetof(WIN_CERTIFICATE, bCertificate);
+    for (size_t offset = 0; offset <= signature.size() && signature.size() - offset > kHeaderSize;) {
+        WIN_CERTIFICATE header = {};
+        std::memcpy(&header, signature.data() + offset, kHeaderSize);
+        if (header.dwLength <= kHeaderSize || header.dwLength > signature.size() - offset) {
+            break;
+        }
+        if (header.wCertificateType == WIN_CERT_TYPE_PKCS_SIGNED_DATA) {
+            AppendSignerNames(reinterpret_cast<const BYTE*>(signature.data()) + offset + kHeaderSize,
+                              header.dwLength - static_cast<DWORD>(kHeaderSize), names);
+        }
+        offset += (static_cast<size_t>(header.dwLength) + 7) & ~static_cast<size_t>(7);
+    }
+    return names;
+}
+
+bool HasBlockedSigner(const std::string& signature) {
+    if (signature.empty() || !SignatureMentionsBlockedVendor(signature)) {
+        return false;
+    }
+    const std::wstring signerNames = GetClaimedSigners(signature);
+    for (const wchar_t* blockedVendor : kBlockedSignerVendors) {
+        if (ContainsOrdinalIgnoreCase(signerNames, blockedVendor)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Full paths blocked so far. Windows tries to load a refused message hook DLL again and again, so repeats must be cheap
+// and are logged only once.
+std::mutex g_blockedPathsMutex;
+std::unordered_set<std::wstring> g_blockedPaths;
+
+bool WasPathBlocked(LPCWSTR requestedPath) {
+    if (!IsFullPath(requestedPath)) {
+        return false;
+    }
+    std::lock_guard<std::mutex> lock(g_blockedPathsMutex);
+    return !g_blockedPaths.empty() && g_blockedPaths.count(requestedPath) > 0;
+}
+
+// Files whose signer is not blocked, by full path.
+struct AllowedFile {
+    FileStamp stamp;
+    ULONGLONG checkedAt = 0;
+};
+std::mutex g_allowedFilesMutex;
+std::unordered_map<std::wstring, AllowedFile> g_allowedFiles;
+
+bool IsFileAllowed(const std::wstring& resolvedPath) {
+    // Even asking for the time of a file is slow compared with the rest, so do not repeat it in a burst of loads.
+    constexpr ULONGLONG kTrustedForMs = 2000;
+    const ULONGLONG now = GetTickCount64();
+    AllowedFile known;
+    bool isKnown = false;
+    {
+        std::lock_guard<std::mutex> lock(g_allowedFilesMutex);
+        const auto it = g_allowedFiles.find(resolvedPath);
+        if (it != g_allowedFiles.end()) {
+            known = it->second;
+            isKnown = true;
+        }
+    }
+    if (isKnown && now - known.checkedAt < kTrustedForMs) {
+        return true;
+    }
+
+    AllowedFile current;
+    current.checkedAt = now;
+    if (!isKnown || !ReadFileStamp(resolvedPath, current.stamp) || !(current.stamp == known.stamp)) {
+        bool hasStamp = false;
+        if (HasBlockedSigner(ReadEmbeddedSignature(resolvedPath.c_str(), current.stamp, hasStamp))) {
+            return false;
+        }
+        if (!hasStamp) {
+            return true;
+        }
+    }
+    std::lock_guard<std::mutex> lock(g_allowedFilesMutex);
+    if (g_allowedFiles.size() >= kMaxCachedFiles) {
+        g_allowedFiles.clear();
+    }
+    g_allowedFiles[resolvedPath] = current;
+    return true;
+}
+
+// Leaves blockedPath empty when the block has been logged before.
 bool ShouldBlockLoadLibrary(LPCWSTR requestedPath, std::wstring& blockedPath, HMODULE& pinnedModule) {
-    std::wstring resolvedPath = ResolveLoadLibraryPath(requestedPath);
+    if (WasPathBlocked(requestedPath)) {
+        return true;
+    }
+    // A name without a folder gets whatever is loaded under that name, as in LoadLibrary itself.
+    if (requestedPath && requestedPath[0] != L'\0' && !wcspbrk(requestedPath, L"\\/:") &&
+        GetModuleHandleExW(0, requestedPath, &pinnedModule)) {
+        return false;
+    }
+
+    std::wstring resolvedPath = IsPlainFullPath(requestedPath) ? requestedPath : ResolveLoadLibraryPath(requestedPath);
     if (resolvedPath.empty()) {
         return false;
     }
@@ -637,21 +960,17 @@ bool ShouldBlockLoadLibrary(LPCWSTR requestedPath, std::wstring& blockedPath, HM
         return false;
     }
 
-    // GetSignerName returns a signer only after WinVerifyTrust accepts the
-    // embedded or catalog signature. Invalid and unsigned files stay allowed.
-    std::wstring signerName = GetSignerName(resolvedPath.c_str());
-    bool isBlockedVendor = false;
-    for (const wchar_t* blockedVendor : kBlockedSignerVendors) {
-        if (ContainsOrdinalIgnoreCase(signerName, blockedVendor)) {
-            isBlockedVendor = true;
-            break;
-        }
-    }
-    if (!isBlockedVendor) {
+    if (IsFileAllowed(resolvedPath)) {
         return false;
     }
 
-    blockedPath = std::move(resolvedPath);
+    std::lock_guard<std::mutex> lock(g_blockedPathsMutex);
+    if (IsFullPath(requestedPath)) {
+        g_blockedPaths.insert(requestedPath);
+    }
+    if (g_blockedPaths.insert(resolvedPath).second || resolvedPath == requestedPath) {
+        blockedPath = std::move(resolvedPath);
+    }
     return true;
 }
 
@@ -685,9 +1004,9 @@ bool IsProcessShuttingDown() {
 }
 
 // True while this thread holds the loader lock, e.g. a LoadLibrary call from inside another DLL's DllMain (glfw.dll
-// and JNA's dispatch DLL both do this during game startup). WinVerifyTrust can wait on a new thread-pool worker
-// there, and that worker cannot start until the loader lock is released, so the whole process deadlocks. Skip
-// signature work then; this matches the existing fail-open policy.
+// and JNA's dispatch DLL both do this during game startup). Signature work can wait for another thread there, and that
+// thread may need the loader lock, so the whole process deadlocks (WinVerifyTrust did this). Skip signature work then;
+// this matches the existing fail-open policy.
 bool CurrentThreadOwnsLoaderLock() {
     const auto* peb = reinterpret_cast<const BYTE*>(NtCurrentTeb()->ProcessEnvironmentBlock);
 #ifdef _WIN64
@@ -1228,10 +1547,6 @@ bool IsValidSha512(const std::wstring& hash) {
     });
 }
 
-std::wstring LoggedModuleKey(const std::wstring& path, const std::wstring& hash) {
-    return path + L"|" + hash;
-}
-
 void ReleaseUnhookedModules() noexcept;
 
 void RunInitialScanOptimized() {
@@ -1272,6 +1587,13 @@ void RunInitialScanOptimized() {
         if (Module32FirstW(hModuleSnap.get(), &me32)) {
             do {
                 try {
+                    FileStamp stamp;
+                    const bool hasStamp = ReadFileStamp(me32.szExePath, stamp);
+                    AnalyzedFile earlier = {};
+                    if (hasStamp && FindAnalyzedFile(me32.szExePath, stamp, earlier) && earlier.pathLogged) {
+                        continue;
+                    }
+
                     // The game does its heaviest loading now, so reading and hashing let it go first, but not for long:
                     // the log should be complete soon. A signature check at low priority can take 30 s on a busy CPU.
                     if (GetTickCount64() - scanStart < 10000) {
@@ -1279,11 +1601,8 @@ void RunInitialScanOptimized() {
                     }
                     ModuleFile file = ReadModuleFile(me32.szExePath);
                     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL);
-                    if (IsValidSha512(file.hash)) {
-                        std::lock_guard<std::mutex> lock(g_seenHashesMutex);
-                        if (g_loggedModules.count(LoggedModuleKey(me32.szExePath, file.hash)) > 0) {
-                            continue;
-                        }
+                    if (hasStamp && IsValidSha512(file.hash) && !ClaimFileForLogging(me32.szExePath, stamp)) {
+                        continue;
                     }
 
                     // Analyze module and log immediately using JNI references
@@ -1404,17 +1723,33 @@ void HandleLoadedModule(HMODULE hModule) noexcept {
         // Defer expensive module analysis to the analysis worker.
         QueueModuleAnalysis([path = std::move(loadedPath)]() {
             try {
+                FileStamp stamp;
+                const bool hasStamp = ReadFileStamp(path, stamp);
+                AnalyzedFile earlier = {};
+                if (hasStamp && FindAnalyzedFile(path, stamp, earlier) && earlier.signerKnown) {
+                    return;
+                }
+
                 ModuleFile file = ReadModuleFile(path);
                 std::string hash = ConvertWcharToChar(file.hash);
 
                 // Hash failures must not deduplicate unrelated modules under a
                 // shared error string.
                 if (IsValidSha512(file.hash)) {
-                    std::lock_guard<std::mutex> lock(g_seenHashesMutex);
-                    if (g_seenHashes.count(hash) > 0) {
+                    bool isNew = false;
+                    {
+                        std::lock_guard<std::mutex> lock(g_seenHashesMutex);
+                        isNew = g_seenHashes.insert(hash).second;
+                    }
+                    if (!isNew) {
+                        if (hasStamp) {
+                            RememberAnalyzedFile(path, stamp, true);
+                        }
                         return;
                     }
-                    g_seenHashes.insert(hash);
+                    if (hasStamp && !ClaimFileForLogging(path, stamp)) {
+                        return;
+                    }
                 } else {
                     // Let the next load try again.
                     ForgetQueuedModulePaths();
@@ -1422,8 +1757,6 @@ void HandleLoadedModule(HMODULE hModule) noexcept {
 
                 ModuleInfo info = AnalyzeModule(path, std::move(file));
                 LogModuleToMinecraft(info);
-                std::lock_guard<std::mutex> lock(g_seenHashesMutex);
-                g_loggedModules.insert(LoggedModuleKey(info.path, info.hash));
             } catch (const std::exception& e) {
                 LogErrorToMinecraft("ModuleAnalysisError", std::string(e.what()));
             } catch (...) {
@@ -1465,8 +1798,18 @@ thread_local std::vector<std::wstring>* g_hookedLoadModules = nullptr;
 void QueueUnhookedModule(std::wstring modulePath) {
     QueueModuleAnalysis([path = std::move(modulePath)]() {
         try {
+            FileStamp stamp;
+            const bool hasStamp = ReadFileStamp(path, stamp);
+            AnalyzedFile earlier = {};
+            if (hasStamp && FindAnalyzedFile(path, stamp, earlier)) {
+                return;
+            }
+
             ModuleFile file = ReadModuleFile(path);
             if (IsValidSha512(file.hash)) {
+                if (hasStamp) {
+                    RememberAnalyzedFile(path, stamp, false);
+                }
                 const std::string hash = ConvertWcharToChar(file.hash);
                 std::lock_guard<std::mutex> lock(g_seenHashesMutex);
                 if (g_seenHashes.count(hash) > 0 || !g_seenUncheckedHashes.insert(hash).second) {
@@ -1576,6 +1919,9 @@ private:
 };
 
 void HandleBlockedModule(const std::wstring& blockedPath) noexcept {
+    if (blockedPath.empty()) {
+        return;
+    }
     try {
         QueueModuleAnalysis([path = blockedPath]() {
             try {
@@ -1680,6 +2026,57 @@ HMODULE WINAPI DetourLoadLibraryExA(LPCSTR lpLibFileName, HANDLE hFile, DWORD dw
     return hModule;
 }
 
+// Windows components and message hooks load DLLs through KernelBase, past the hooks above. Those DLLs are only blocked
+// here; OnDllNotification logs them. Programs that get into the game this way pass a full path.
+HMODULE WINAPI DetourKernelBaseLoadLibraryExW(LPCWSTR lpLibFileName, HANDLE hFile, DWORD dwFlags) {
+    constexpr DWORD kResourceOnlyFlags =
+        LOAD_LIBRARY_AS_DATAFILE | LOAD_LIBRARY_AS_DATAFILE_EXCLUSIVE | LOAD_LIBRARY_AS_IMAGE_RESOURCE;
+    // The hooks above end up here too, after their own check.
+    if (g_hookedLoadModules || (dwFlags & kResourceOnlyFlags) != 0 || !IsFullPath(lpLibFileName)) {
+        return pOriginalKernelBaseLoadLibraryExW(lpLibFileName, hFile, dwFlags);
+    }
+
+    const DWORD lastError = GetLastError();
+    std::wstring blockedPath;
+    HMODULE pinnedModule = nullptr;
+    if (IsBlockedLoadLibraryRequest(lpLibFileName, blockedPath, pinnedModule)) {
+        HandleBlockedModule(blockedPath);
+        SetLastError(ERROR_ACCESS_DENIED);
+        return nullptr;
+    }
+
+    SetLastError(lastError);
+    HMODULE hModule = pOriginalKernelBaseLoadLibraryExW(lpLibFileName, hFile, dwFlags);
+    if (pinnedModule) {
+        const DWORD loadError = GetLastError();
+        FreeLibrary(pinnedModule);
+        SetLastError(loadError);
+    }
+    return hModule;
+}
+
+using LoadLibraryCode = std::array<BYTE, 16>;
+
+LoadLibraryCode ReadLoadLibraryCode(const void* function) {
+    LoadLibraryCode code = {};
+    if (function) {
+        std::memcpy(code.data(), function, code.size());
+    }
+    return code;
+}
+
+void HookKernelBaseLoadLibrary(void* target) {
+    if (!target || MH_CreateHook(target, &DetourKernelBaseLoadLibraryExW,
+                                 reinterpret_cast<LPVOID*>(&pOriginalKernelBaseLoadLibraryExW)) != MH_OK) {
+        LogErrorToMinecraft("HookError", "Could not hook LoadLibraryExW in KernelBase");
+        return;
+    }
+    if (MH_EnableHook(target) != MH_OK) {
+        MH_RemoveHook(target);
+        LogErrorToMinecraft("HookError", "Could not enable the LoadLibraryExW hook in KernelBase");
+    }
+}
+
 void RunBackgroundWorkers() {
     try {
         std::thread(RunModuleAnalysisWorker).detach();
@@ -1712,6 +2109,10 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
         // Initialize MinHook
         if (MH_Initialize() != MH_OK) return FALSE;
 
+        void* kernelBaseLoadLibrary =
+            reinterpret_cast<void*>(GetProcAddress(GetModuleHandleW(L"kernelbase.dll"), "LoadLibraryExW"));
+        const LoadLibraryCode kernelBaseCode = ReadLoadLibraryCode(kernelBaseLoadLibrary);
+
         // Create hooks for every public LoadLibrary entry point.
         if (MH_CreateHook(&LoadLibraryW, &DetourLoadLibraryW, reinterpret_cast<LPVOID*>(&pOriginalLoadLibraryW)) != MH_OK ||
             MH_CreateHook(&LoadLibraryA, &DetourLoadLibraryA, reinterpret_cast<LPVOID*>(&pOriginalLoadLibraryA)) != MH_OK ||
@@ -1725,6 +2126,11 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
         if (MH_EnableHook(MH_ALL_HOOKS) != MH_OK) {
             MH_Uninitialize();
             return FALSE;
+        }
+
+        // On ARM64 the hooks above can follow kernel32's stubs into KernelBase. They cover every load then.
+        if (kernelBaseCode == ReadLoadLibraryCode(kernelBaseLoadLibrary)) {
+            HookKernelBaseLoadLibrary(kernelBaseLoadLibrary);
         }
 
         StartDllNotifications();
