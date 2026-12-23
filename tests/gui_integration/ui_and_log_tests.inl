@@ -1343,6 +1343,37 @@ void RunProfileRecoverMissingMetadataTest(TestRunMode runMode = TestRunMode::Aut
     Expect(g_profilesConfig.activeProfile == kDefaultProfileName, "Recovered metadata should fall back to the Default active profile.");
 }
 
+void RunProfileWriteProtectedFileTest(TestRunMode runMode = TestRunMode::Automated) {
+    (void)runMode;
+    ResetProfileTestState("profile_write_protected_file");
+    Expect(CreateNewProfile("Locked"), "CreateNewProfile should create the profile under test.");
+    for (auto& profile : g_profilesConfig.profiles) {
+        if (profile.name == "Locked") { profile.sections.hotkeys = false; }
+    }
+    SaveProfilesConfig();
+
+    // As an older version left it: the sections are in profiles.toml only.
+    const std::filesystem::path path = GetProfilesDirectoryForTests() / "Locked.toml";
+    WriteRawBytesToDisk(path, "fpsLimit = 77\n");
+    SetFileAttributesW(path.c_str(), FILE_ATTRIBUTE_READONLY);
+    const ULONGLONG start = GetTickCount64();
+    LoadConfig();
+    const ULONGLONG elapsed = GetTickCount64() - start;
+    SetFileAttributesW(path.c_str(), FILE_ATTRIBUTE_NORMAL);
+    ExpectConfigLoadSucceeded("profile_write_protected_file");
+    Expect(ReadRawBytesFromDisk(path) == "fpsLimit = 77\n", "A write-protected profile should stay as it is.");
+    Expect(elapsed < 250, "A write-protected profile should not hold up the start of the game, but took " + std::to_string(elapsed) + " ms.");
+    const auto locked = [] {
+        return std::find_if(g_profilesConfig.profiles.begin(), g_profilesConfig.profiles.end(),
+                            [](const ProfileMetadata& profile) { return profile.name == "Locked"; });
+    };
+    Expect(locked() != g_profilesConfig.profiles.end() && !locked()->sections.hotkeys, "The profile should keep its list of sections.");
+
+    LoadConfig();
+    Expect(ReadRawBytesFromDisk(path).find("profileSections") != std::string::npos, "An unlocked profile should get its list of sections.");
+    Expect(!locked()->sections.hotkeys, "The list of sections should not change when the profile file gets it.");
+}
+
 void RunProfileRecoverDamagedProfileFileTest(TestRunMode runMode = TestRunMode::Automated) {
     (void)runMode;
     ResetProfileTestState("profile_recover_damaged_profile_file");
@@ -3500,6 +3531,7 @@ void RunSettingsEditsFixOldDrawingTest(TestRunMode runMode = TestRunMode::Automa
         { overlays, images, "##BorderWidthImage", { "the border of image Old" } },
         { overlays, images, "##BorderRadiusImage", { "the border of image Old", "the border corners of image Old" } },
         { overlays, windowOverlays, "##overlay_crop_t", { "the capture of window overlay Old" } },
+        { overlays, windowOverlays, "window.overlays_capture_method", { "the capture of window overlay Old" } },
         { overlays, windowOverlays, "##BorderWidthWindowOverlay", { "the border of window overlay Old" } },
         { overlays, windowOverlays, "##BorderRadiusWindowOverlay", { "the border of window overlay Old", "the border corners of window overlay Old" } },
         { overlays, browserOverlays, "##browser_sens", { "color key 2 of browser overlay Old" } },
@@ -3507,9 +3539,21 @@ void RunSettingsEditsFixOldDrawingTest(TestRunMode runMode = TestRunMode::Automa
         { overlays, browserOverlays, "##BrowserOverlayBorderRadius", { "the border of browser overlay Old", "the border corners of browser overlay Old" } },
         { inputs, tr("inputs.mouse"), "##cursor_trail_lifetime", { "the cursor trail's look" } },
         { inputs, tr("inputs.mouse"), "##cursor_trail_opacity", { "the cursor trail's look" } },
-        { inputs, tr("inputs.mouse"), "##cursor_trail_sprite_size", { "the cursor trail's look" } },
+        { inputs, tr("inputs.mouse"), "##cursor_trail_sprite_size", {} },
         { inputs, tr("inputs.mouse"), "##cursor_trail_spacing", { "cursorTrail.stampSpacingPx" } },
         { inputs, tr("inputs.keyboard"), "inputs.indicator_position", { "keyRebinds.indicatorPosition" } },
+    };
+    const auto clickLastComboItem = [&](const std::string& tab, const std::string& subTab) {
+        RenderOpenSettingsTab(window, tab, subTab);
+        const ImGuiWindow* popup = ImGui::FindWindowByName("##Combo_00");
+        Expect(popup && popup->WasActive, "Expected the list to be open.");
+        ImGuiIO& io = ImGui::GetIO();
+        io.AddMousePosEvent(popup->ContentRegionRect.GetCenter().x, popup->DC.CursorMaxPos.y - 4.0f);
+        RenderOpenSettingsTab(window, tab, subTab);
+        for (const bool down : { true, false }) {
+            io.AddMouseButtonEvent(ImGuiMouseButton_Left, down);
+            RenderOpenSettingsTab(window, tab, subTab);
+        }
     };
     DragSettingsControl(window, inputs, tr("inputs.mouse"), "cursor_trail.advanced");
     for (const Edit& edit : edits) {
@@ -3523,11 +3567,29 @@ void RunSettingsEditsFixOldDrawingTest(TestRunMode runMode = TestRunMode::Automa
 
         DragSettingsControl(window, edit.tab, edit.subTab, edit.control);
         if (edit.control == "inputs.indicator_position") { DragSettingsControl(window, edit.tab, edit.subTab, tr("label.top_right")); }
+        if (edit.control == "window.overlays_capture_method") { clickLastComboItem(edit.tab, edit.subTab); }
 
         for (const auto& [name, isOld] : GetOldDrawingSettings(g_config)) {
             Expect(isOld == expected[name],
                    "Editing " + edit.control + (isOld ? " should fix " : " should keep the old behavior of ") + name + ".");
         }
+    }
+
+    g_config = oldConfig;
+    g_config.windowOverlays.front().crop_top = 31;
+    PublishConfigSnapshot();
+    DragSettingsControl(window, overlays, windowOverlays, "window.overlays_capture_method");
+    clickLastComboItem(overlays, windowOverlays);
+    Expect(g_config.windowOverlays.front().captureMethod == "BitBlt" && g_config.windowOverlays.front().captureWindowFrame,
+           "A new capture method should not move a crop that was tuned to the title bar.");
+
+    for (const std::string mode : { "EyeZoom", "Preemptive", "Thin", "Wide", "Old" }) {
+        g_config = oldConfig;
+        PublishConfigSnapshot();
+        DragSettingsControl(window, modes, "", "modes.gradient_animation_type." + mode);
+        clickLastComboItem(modes, "");
+        Expect(FindModeOrThrow(mode).background.gradientAnimation == GradientAnimationType::Fade, "Expected the animation of mode " + mode + " to change.");
+        Expect(FindModeOrThrow(mode).background.gradientFromTop, "A new animation should not turn over the gradient of mode " + mode + ".");
     }
 }
 

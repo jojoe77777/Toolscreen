@@ -125,7 +125,8 @@ if (BeginSelectableSettingsNestedTabItem(trc("tabs.window_overlays"))) {
                                 overlay.windowTitle = windowInfo.title;
                                 overlay.windowClass = windowInfo.className;
                                 overlay.executableName = windowInfo.executableName;
-                                overlay.captureWindowFrame = false;
+                                // A crop was tuned to the old capture, so it would cut into the window without the title bar.
+                                if (!HasWindowOverlayCrop(overlay)) { overlay.captureWindowFrame = false; }
                                 g_configIsDirty = true;
                                 // Queue deferred reload to avoid blocking GUI thread
                                 QueueOverlayReload(overlay.name, overlay);
@@ -293,11 +294,12 @@ if (BeginSelectableSettingsNestedTabItem(trc("tabs.window_overlays"))) {
             ImGui::PushItemWidth(150.0f);
             if (ImGui::Combo("##captureMethod", &currentMethodIdx, captureMethods, 2)) {
                 overlay.captureMethod = captureMethods[currentMethodIdx];
-                overlay.captureWindowFrame = false;
+                if (!HasWindowOverlayCrop(overlay)) { overlay.captureWindowFrame = false; }
                 g_configIsDirty = true;
                 // Queue deferred reload to avoid blocking GUI thread
                 QueueOverlayReload(overlay.name, overlay);
             }
+            RecordConfigSearchSectionInteractionRect("window.overlays_capture_method");
             ImGui::PopItemWidth();
             if (ImGui::IsItemHovered()) {
                 ImGui::SetTooltip(trc("tooltip.capture_method"));

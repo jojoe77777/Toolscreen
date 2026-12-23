@@ -172,6 +172,11 @@ static bool WriteProfileFile(const std::string& name, const ProfileSectionSelect
     });
 }
 
+static bool IsReadOnlyFile(const std::wstring& path) {
+    const DWORD attributes = GetFileAttributesW(path.c_str());
+    return attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_READONLY) != 0;
+}
+
 static bool SaveProfileFile(const std::string& name, const ProfileSectionSelection& sections, const Config& config) {
     std::string configToml;
     return SerializeConfigToTomlString(config, configToml) && WriteProfileFile(name, sections, configToml);
@@ -465,8 +470,9 @@ static bool SyncProfilesConfigWithDiskLocked(bool seedFromCurrentConfigIfEmpty, 
             if (tbl[kProfileSectionsKey].is_array()) {
                 normalized.sections = ProfileSectionsFromToml(tbl.get(kProfileSectionsKey));
                 normalized.sectionsGuessed = false;
-            } else if (normalized.sections != ProfileSectionSelection{}) {
-                // Saved by an older version, which kept the list only in profiles.toml.
+            } else if (normalized.sections != ProfileSectionSelection{} && !IsReadOnlyFile(GetProfilePath(profileName))) {
+                // Saved by an older version, which kept the list only in profiles.toml. A profile that the user locked
+                // keeps using that list, because each failed write would hold up the start of the game.
                 WriteProfileFile(profileName, normalized.sections, source);
             }
         }

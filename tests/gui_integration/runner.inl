@@ -407,6 +407,7 @@ const auto& GetTestCaseDefinitions() {
         {"profile-selective-switch-shared-fallback", &RunProfileSelectiveSwitchSharedFallbackTest},
         {"profile-case-insensitive-collisions", &RunProfileCaseInsensitiveCollisionTest},
         {"profile-recover-missing-metadata", &RunProfileRecoverMissingMetadataTest},
+        {"profile-write-protected-file", &RunProfileWriteProtectedFileTest},
         {"profile-recover-damaged-profile-file", &RunProfileRecoverDamagedProfileFileTest},
         {"profile-recover-damaged-metadata", &RunProfileRecoverDamagedMetadataTest},
         {"profile-backup-follows-rename-and-delete", &RunProfileBackupFollowsRenameAndDeleteTest},

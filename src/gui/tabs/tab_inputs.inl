@@ -404,10 +404,7 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                             ImGui::Text(trc("cursor_trail.sprite_size"));
                             ImGui::SetNextItemWidth(sliderW);
                             if (ImGui::SliderInt("##cursor_trail_sprite_size", &trail.spriteSizePx, 4, 256, "%d px",
-                                                 ImGuiSliderFlags_AlwaysClamp)) {
-                                trail.linearFade = false;
-                                g_configIsDirty = true;
-                            }
+                                                 ImGuiSliderFlags_AlwaysClamp)) { g_configIsDirty = true; }
 
                             ImGui::Text(trc("cursor_trail.tail_size_scale"));
                             ImGui::SetNextItemWidth(sliderW);
@@ -418,17 +415,13 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
 
                             ImGui::Text(trc("cursor_trail.sprite_path"));
                             ImGui::SetNextItemWidth(sliderW);
-                            if (RenderMaskedPathInput("##cursor_trail_sprite_path", trail.spritePath)) {
-                                trail.linearFade = false;
-                                g_configIsDirty = true;
-                            }
+                            if (RenderMaskedPathInput("##cursor_trail_sprite_path", trail.spritePath)) { g_configIsDirty = true; }
                             ImGui::SameLine();
                             if (ImGui::Button((tr("button.browse") + "##cursor_trail_browse").c_str())) {
                                 ImagePickerResult result = OpenImagePickerAndValidate(
                                     g_minecraftHwnd.load(), g_toolscreenPath, g_toolscreenPath);
                                 if (result.completed && result.success) {
                                     trail.spritePath = result.path;
-                                    trail.linearFade = false;
                                     g_configIsDirty = true;
                                 }
                             }
@@ -436,7 +429,6 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                             if (ImGui::Button((tr("button.clear") + "##cursor_trail_clear").c_str())) {
                                 if (!trail.spritePath.empty()) {
                                     trail.spritePath.clear();
-                                    trail.linearFade = false;
                                     g_configIsDirty = true;
                                 }
                             }

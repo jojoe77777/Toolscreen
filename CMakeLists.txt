@@ -1493,6 +1493,7 @@ set(TOOLSCREEN_GUI_INTEGRATION_TEST_CASES
     profile-selective-switch-shared-fallback
     profile-case-insensitive-collisions
     profile-recover-missing-metadata
+    profile-write-protected-file
     profile-recover-damaged-profile-file
     profile-recover-damaged-metadata
     profile-backup-follows-rename-and-delete

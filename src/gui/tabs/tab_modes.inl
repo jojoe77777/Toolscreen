@@ -1237,9 +1237,9 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.modes"))) {
                         ImGui::SetNextItemWidth(120);
                         if (ImGui::Combo((std::string(tr("modes.gradient_animation_type")) + "##GradAnim").c_str(), &currentAnimType, animTypeNames, IM_ARRAYSIZE(animTypeNames))) {
                             mode.background.gradientAnimation = static_cast<GradientAnimationType>(currentAnimType);
-                            mode.background.gradientFromTop = false;
                             g_configIsDirty = true;
                         }
+                        RecordConfigSearchSectionInteractionRect(("modes.gradient_animation_type." + mode.id).c_str());
                         if (mode.background.gradientAnimation != GradientAnimationType::None) {
                             ImGui::SetNextItemWidth(150);
                             if (ImGui::SliderFloat((tr("modes.gradient_animation_speed") + "##GradAnimSpeed").c_str(), &mode.background.gradientAnimationSpeed, 0.1f, 5.0f, "%.1fx")) {
@@ -1552,9 +1552,9 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.modes"))) {
                         ImGui::SetNextItemWidth(120);
                         if (ImGui::Combo((tr("modes.gradient_animation_type") + "##GradAnimPreemptive").c_str(), &currentAnimType, animTypeNames, IM_ARRAYSIZE(animTypeNames))) {
                             mode.background.gradientAnimation = static_cast<GradientAnimationType>(currentAnimType);
-                            mode.background.gradientFromTop = false;
                             g_configIsDirty = true;
                         }
+                        RecordConfigSearchSectionInteractionRect(("modes.gradient_animation_type." + mode.id).c_str());
                         if (mode.background.gradientAnimation != GradientAnimationType::None) {
                             ImGui::SetNextItemWidth(150);
                             if (ImGui::SliderFloat((tr("modes.gradient_animation_speed") + "##GradAnimSpeedPreemptive").c_str(), &mode.background.gradientAnimationSpeed, 0.1f, 5.0f,
@@ -1899,9 +1899,9 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.modes"))) {
                         ImGui::SetNextItemWidth(120);
                         if (ImGui::Combo((tr("modes.gradient_animation_type") + "##GradAnimThin").c_str(), &currentAnimTypeThin, animTypeNamesThin, IM_ARRAYSIZE(animTypeNamesThin))) {
                             mode.background.gradientAnimation = static_cast<GradientAnimationType>(currentAnimTypeThin);
-                            mode.background.gradientFromTop = false;
                             g_configIsDirty = true;
                         }
+                        RecordConfigSearchSectionInteractionRect(("modes.gradient_animation_type." + mode.id).c_str());
                         if (mode.background.gradientAnimation != GradientAnimationType::None) {
                             ImGui::SetNextItemWidth(150);
                             if (ImGui::SliderFloat((tr("modes.gradient_animation_speed") + "##GradAnimSpeedThin").c_str(), &mode.background.gradientAnimationSpeed, 0.1f, 5.0f, "%.1fx")) {
@@ -2216,9 +2216,9 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.modes"))) {
                         ImGui::SetNextItemWidth(120);
                         if (ImGui::Combo((tr("modes.gradient_animation_type") + "##GradAnimWide").c_str(), &currentAnimTypeWide, animTypeNamesWide, IM_ARRAYSIZE(animTypeNamesWide))) {
                             mode.background.gradientAnimation = static_cast<GradientAnimationType>(currentAnimTypeWide);
-                            mode.background.gradientFromTop = false;
                             g_configIsDirty = true;
                         }
+                        RecordConfigSearchSectionInteractionRect(("modes.gradient_animation_type." + mode.id).c_str());
                         if (mode.background.gradientAnimation != GradientAnimationType::None) {
                             ImGui::SetNextItemWidth(150);
                             if (ImGui::SliderFloat((tr("modes.gradient_animation_speed") + "##GradAnimSpeedWide").c_str(), &mode.background.gradientAnimationSpeed, 0.1f, 5.0f, "%.1fx")) {
@@ -2663,9 +2663,9 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.modes"))) {
                         ImGui::SetNextItemWidth(120);
                         if (ImGui::Combo((tr("modes.gradient_animation_type") + gradId).c_str(), &currentAnimTypeCustom, animTypeNamesCustom, IM_ARRAYSIZE(animTypeNamesCustom))) {
                             mode.background.gradientAnimation = static_cast<GradientAnimationType>(currentAnimTypeCustom);
-                            mode.background.gradientFromTop = false;
                             g_configIsDirty = true;
                         }
+                        RecordConfigSearchSectionInteractionRect(("modes.gradient_animation_type." + mode.id).c_str());
                         if (mode.background.gradientAnimation != GradientAnimationType::None) {
                             ImGui::SetNextItemWidth(150);
                             if (ImGui::SliderFloat((tr("modes.gradient_animation_speed") + gradId).c_str(), &mode.background.gradientAnimationSpeed, 0.1f, 5.0f, "%.1fx")) {
