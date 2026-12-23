@@ -270,7 +270,7 @@ if errorlevel 1 (
 )
 
 echo Verifying PE metadata for signed artifacts...
-powershell -NoProfile -ExecutionPolicy Bypass -File "%SCRIPT_DIR%scripts\verify_pe_metadata.ps1" -ArtifactDirectory "%ARTIFACT_DIR%"
+powershell -NoProfile -ExecutionPolicy Bypass -File "%SCRIPT_DIR%scripts\verify_pe_metadata.ps1" -ArtifactDirectory "%ARTIFACT_DIR%" -WarnOnLibloggerVersion
 if errorlevel 1 (
     set "FAILURE_STEP=Verify PE metadata for signing"
     set "FAILURE_CODE=62"

@@ -1,6 +1,8 @@
 param(
     [Parameter(Mandatory = $true)]
-    [string]$ArtifactDirectory
+    [string]$ArtifactDirectory,
+    # For local builds: the published signed liblogger can be older than the source until Build Liblogger has run.
+    [switch]$WarnOnLibloggerVersion
 )
 
 $ErrorActionPreference = 'Stop'
@@ -72,7 +74,8 @@ function Assert-Metadata {
         [string]$ExpectedProductName,
         [string]$ExpectedDescription,
         [string]$ExpectedOriginalFilename,
-        [string]$ExpectedVersion
+        [string]$ExpectedVersion,
+        [switch]$WarnOnVersion
     )
 
     $info = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($File.FullName)
@@ -112,7 +115,9 @@ function Assert-Metadata {
     }
 
     if ($normalizedProductVersion -ne $ExpectedVersion) {
-        throw "Unexpected ProductVersion for '$($File.Name)': '$normalizedProductVersion' (expected '$ExpectedVersion')"
+        $problem = "Unexpected ProductVersion for '$($File.Name)': '$normalizedProductVersion' (expected '$ExpectedVersion')"
+        if (-not $WarnOnVersion) { throw $problem }
+        Write-Warning $problem
     }
 }
 
@@ -127,7 +132,7 @@ $installer = Get-SingleArtifact -Root $artifactRoot -Pattern 'Toolscreen-*-doubl
 $downloader = Get-SingleArtifact -Root $artifactRoot -Pattern 'toolscreen-downloader.exe' -Label 'Toolscreen downloader EXE'
 
 Assert-Metadata -File $dll -ExpectedProductName 'Toolscreen' -ExpectedDescription 'Toolscreen hook DLL' -ExpectedOriginalFilename 'Toolscreen.dll' -ExpectedVersion $expectedToolscreenVersion
-Assert-Metadata -File $loggerDll -ExpectedProductName 'liblogger' -ExpectedDescription 'LibLogger' -ExpectedOriginalFilename $loggerDll.Name -ExpectedVersion $expectedLibloggerVersion
+Assert-Metadata -File $loggerDll -ExpectedProductName 'liblogger' -ExpectedDescription 'LibLogger' -ExpectedOriginalFilename $loggerDll.Name -ExpectedVersion $expectedLibloggerVersion -WarnOnVersion:$WarnOnLibloggerVersion
 Assert-Metadata -File $installer -ExpectedProductName 'Toolscreen' -ExpectedDescription 'Toolscreen installer' -ExpectedOriginalFilename $installer.Name -ExpectedVersion $expectedToolscreenVersion
 Assert-Metadata -File $downloader -ExpectedProductName 'Toolscreen' -ExpectedDescription 'Toolscreen downloader' -ExpectedOriginalFilename 'toolscreen-downloader.exe' -ExpectedVersion $expectedToolscreenVersion
 

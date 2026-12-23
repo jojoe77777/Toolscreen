@@ -121,7 +121,7 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
         run: |
           $destination = Join-Path (Get-Location) 'out/prebuilt-liblogger'
-          & .\scripts\fetch_signed_liblogger.ps1 -DestinationDirectory $destination -Architecture '${{ matrix.arch }}'
+          & .\scripts\fetch_signed_liblogger.ps1 -DestinationDirectory $destination -Architecture '${{ matrix.arch }}' -RequireSourceVersion
 
       - name: Configure native build preset
         shell: pwsh

@@ -72,7 +72,8 @@ function Assert-Metadata {
         [string]$ExpectedProductName,
         [string]$ExpectedDescription,
         [string]$ExpectedOriginalFilename,
-        [string]$ExpectedVersion
+        [string]$ExpectedVersion,
+        [switch]$WarnOnVersion
     )
 
     $info = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($File.FullName)
@@ -112,7 +113,9 @@ function Assert-Metadata {
     }
 
     if ($normalizedProductVersion -ne $ExpectedVersion) {
-        throw "Unexpected ProductVersion for '$($File.Name)': '$normalizedProductVersion' (expected '$ExpectedVersion')"
+        $problem = "Unexpected ProductVersion for '$($File.Name)': '$normalizedProductVersion' (expected '$ExpectedVersion')"
+        if (-not $WarnOnVersion) { throw $problem }
+        Write-Warning $problem
     }
 }
 
@@ -125,6 +128,7 @@ $dll = Get-SingleArtifact -Root $artifactRoot -Pattern 'Toolscreen.dll' -Label '
 $loggerDll = Get-SingleArtifact -Root $artifactRoot -Pattern 'liblogger_*.dll' -Label 'liblogger DLL'
 
 Assert-Metadata -File $dll -ExpectedProductName 'Toolscreen' -ExpectedDescription 'Toolscreen hook DLL' -ExpectedOriginalFilename 'Toolscreen.dll' -ExpectedVersion $expectedToolscreenVersion
-Assert-Metadata -File $loggerDll -ExpectedProductName 'liblogger' -ExpectedDescription 'LibLogger' -ExpectedOriginalFilename $loggerDll.Name -ExpectedVersion $expectedLibloggerVersion
+# The published signed liblogger is older than the source between a version raise and the next Build Liblogger run.
+Assert-Metadata -File $loggerDll -ExpectedProductName 'liblogger' -ExpectedDescription 'LibLogger' -ExpectedOriginalFilename $loggerDll.Name -ExpectedVersion $expectedLibloggerVersion -WarnOnVersion
 
 Write-Host "Verified unsigned PE metadata for Toolscreen artifacts in '$artifactRoot'."

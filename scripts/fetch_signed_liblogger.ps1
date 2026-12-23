@@ -5,7 +5,9 @@ param(
     [string]$Repository = 'Toolscreen',
     [string]$ReleaseTag = 'liblogger-signed-latest',
     [ValidateSet('x64', 'arm64', 'all')]
-    [string]$Architecture = $(if ($env:TOOLSCREEN_LIBLOGGER_ARCH) { $env:TOOLSCREEN_LIBLOGGER_ARCH } else { 'x64' })
+    [string]$Architecture = $(if ($env:TOOLSCREEN_LIBLOGGER_ARCH) { $env:TOOLSCREEN_LIBLOGGER_ARCH } else { 'x64' }),
+    # Fail instead of warning when the published DLL's version differs from LibLoggerVersion.cmake.
+    [switch]$RequireSourceVersion
 )
 
 $ErrorActionPreference = 'Stop'
@@ -95,3 +97,21 @@ try {
 }
 
 Write-Host "Downloaded signed liblogger assets to $DestinationDirectory"
+
+$versionFile = Join-Path (Join-Path $PSScriptRoot '..') 'liblogger\LibLoggerVersion.cmake'
+$versionContent = Get-Content -LiteralPath $versionFile -Raw
+$sourceVersion = @(foreach ($component in 'MAJOR', 'MINOR', 'PATCH') {
+    $match = [regex]::Match($versionContent, "set\(LIBLOGGER_VERSION_$component\s+(\d+)\)")
+    if (-not $match.Success) { throw "Failed to parse LIBLOGGER_VERSION_$component from $versionFile" }
+    $match.Groups[1].Value
+}) -join '.'
+
+foreach ($arch in $architectures) {
+    $info = [System.Diagnostics.FileVersionInfo]::GetVersionInfo((Join-Path (Resolve-Path $DestinationDirectory).Path "liblogger_$arch.dll"))
+    $signedVersion = '{0}.{1}.{2}' -f $info.FileMajorPart, $info.FileMinorPart, $info.FileBuildPart
+    if ($signedVersion -eq $sourceVersion) { continue }
+
+    $problem = "The published signed liblogger_$arch.dll is version $signedVersion, but the source is version $sourceVersion. Run the manual 'Build Liblogger' workflow to publish the current version."
+    if ($RequireSourceVersion) { throw $problem }
+    if ($env:GITHUB_ACTIONS) { Write-Host "::warning::$problem" } else { Write-Warning $problem }
+}
