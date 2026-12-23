@@ -2704,6 +2704,7 @@ void RunModeMirrorCaptureZoneResizeTest(TestRunMode runMode = TestRunMode::Autom
 
 void RunRenderNinjabrainTranslatedGlyphsTest(TestRunMode runMode = TestRunMode::Automated) {
     DummyWindow window(kWindowWidth, kWindowHeight, runMode == TestRunMode::Visual);
+    if (!g_hasModernGL) { std::cout << "SKIP (no GL 3.3+)" << std::endl; return; }
     ResetGlobalTestState(PrepareCaseDirectory("render_ninjabrain_translated_glyphs"));
     PublishConfigSnapshot();
 
