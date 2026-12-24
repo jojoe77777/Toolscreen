@@ -3751,6 +3751,46 @@ void RunHotkeyRuntimeTogglesRepeatTest(TestRunMode runMode = TestRunMode::Automa
     Expect(input.Take(WM_KEYDOWN, VK_ESCAPE) == 0, "Expected no Escape press to reach the game while the closing Escape is held.");
 }
 
+void RunHotkeyRuntimeRebindMatchesTriggerTest(TestRunMode runMode = TestRunMode::Automated) {
+    DummyWindow window(kWindowWidth, kWindowHeight, runMode == TestRunMode::Visual);
+    KeyRebind split = MakeEnabledRebind('G', 'F');
+    split.useCustomOutput = true;
+    split.customOutputVK = 'X';
+    split.shiftLayerEnabled = true;
+    split.shiftLayerOutputVK = 'Z';
+    KeyRebind typesOnly = MakeEnabledRebind('H', 'F');
+    typesOnly.triggerOutputDisabled = true;
+    typesOnly.useCustomOutput = true;
+    typesOnly.customOutputVK = 'X';
+    KeyRebind typesFunctionKey = MakeEnabledRebind('J', 'F');
+    typesFunctionKey.useCustomOutput = true;
+    typesFunctionKey.customOutputVK = VK_F9;
+    PrepareRebindRuntimeCase("hotkey_runtime_rebind_matches_trigger", { split, typesOnly, typesFunctionKey });
+    Expect(!Config().keyRebinds.resolveRebindTargetsForHotkeys, "Expected hotkeys to ignore rebind targets by default.");
+
+    InputPlayer input(window.hwnd());
+    // Whether pressing the source key activates a hotkey set to hotkeyKey.
+    const auto activates = [&](DWORD source, DWORD hotkeyKey, bool shift = false) {
+        PublishTestHotkeys({ MakeTestModeHotkey({ hotkeyKey }, "Thin") });
+        if (shift) input.Down(VK_LSHIFT);
+        input.Down(source);
+        input.Up(source);
+        if (shift) input.Up(VK_LSHIFT);
+        return GetPublishedCurrentModeId() == "Thin";
+    };
+
+    g_config.keyRebinds.resolveRebindTargetsForHotkeys = true;
+    Expect(!activates('G', 'X'), "Expected the key a rebind types not to activate a hotkey.");
+    Expect(!activates('G', 'Z', true), "Expected the key a rebind types with Shift not to activate a hotkey.");
+    Expect(activates('G', 'F'), "Expected the key a rebind triggers to activate a hotkey.");
+    Expect(activates('X', 'X'), "Expected the hotkey's own key to still activate it.");
+    Expect(!activates('H', 'X') && !activates('H', 'F'), "Expected a rebind that triggers nothing not to activate a hotkey.");
+    Expect(activates('J', VK_F9) && !activates('J', 'F'), "Expected a typed function key to count, because the game gets it pressed.");
+
+    g_config.keyRebinds.resolveRebindTargetsForHotkeys = false;
+    Expect(!activates('G', 'F') && activates('G', 'G'), "Expected only the pressed key to count with the option off.");
+}
+
 void RunHotkeyRuntimeHoldFollowsItsPressTest(TestRunMode runMode = TestRunMode::Automated) {
     DummyWindow window(kWindowWidth, kWindowHeight, runMode == TestRunMode::Visual);
     KeyRebind rebind = MakeEnabledRebind('G', 'F');

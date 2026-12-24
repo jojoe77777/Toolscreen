@@ -1283,6 +1283,7 @@ set(TOOLSCREEN_GUI_INTEGRATION_TEST_CASES
     key-rebind-runtime-scroll-output
     key-rebind-runtime-cursor-hidden-in-menu
     hotkey-runtime-press-repeats
+    hotkey-runtime-rebind-matches-trigger
     hotkey-runtime-toggles-repeat
     hotkey-runtime-hold-follows-its-press
     hotkey-runtime-hold-ends-after-background-release

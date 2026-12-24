@@ -1177,6 +1177,14 @@ static DWORD ResolveEffectiveCustomOutputVk(const KeyRebind& rebind, bool shiftL
     return 0;
 }
 
+// The key the game gets pressed, or 0. What the rebind types does not count, unless that is a key without a character.
+static DWORD ResolveRebindTriggerVk(const KeyRebind& rebind, bool shiftLayerActive) {
+    if (IsConsumeOnlyKeyRebind(rebind)) { return 0; }
+    const DWORD customOutputVk = ResolveEffectiveCustomOutputVk(rebind, shiftLayerActive);
+    if (customOutputVk != 0 && IsNonCharKeyVk(customOutputVk)) { return customOutputVk; }
+    return IsTriggerOutputDisabled(rebind) ? 0 : rebind.toKey;
+}
+
 static DWORD ResolveModifierVkFromScanCode(UINT scanCodeWithFlags) {
     const UINT scanLow = (scanCodeWithFlags & 0xFF);
     if (scanLow == 0) return 0;
@@ -2774,8 +2782,7 @@ InputHandlerResult HandleHotkeys(HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM lPa
         const KeyRebind* matchedRebind = FindPreferredEnabledKeyRebindForInput(cfg, IsGameCursorFree(), vkCode, rawVkCode);
         if (matchedRebind != nullptr) {
             const bool shiftLayerActive = IsShiftLayerActiveForRebind(*matchedRebind, vkCode, rawVkCode, isKeyDown);
-            const DWORD effectiveCustomOutputVk = ResolveEffectiveCustomOutputVk(*matchedRebind, shiftLayerActive);
-            rebindTargetVk = (effectiveCustomOutputVk != 0) ? effectiveCustomOutputVk : matchedRebind->toKey;
+            rebindTargetVk = ResolveRebindTriggerVk(*matchedRebind, shiftLayerActive);
         }
     }
 
@@ -5588,10 +5595,6 @@ static InputHandlerResult ExecuteMatchedKeyRebind(HWND hWnd, UINT uMsg, WPARAM w
     const bool shiftLayerActive = IsShiftLayerActiveForRebind(rebind, vkCode, rawVkCode, isKeyDown);
     const DWORD defaultTextVK = NormalizeModifierVkFromConfig(rebind.fromKey);
     const DWORD effectiveCustomOutputVk = ResolveEffectiveCustomOutputVk(rebind, shiftLayerActive);
-    const DWORD normalizedCustomOutputVk =
-        (effectiveCustomOutputVk != 0)
-            ? NormalizeModifierVkFromConfig(effectiveCustomOutputVk, (rebind.useCustomOutput ? rebind.customOutputScanCode : 0))
-            : 0;
     const DWORD textVK = NormalizeModifierVkFromConfig((effectiveCustomOutputVk != 0) ? effectiveCustomOutputVk : defaultTextVK);
     const bool typedOutputDisabled = IsEffectiveTypedOutputDisabled(rebind, shiftLayerActive);
     const bool preferShiftedText =
@@ -5599,12 +5602,8 @@ static InputHandlerResult ExecuteMatchedKeyRebind(HWND hWnd, UINT uMsg, WPARAM w
     const bool sourceIsScrollWheel =
         IsMouseWheelPseudoVk(rebind.fromKey) || IsMouseWheelPseudoVk(vkCode) || IsMouseWheelPseudoVk(rawVkCode);
 
-    DWORD triggerVK = IsTriggerOutputDisabled(rebind)
-                          ? 0
-                          : NormalizeModifierVkFromConfig(rebind.toKey, (rebind.useCustomOutput ? rebind.customOutputScanCode : 0));
-    if (normalizedCustomOutputVk != 0 && IsNonCharKeyVk(normalizedCustomOutputVk)) {
-        triggerVK = normalizedCustomOutputVk;
-    }
+    const DWORD triggerVK = NormalizeModifierVkFromConfig(ResolveRebindTriggerVk(rebind, shiftLayerActive),
+                                                          (rebind.useCustomOutput ? rebind.customOutputScanCode : 0));
 
     const bool isSystemKeyMsg = (uMsg == WM_SYSKEYDOWN || uMsg == WM_SYSKEYUP);
     const bool sourceIsAlt = IsAltVk(vkCode) || IsAltVk(rawVkCode);

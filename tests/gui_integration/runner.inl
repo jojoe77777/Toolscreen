@@ -196,6 +196,7 @@ const auto& GetTestCaseDefinitions() {
         {"key-rebind-runtime-scroll-output", &RunKeyRebindRuntimeScrollOutputTest},
         {"key-rebind-runtime-cursor-hidden-in-menu", &RunKeyRebindRuntimeCursorHiddenInMenuTest},
         {"hotkey-runtime-press-repeats", &RunHotkeyRuntimePressRepeatsTest},
+        {"hotkey-runtime-rebind-matches-trigger", &RunHotkeyRuntimeRebindMatchesTriggerTest},
         {"hotkey-runtime-toggles-repeat", &RunHotkeyRuntimeTogglesRepeatTest},
         {"hotkey-runtime-hold-follows-its-press", &RunHotkeyRuntimeHoldFollowsItsPressTest},
         {"hotkey-runtime-hold-ends-after-background-release", &RunHotkeyRuntimeHoldEndsAfterBackgroundReleaseTest},

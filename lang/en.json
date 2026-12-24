@@ -381,7 +381,7 @@
     "inputs.tooltip.rebind_types_shift": "Changes what this key types while Shift is held in in-game text fields. Leave it unchanged to inherit Types.",
     "inputs.tooltip.rebind_types_shift_caps_lock": "When enabled, Caps Lock also activates this key's Shift layer in split rebind mode.",
     "inputs.tooltip.rebind_toggle_hotkey": "Toggles key rebinding ACTIVE/DISABLED at runtime.",
-    "inputs.tooltip.resolve_rebind_targets": "When enabled, hotkeys can match the rebind target key for the pressed source key. Disable to only match the actual pressed key.",
+    "inputs.tooltip.resolve_rebind_targets": "When enabled, a rebound key also activates hotkeys set to the key it triggers. What it types does not count. Disable to only match the actual pressed key.",
     "inputs.tooltip.right_click_to_configure": "Right-click to configure rebinds.",
     "inputs.tooltip.unicode_examples": "Examples: ø   U+00F8   0x00F8",
     "inputs.tooltip.unicode_hint": "ø or U+00F8",
