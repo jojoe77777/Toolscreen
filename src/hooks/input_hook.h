@@ -151,6 +151,8 @@ bool IsHotkeyKeyHeld(DWORD key, DWORD releasedVk = 0);
 // The same for a key pressed before the hotkey's main key. A key hidden by a rebind that has sourceCountsForHotkeys off
 // only counts for release hotkeys.
 bool IsHotkeyPrefixKeyHeld(DWORD key, bool isReleaseHotkey);
+// GetAsyncKeyState as if no rebind existed: a key that only a rebind presses is up, a key a rebind hides is down.
+SHORT GetPhysicalAsyncKeyState(DWORD key);
 
 // SDL3's relative mouse mode reads mouse buttons on its own thread, past the window procedure. True for a queued SDL
 // button press or wheel event whose source a rebind replaces, and for the release of such a press.
@@ -174,6 +176,7 @@ bool IsVulkanFastPathCopyQueuedWithoutFocusForTest(HWND hWnd, DWORD vk);
 size_t CountModifierReleaseRecordsAfterSwallowForTest(HWND hWnd, DWORD vk);
 void QueueLateVulkanFastPathCopyForTest(DWORD vk, UINT scanCodeWithFlags, DWORD time);
 void NoteAltGrControlPressForTest(DWORD time);
+void SetGuiHotkeyPhysicalPressTimeForTest(DWORD time);
 // Stands in for SDL3.dll. An empty one goes back to the real one.
 void SetSdlMouseApiForTest(const SdlMouseApi& api);
 void ClearLowLevelSuppressedKeysForTest();

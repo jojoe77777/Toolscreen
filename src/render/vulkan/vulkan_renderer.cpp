@@ -4124,7 +4124,7 @@ void PollGuiHotkeyFallback() {
     bool chordDown = true;
     bool chordPressedSinceLastPoll = true;
     for (DWORD key : g_state.configSnapshot->guiHotkey) {
-        const SHORT state = GetLogicalAsyncKeyState(key);
+        const SHORT state = GetPhysicalAsyncKeyState(key);
         if ((state & 0x8000) == 0) {
             chordDown = false;
         }

@@ -3628,19 +3628,20 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                         };
 
                         // The Toolscreen hotkeys that use a key, for information only.
-                        auto listHotkeysUsingKey = [&](DWORD vk, bool mainKeyOnly) -> std::string {
+                        auto listHotkeysUsingKey = [&](DWORD vk, bool mainKeyOnly, bool isPhysicalKey) -> std::string {
                             std::string names;
                             const auto isKey = [&](DWORD key) { return MatchesConfiguredInputKeyEvent(vk, vk, key); };
-                            const auto check = [&](const std::vector<DWORD>& keys) {
+                            const auto check = [&](const std::vector<DWORD>& keys, bool isGuiHotkey = false) {
                                 if (keys.empty()) return;
-                                if (mainKeyOnly ? !isKey(keys.back()) : std::none_of(keys.begin(), keys.end(), isKey)) return;
+                                if (mainKeyOnly && !isGuiHotkey ? !isKey(keys.back()) : std::none_of(keys.begin(), keys.end(), isKey)) return;
                                 const std::string label = FindHotkeyConflict(keys, "");
                                 if (label.empty()) return;
                                 const std::string entry = label + " (" + GetKeyComboString(keys) + ")";
                                 if (names.find(entry) != std::string::npos) return;
                                 names += (names.empty() ? "" : ", ") + entry;
                             };
-                            check(g_config.guiHotkey);
+                            // Rebinds do not affect the GUI hotkey.
+                            if (isPhysicalKey) { check(g_config.guiHotkey, true); }
                             check(g_config.borderlessHotkey);
                             check(g_config.imageOverlaysHotkey);
                             check(g_config.windowOverlaysHotkey);
@@ -3669,7 +3670,7 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                             // An old rebind can hide its held modifier key from key combos.
                             const bool sourceIsMainKeyOnly =
                                 g_config.keyRebinds.enabled && shown && shown->enabled && !shown->sourceCountsForHotkeys;
-                            if (const std::string names = listHotkeysUsingKey(s_layoutContextVk, sourceIsMainKeyOnly); !names.empty()) {
+                            if (const std::string names = listHotkeysUsingKey(s_layoutContextVk, sourceIsMainKeyOnly, true); !names.empty()) {
                                 ImGui::TextUnformatted(
                                     tr("inputs.key_used_by_hotkeys", getLayoutSourceButtonLabel(s_layoutContextVk), names).c_str());
                                 RecordConfigSearchSectionInteractionRect("inputs.keyboard_layout.popup.source_hotkeys");
@@ -3678,7 +3679,7 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                                 !isConsumeOnlyLayoutRebind(shown)) {
                                 const DWORD targetVk = resolveTriggerVkFor(shown, s_layoutContextVk);
                                 if (targetVk != 0 && targetVk != s_layoutContextVk) {
-                                    if (const std::string names = listHotkeysUsingKey(targetVk, true); !names.empty()) {
+                                    if (const std::string names = listHotkeysUsingKey(targetVk, true, false); !names.empty()) {
                                         ImGui::TextUnformatted(
                                             tr("inputs.triggered_key_used_by_hotkeys", getLayoutSourceButtonLabel(targetVk), names).c_str());
                                         RecordConfigSearchSectionInteractionRect("inputs.keyboard_layout.popup.target_hotkeys");

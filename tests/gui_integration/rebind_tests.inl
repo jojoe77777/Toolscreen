@@ -3994,6 +3994,117 @@ void RunHotkeyRuntimeOldRebindHidesModifierTest(TestRunMode runMode = TestRunMod
     Expect(modeAfter('X') == "Thin", "Expected Ctrl to count for hotkeys once the rebind was edited.");
 }
 
+void RunHotkeyRuntimeGuiHotkeyIgnoresRebindsTest(TestRunMode runMode = TestRunMode::Automated) {
+    DummyWindow window(kWindowWidth, kWindowHeight, runMode == TestRunMode::Visual);
+    KeyRebind oldCtrlToShift = MakeEnabledRebind(VK_LCONTROL, VK_RSHIFT);
+    oldCtrlToShift.sourceCountsForHotkeys = false;
+    PrepareRebindRuntimeCase("hotkey_runtime_gui_hotkey_ignores_rebinds", {});
+    g_config.guiHotkey = { VK_LCONTROL, 'I' };
+    ScopedCursorVisibilityOverride cursorFree(true);
+    const bool previousGlInitialized = g_glInitialized.exchange(true, std::memory_order_acq_rel);
+    const bool previousShowGui = g_showGui.exchange(false, std::memory_order_acq_rel);
+
+    const auto opensAfter = [&](const std::vector<KeyRebind>& rebinds, const std::function<void(InputPlayer&)>& play) {
+        g_config.keyRebinds.enabled = true;
+        g_config.keyRebinds.resolveRebindTargetsForHotkeys = true;
+        g_config.keyRebinds.rebinds = rebinds;
+        PublishTestHotkeys({});
+        bool opened = false;
+        {
+            InputPlayer input(window.hwnd());
+            input.Down('W'); // The first key after a config change forgets hidden keys in this window, which is not in front.
+            input.Up('W');
+            ResetLowLevelExactModifierStateForTest();
+            g_lastGuiToggleTimeMs.store(0, std::memory_order_relaxed);
+            play(input);
+            opened = g_showGui.exchange(false, std::memory_order_acq_rel);
+            for (const DWORD key : { DWORD{ 'I' }, DWORD{ 'J' }, DWORD{ 'A' }, DWORD{ VK_RSHIFT }, DWORD{ VK_LCONTROL } }) { input.Up(key); }
+            ReleaseActiveLowLevelRebindKeys(window.hwnd());
+        }
+        ClearLowLevelSuppressedKeysForTest();
+        ResetLowLevelExactModifierStateForTest();
+        return opened;
+    };
+    const auto pressHiddenCtrlI = [](InputPlayer& input) {
+        input.DownSuppressed(VK_LCONTROL);
+        input.Down('I');
+    };
+    const auto pressCtrlAnd = [](DWORD key) {
+        return [key](InputPlayer& input) {
+            input.Down(VK_LCONTROL);
+            input.Down(key);
+        };
+    };
+    // A presses Left Ctrl through its rebind, and Windows then reports Left Ctrl as held.
+    const auto pressAThenI = [](bool ctrlHeldToo) {
+        return [ctrlHeldToo](InputPlayer& input) {
+            input.Down('A');
+            input.Down(VK_LCONTROL);
+            SetLowLevelExactModifierDownForTest(VK_LCONTROL, ctrlHeldToo);
+            input.Down('I');
+        };
+    };
+
+    // Before the cases whose rebinds send real modifier presses, which can change the simulated key state later.
+    const bool previousImagesVisible = g_imageOverlaysVisible.exchange(true, std::memory_order_acq_rel);
+    g_config.imageOverlaysHotkey = { VK_RSHIFT, 'I' };
+    Sleep(260); // The toggle's own debounce.
+    const bool shiftIOpens = opensAfter({}, [](InputPlayer& input) {
+        input.Down(VK_RSHIFT);
+        input.Down('I');
+    });
+    const bool shiftIToggles = !g_imageOverlaysVisible.exchange(true, std::memory_order_acq_rel);
+    g_config.imageOverlaysHotkey.clear();
+
+    const bool plain = opensAfter({}, pressCtrlAnd('I'));
+    const bool ctrlToShift = opensAfter({ MakeEnabledRebind(VK_LCONTROL, VK_RSHIFT) }, pressHiddenCtrlI);
+    const bool ctrlToShiftOld = opensAfter({ oldCtrlToShift }, pressHiddenCtrlI);
+    const bool ctrlToF3 = opensAfter({ MakeEnabledRebind(VK_LCONTROL, VK_F3) }, pressHiddenCtrlI);
+    const bool iToJ = opensAfter({ MakeEnabledRebind('I', 'J') }, pressCtrlAnd('I'));
+    const bool jToI = opensAfter({ MakeEnabledRebind('J', 'I') }, pressCtrlAnd('J'));
+    const bool otherKeyAsCtrl = opensAfter({ MakeEnabledRebind('A', VK_LCONTROL) }, pressAThenI(false));
+    const bool bothCtrls = opensAfter({ MakeEnabledRebind('A', VK_LCONTROL) }, pressAThenI(true));
+    // The hook saw Ctrl+I, but Ctrl is already up when the window gets the I.
+    const auto pressLateI = [](DWORD timeOffset) {
+        return [timeOffset](InputPlayer& input) {
+            MSG message{};
+            PostMessageW(NULL, WM_NULL, 0, 0);
+            (void)PeekMessageW(&message, NULL, WM_NULL, WM_NULL, PM_REMOVE); // Gives GetMessageTime a time.
+            SetGuiHotkeyPhysicalPressTimeForTest(static_cast<DWORD>(GetMessageTime()) + timeOffset);
+            input.Down('I');
+            SetGuiHotkeyPhysicalPressTimeForTest(0);
+        };
+    };
+    const bool quickTap = opensAfter({ MakeEnabledRebind(VK_LCONTROL, VK_F3) }, pressLateI(0));
+    const bool otherPress = opensAfter({ MakeEnabledRebind(VK_LCONTROL, VK_F3) }, pressLateI(5));
+    // The Right Shift that Ctrl presses completes another hotkey with as many keys.
+    Sleep(260); // The toggle's own debounce would hide that it took the press.
+    g_config.imageOverlaysHotkey = { VK_RSHIFT, 'I' };
+    const auto pressCtrlAsShiftI = [](InputPlayer& input) {
+        input.DownSuppressed(VK_LCONTROL);
+        input.Down(VK_RSHIFT);
+        input.Down('I');
+    };
+    const bool beforeOtherHotkey = opensAfter({ MakeEnabledRebind(VK_LCONTROL, VK_RSHIFT) }, pressCtrlAsShiftI);
+    const bool imagesUntouched = g_imageOverlaysVisible.exchange(previousImagesVisible, std::memory_order_acq_rel);
+    g_config.imageOverlaysHotkey.clear();
+
+    g_showGui.store(previousShowGui, std::memory_order_release);
+    g_glInitialized.store(previousGlInitialized, std::memory_order_release);
+
+    Expect(plain, "Expected Ctrl+I to open the settings without rebinds.");
+    Expect(ctrlToShift && ctrlToShiftOld && ctrlToF3, "Expected Ctrl+I to open the settings whatever Ctrl is rebound to.");
+    Expect(iToJ, "Expected Ctrl+I to open the settings while I is rebound to J.");
+    Expect(!jToI, "Expected Ctrl+J not to open the settings while J is rebound to I.");
+    Expect(!otherKeyAsCtrl, "Expected a key that is rebound to Ctrl not to count as Ctrl for the settings.");
+    Expect(bothCtrls, "Expected Ctrl+I to open the settings while another key presses Ctrl too.");
+    Expect(quickTap, "Expected a quick Ctrl+I to open the settings although Ctrl is already up.");
+    Expect(!otherPress, "Expected an I without Ctrl not to open the settings after an earlier Ctrl+I.");
+    Expect(beforeOtherHotkey && imagesUntouched, "Expected the settings to go before a hotkey that only matches through the rebind.");
+    Expect(!shiftIOpens, "Expected the other hotkey not to open the settings.");
+    Expect(shiftIToggles, "Expected the other hotkey to work as usual otherwise.");
+}
+
 void RunKeyRebindRuntimeOldPauseOutputTest(TestRunMode runMode = TestRunMode::Automated) {
     DummyWindow window(kWindowWidth, kWindowHeight, runMode == TestRunMode::Visual);
     KeyRebind rebind = MakeEnabledRebind('A', VK_PAUSE);

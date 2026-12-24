@@ -514,8 +514,6 @@ void InitializeImGuiContext(HWND hwnd) {
     }
 }
 
-bool IsGuiHotkeyPressed(WPARAM wParam) { return CheckHotkeyMatch(g_config.guiHotkey, wParam); }
-
 std::atomic<bool> g_welcomeToastVisible{ false };
 std::atomic<bool> g_configurePromptDismissedThisSession{ false };
 

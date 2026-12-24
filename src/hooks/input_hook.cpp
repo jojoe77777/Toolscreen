@@ -71,6 +71,8 @@ extern std::mutex g_hotkeyMainKeysMutex;
 
 extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM lParam);
 static size_t s_bestMatchKeyCount = 0;
+// The current key press is the GUI hotkey, and no longer hotkey takes it.
+static bool s_isGuiHotkeyPress = false;
 static std::unordered_map<DWORD, size_t> s_bestMatchKeyCountByMainVk;
 // The WH_KEYBOARD_LL hook is owned by a dedicated thread (see LowLevelKeyboardHookThreadProc). Windows runs a
 // low-level hook callback on the installing thread's message loop, so installing it on the game's window
@@ -80,7 +82,10 @@ static std::atomic<HHOOK> s_lowLevelKeyboardHook{ NULL };
 // Serializes install/uninstall requests to the hook thread.
 static std::mutex s_lowLevelKeyboardHookMutex;
 static std::atomic<bool> s_vulkanGuiHotkeyPending{ false };
-static std::atomic<bool> s_vulkanGuiHotkeyMainDown{ false };
+static std::atomic<bool> s_guiHotkeyMainDown{ false };
+// Event time of the last GUI hotkey press the low-level hook saw while rebinds are on, 0 for none. A rebind can hide its
+// modifier from Windows or release it early, so by the time the window gets the press the key states can be wrong.
+static std::atomic<DWORD> s_guiHotkeyPhysicalPressTime{ 0 };
 // On Vulkan both the frame poll and the window procedure see a GUI hotkey press. These tell one what the other handled.
 static std::atomic<bool> s_guiHotkeyHandledByWindow{ false };
 static std::atomic<DWORD> s_guiHotkeyPolledTick{ 0 };
@@ -290,6 +295,7 @@ static std::optional<HeldKeyRebind> FindHeldKeyRebind(uint64_t sourceId, bool ta
 static UINT GetScanCodeWithExtendedFlagFromLParam(LPARAM lParam);
 static bool IsNonCharKeyVk(DWORD vk);
 static DWORD GetInputEventTime();
+static bool MatchesPhysicalGuiHotkey(DWORD vkCode, size_t minKeyCount);
 static WPARAM ApplyGameMouseKeyFlags(UINT uMsg, WPARAM wParam);
 static void HideSdlMousePressFromGame(DWORD buttonVk);
 static bool CanHideRebindSourceMouseButton(const Config& cfg, DWORD buttonVk);
@@ -1767,9 +1773,7 @@ InputHandlerResult HandleGuiToggle(HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM l
         return { false, 0 };
     }
 
-    if (!isEscape && !MatchesHotkeyMainKeyEvent(g_config.guiHotkey, vkCode)) { return { false, 0 }; }
-    const bool hotkeyMatched = isEscape || CheckHotkeyMatch(g_config.guiHotkey, vkCode, {}, false, s_bestMatchKeyCount);
-    if (!hotkeyMatched) { return { false, 0 }; }
+    if (!isEscape && !MatchesPhysicalGuiHotkey(vkCode, s_isGuiHotkeyPress ? 0 : s_bestMatchKeyCount)) { return { false, 0 }; }
 
     if (!isEscape && ShouldMaskWindowsKeyForHotkey(g_config.guiHotkey, true, isAutoRepeatKeyDown)) {
         (void)SendMenuMaskKeyTap();
@@ -4491,6 +4495,47 @@ bool IsHotkeyPrefixKeyHeld(DWORD key, bool isReleaseHotkey) {
     return IsHotkeyKeyHeld(key);
 }
 
+// Whether a rebind presses this key while the player does not.
+static bool IsKeyHeldOnlyByRebind(DWORD key) {
+    {
+        std::lock_guard<std::mutex> lock(s_activeSyntheticRebindOutputsMutex);
+        const bool isOutput = std::any_of(
+            s_activeSyntheticRebindOutputRefCounts.begin(), s_activeSyntheticRebindOutputRefCounts.end(),
+            [&](const auto& output) { return output.second != 0 && MapVirtualKeyW(output.first, MAPVK_VSC_TO_VK_EX) == key; });
+        if (!isOutput) return false;
+    }
+    if (IsKeyCurrentlyLowLevelSuppressed(key)) return false;
+    // The low-level hook skips what rebinds press.
+    return !IsTrackedSpecificModifierVk(key) || !IsLowLevelHotkeyKeyDown(key);
+}
+
+static bool IsKeyPhysicallyHeld(DWORD key) {
+    if (key == VK_CONTROL) return IsKeyPhysicallyHeld(VK_LCONTROL) || IsKeyPhysicallyHeld(VK_RCONTROL);
+    if (key == VK_SHIFT) return IsKeyPhysicallyHeld(VK_LSHIFT) || IsKeyPhysicallyHeld(VK_RSHIFT);
+    if (key == VK_MENU) return IsKeyPhysicallyHeld(VK_LMENU) || IsKeyPhysicallyHeld(VK_RMENU);
+    return IsKeyCurrentlyLowLevelSuppressed(key) || (IsHotkeyKeyHeld(key) && !IsKeyHeldOnlyByRebind(key));
+}
+
+// The GUI hotkey looks at the keys the player presses and never at what rebinds turn them into, so that no rebind can
+// lock the player out of the settings.
+static bool MatchesPhysicalGuiHotkey(DWORD vkCode, size_t minKeyCount) {
+    const std::vector<DWORD>& keys = g_config.guiHotkey;
+    if (!MatchesHotkeyMainKeyEvent(keys, vkCode) || !CheckHotkeyMatch(keys, vkCode, {}, true, minKeyCount)) return false;
+    if (GetMessageExtraInfo() == kToolscreenInjectedExtraInfo || IsKeyHeldOnlyByRebind(vkCode)) return false;
+    const DWORD physicalPressTime = s_guiHotkeyPhysicalPressTime.load(std::memory_order_acquire);
+    if (physicalPressTime != 0 && physicalPressTime == GetInputEventTime()) return true;
+    return std::all_of(keys.begin(), keys.end() - 1, [](DWORD key) { return key == 0 || IsKeyPhysicallyHeld(key); });
+}
+
+SHORT GetPhysicalAsyncKeyState(DWORD key) {
+    if (key == VK_CONTROL) return GetPhysicalAsyncKeyState(VK_LCONTROL) | GetPhysicalAsyncKeyState(VK_RCONTROL);
+    if (key == VK_SHIFT) return GetPhysicalAsyncKeyState(VK_LSHIFT) | GetPhysicalAsyncKeyState(VK_RSHIFT);
+    if (key == VK_MENU) return GetPhysicalAsyncKeyState(VK_LMENU) | GetPhysicalAsyncKeyState(VK_RMENU);
+    const SHORT state = GetLogicalAsyncKeyState(key);
+    if (IsKeyCurrentlyLowLevelSuppressed(key)) return static_cast<SHORT>(state | 0x8000);
+    return IsKeyHeldOnlyByRebind(key) ? SHORT{ 0 } : state;
+}
+
 // Event times of the Left Ctrl presses Windows generates for AltGr. Written by the hook thread; the window thread
 // matches them against the message time, which the hook and the window message share.
 static std::deque<DWORD> s_altGrControlPressTimes;
@@ -4601,17 +4646,18 @@ static LRESULT CALLBACK LowLevelKeyboardProc(int code, WPARAM wParam, LPARAM lPa
 
     const DWORD rawVk = static_cast<DWORD>(info->vkCode);
     const RenderBackend backend = GetRenderBackend();
-    const auto cfg = backend == RenderBackend::Vulkan ? GetInputConfigSnapshotCachedForThread() : nullptr;
+    const auto cfg = GetInputConfigSnapshotCachedForThread();
     const DWORD configuredGuiMainKey =
         (cfg && !cfg->guiHotkey.empty()) ? cfg->guiHotkey.back() : 0;
     const bool isConfiguredGuiMainKey =
-        rawVk == configuredGuiMainKey ||
+        configuredGuiMainKey != 0 &&
+        (rawVk == configuredGuiMainKey ||
         (configuredGuiMainKey == VK_CONTROL &&
          (rawVk == VK_LCONTROL || rawVk == VK_RCONTROL)) ||
         (configuredGuiMainKey == VK_SHIFT &&
          (rawVk == VK_LSHIFT || rawVk == VK_RSHIFT)) ||
         (configuredGuiMainKey == VK_MENU &&
-         (rawVk == VK_LMENU || rawVk == VK_RMENU));
+         (rawVk == VK_LMENU || rawVk == VK_RMENU)));
 
     // Exact-sided modifier resolution for later window messages depends on seeing the
     // low-level transition even if the suppression path declines to act on this event.
@@ -4627,23 +4673,18 @@ static LRESULT CALLBACK LowLevelKeyboardProc(int code, WPARAM wParam, LPARAM lPa
         return CallNextHookEx(s_lowLevelKeyboardHook, code, wParam, lParam);
     }
 
-    if (backend == RenderBackend::Vulkan) {
-        if (cfg && !cfg->guiHotkey.empty()) {
-            if (isConfiguredGuiMainKey && isKeyUp) {
-                s_vulkanGuiHotkeyMainDown.store(
-                    false, std::memory_order_release);
-            } else if (isConfiguredGuiMainKey && isKeyDown) {
-                const bool wasAlreadyDown = s_vulkanGuiHotkeyMainDown.exchange(
-                    true, std::memory_order_acq_rel);
-                const bool matched = !wasAlreadyDown &&
-                    DoesLowLevelHotkeyChordMatch(cfg->guiHotkey, rawVk) && !IsLongerHotkeyThanGuiHotkeyHeld(*cfg);
-                if (matched) {
-                    s_vulkanGuiHotkeyPending.store(
-                        true, std::memory_order_release);
-                }
+    if (isConfiguredGuiMainKey && isKeyUp) {
+        s_guiHotkeyMainDown.store(false, std::memory_order_release);
+    } else if (isConfiguredGuiMainKey && isKeyDown) {
+        const bool wasAlreadyDown = s_guiHotkeyMainDown.exchange(true, std::memory_order_acq_rel);
+        if (!wasAlreadyDown && DoesLowLevelHotkeyChordMatch(cfg->guiHotkey, rawVk)) {
+            if (cfg->keyRebinds.enabled && !cfg->keyRebinds.rebinds.empty()) {
+                s_guiHotkeyPhysicalPressTime.store(info->time, std::memory_order_release);
+            }
+            if (backend == RenderBackend::Vulkan && !IsLongerHotkeyThanGuiHotkeyHeld(*cfg)) {
+                s_vulkanGuiHotkeyPending.store(true, std::memory_order_release);
             }
         }
-
     }
 
     // While mode hotkeys are configured on Vulkan, copy the complete keyboard stream to the window early. This
@@ -4922,8 +4963,10 @@ static bool HasExactModifierTrackingNeed() {
             }
 
             if (!needed && cfg->keyRebinds.enabled) {
+                // Tells a Ctrl the player holds from one that a rebind presses.
+                const bool guiHotkeyUsesModifier = std::any_of(cfg->guiHotkey.begin(), cfg->guiHotkey.end(), IsModifierVk);
                 for (const auto& rebind : cfg->keyRebinds.rebinds) {
-                    if (rebind.enabled && IsTrackedSpecificModifierVk(rebind.fromKey)) {
+                    if (rebind.enabled && (guiHotkeyUsesModifier || IsTrackedSpecificModifierVk(rebind.fromKey))) {
                         needed = true;
                         break;
                     }
@@ -5311,6 +5354,8 @@ void QueueLateVulkanFastPathCopyForTest(DWORD vk, UINT scanCodeWithFlags, DWORD 
     std::lock_guard<std::mutex> lock(s_vulkanFastPathKeysMutex);
     s_vulkanFastPathQueuedKeys.push_back(event);
 }
+
+void SetGuiHotkeyPhysicalPressTimeForTest(DWORD time) { s_guiHotkeyPhysicalPressTime.store(time, std::memory_order_release); }
 
 void NoteAltGrControlPressForTest(DWORD time) { NoteAltGrControlPress(time); }
 
@@ -6488,6 +6533,7 @@ InputHandlerResult HandleCharRebinding(HWND hWnd, UINT uMsg, WPARAM wParam, LPAR
 }
 
 static void ResolveHotkeyPriority(UINT uMsg, WPARAM wParam, LPARAM lParam) {
+    s_isGuiHotkeyPress = false;
     DWORD vkCode = 0;
     bool isKeyDownMessage = false;
     bool isKeyUpMessage = false;
@@ -6566,7 +6612,8 @@ static void ResolveHotkeyPriority(UINT uMsg, WPARAM wParam, LPARAM lParam) {
             s_bestMatchKeyCount = (std::max)(s_bestMatchKeyCount, keys.size());
     };
 
-    check(g_config.guiHotkey);
+    const bool guiHotkeyMatches = MatchesPhysicalGuiHotkey(vkCode, 0);
+    if (guiHotkeyMatches) { s_bestMatchKeyCount = g_config.guiHotkey.size(); }
     check(g_config.borderlessHotkey);
     check(g_config.imageOverlaysHotkey);
     check(g_config.windowOverlaysHotkey);
@@ -6583,6 +6630,12 @@ static void ResolveHotkeyPriority(UINT uMsg, WPARAM wParam, LPARAM lParam) {
         check(sh.keys, sh.conditions.exclusions);
 
     s_bestMatchKeyCountByMainVk[vkCode] = s_bestMatchKeyCount;
+
+    // A rebind can make another hotkey with as many keys match the same press. The GUI hotkey goes first.
+    if (guiHotkeyMatches && s_bestMatchKeyCount == g_config.guiHotkey.size()) {
+        s_isGuiHotkeyPress = true;
+        ++s_bestMatchKeyCount;
+    }
 }
 
 static bool KeyComboUsesExactShift(const std::vector<DWORD>& keys) {

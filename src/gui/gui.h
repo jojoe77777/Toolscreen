@@ -58,7 +58,6 @@ void SyncImGuiMouseCursorOwnership();
 std::recursive_mutex& GetImGuiContextMutex();
 void StartSupportersFetch();
 void StopSupportersFetch();
-bool IsGuiHotkeyPressed(WPARAM wParam);
 bool IsHotkeyBindingActive();
 bool IsRebindBindingActive();
 // Narrower: true only while a rebind waits for the key the user presses next, not while its windows are merely open.

@@ -239,6 +239,7 @@ const auto& GetTestCaseDefinitions() {
         {"hotkey-runtime-game-state-needs-source", &RunHotkeyRuntimeGameStateNeedsSourceTest},
         {"hotkey-runtime-suppressed-modifier-matches", &RunHotkeyRuntimeSuppressedModifierMatchesTest},
         {"hotkey-runtime-old-rebind-hides-modifier", &RunHotkeyRuntimeOldRebindHidesModifierTest},
+        {"hotkey-runtime-gui-hotkey-ignores-rebinds", &RunHotkeyRuntimeGuiHotkeyIgnoresRebindsTest},
         {"hotkey-runtime-sensitivity-removed-hotkey", &RunHotkeyRuntimeSensitivityRemovedHotkeyTest},
         {"key-rebind-runtime-cursor-state-priority-and-fallback", &RunKeyRebindRuntimeCursorStatePriorityAndFallbackTest},
         {"key-rebind-gui-keyboard-layout-full-bind-and-trigger", &RunKeyRebindGuiKeyboardLayoutFullBindAndTriggerTest},

@@ -1331,6 +1331,7 @@ set(TOOLSCREEN_GUI_INTEGRATION_TEST_CASES
     hotkey-runtime-game-state-needs-source
     hotkey-runtime-suppressed-modifier-matches
     hotkey-runtime-old-rebind-hides-modifier
+    hotkey-runtime-gui-hotkey-ignores-rebinds
     hotkey-runtime-sensitivity-removed-hotkey
     key-rebind-runtime-cursor-state-priority-and-fallback
     key-rebind-gui-keyboard-layout-full-bind-and-trigger
