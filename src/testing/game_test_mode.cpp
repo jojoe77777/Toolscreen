@@ -3429,6 +3429,10 @@ void RequestGameExit() {
 
 void RunAllTests() {
     AppendResultLine("{\"event\":\"start\",\"version\":\"" + JsonEscape(VersionString(g_gameVersion)) + "\"}");
+    // The window found at startup can be a hidden helper window. The one Toolscreen renders in is the game's.
+    if (WaitUntil([] { return g_subclassedHwnd.load(std::memory_order_acquire) != NULL; }, std::chrono::seconds(60))) {
+        s_gameWindow = g_subclassedHwnd.load(std::memory_order_acquire);
+    }
     if (!s_waitForTitle.empty()) {
         const bool reached = WaitUntil([] {
             wchar_t title[256] = {};

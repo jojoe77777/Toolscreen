@@ -395,6 +395,7 @@ const auto& GetTestCaseDefinitions() {
         {"hook-blank-cursor", &RunHookBlankCursorTest},
         {"hook-layer-child-process-stays-inert", &RunHookLayerChildProcessStaysInertTest},
         {"hook-game-window-tracking", &RunHookGameWindowTrackingTest},
+        {"hook-viewport-before-first-frame", &RunHookViewportBeforeFirstFrameTest},
         {"hook-chained-window-procedure", &RunHookChainedWindowProcedureTest},
         {"hook-confined-cursor-area", &RunHookConfinedCursorAreaTest},
         {"hook-sdl-display-change-resends-mode-size", &RunHookSdlDisplayChangeResendsModeSizeTest},

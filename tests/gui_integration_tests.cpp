@@ -76,6 +76,8 @@ bool GetEffectiveKeyRepeatTimings(int& outStartDelayMs, int& outRepeatDelayMs);
 // Hooks in dllmain.cpp that hook_tests.inl calls directly.
 extern std::atomic<DWORD> g_lastSwapBuffersThreadId;
 extern std::atomic<GLuint> g_lastTrackedGameTextureBindId;
+extern void(WINAPI* oglViewport)(GLint x, GLint y, GLsizei width, GLsizei height);
+void WINAPI hkglViewport(GLint x, GLint y, GLsizei width, GLsizei height);
 extern void(APIENTRY* oglBlitFramebuffer)(GLint, GLint, GLint, GLint, GLint, GLint, GLint, GLint, GLbitfield, GLenum);
 extern void* (*oglfwCreateWindow)(int width, int height, const char* title, void* monitor, void* share);
 extern HWND (*glfwGetWin32WindowProc)(void* window);

@@ -338,6 +338,64 @@ void RunHookGameWindowTrackingTest(TestRunMode runMode = TestRunMode::Automated)
     Expect(g_minecraftHwnd.load() == recreated, "A window recreated after the old one was closed should be tracked.");
 }
 
+static RECT s_viewportTestResult{};
+
+// Minecraft's hidden helper window can be the tracked one until the first frame, so its size must not reach the game.
+void RunHookViewportBeforeFirstFrameTest(TestRunMode runMode = TestRunMode::Automated) {
+#ifdef _M_X64
+    DummyWindow window(kWindowWidth, kWindowHeight, runMode == TestRunMode::Visual);
+    ResetGlobalTestState(PrepareCaseDirectory("hook_viewport_before_first_frame"));
+    RECT client{};
+    GetClientRect(window.hwnd(), &client);
+    UpdateCachedWindowMetricsFromSize(client.right, client.bottom);
+
+    // The hook only handles calls from generated code such as Java's, so call it from there.
+    // sub rsp,28h / mov rax,hkglViewport / call rax / add rsp,28h / ret
+    unsigned char code[] = { 0x48, 0x83, 0xEC, 0x28, 0x48, 0xB8, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xD0, 0x48, 0x83, 0xC4, 0x28, 0xC3 };
+    void* const hook = reinterpret_cast<void*>(&hkglViewport);
+    std::memcpy(code + 6, &hook, sizeof(hook));
+    void* const memory = VirtualAlloc(nullptr, sizeof(code), MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+    Expect(memory != nullptr, "Failed to allocate the calling code.");
+    std::memcpy(memory, code, sizeof(code));
+    const auto previousViewport = oglViewport;
+    ScopeExit cleanup([&] {
+        SetRenderBackendForTests(RenderBackend::Unknown);
+        oglViewport = previousViewport;
+        VirtualFree(memory, 0, MEM_RELEASE);
+    });
+    oglViewport = [](GLint x, GLint y, GLsizei width, GLsizei height) { s_viewportTestResult = { x, y, width, height }; };
+
+    ModeConfig mode;
+    mode.id = "Fullscreen";
+    mode.width = mode.manualWidth = client.right * 2;
+    mode.height = mode.manualHeight = client.bottom * 2;
+    mode.stretch.enabled = true;
+    g_config = Config();
+    g_config.defaultMode = mode.id;
+    g_config.modes.push_back(mode);
+    PublishConfigSnapshot();
+    {
+        std::lock_guard<std::mutex> lock(g_modeIdMutex);
+        g_currentModeId = mode.id;
+        const int nextIndex = 1 - g_currentModeIdIndex.load(std::memory_order_relaxed);
+        g_modeIdBuffers[nextIndex] = mode.id;
+        g_currentModeIdIndex.store(nextIndex, std::memory_order_release);
+    }
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glBindTexture(GL_TEXTURE_2D, 0);
+
+    const auto resultingWidth = [&](RenderBackend backend) {
+        SetRenderBackendForTests(backend);
+        reinterpret_cast<decltype(&hkglViewport)>(memory)(0, 0, mode.width, mode.height);
+        return static_cast<int>(s_viewportTestResult.right);
+    };
+    Expect(resultingWidth(RenderBackend::Unknown) == mode.width, "Before the first frame the game's viewport must stay as it is.");
+    Expect(resultingWidth(RenderBackend::OpenGL) == client.right, "After the first frame the viewport should follow the mode.");
+#else
+    (void)runMode; // the calling code above is x64 only
+#endif
+}
+
 static WNDPROC s_chainedTestNextProc = nullptr;
 static int s_chainedTestCalls = 0;
 

@@ -1874,10 +1874,9 @@ static inline void ViewportHook_Impl(GLVIEWPORTPROC next, GLint x, GLint y, GLsi
     // Minecraft 26.2+ creates a short-lived WGL surface before rendering through
     // its real no-API Vulkan window. It is not a game viewport and must not seed
     // the live source dimensions later used to translate mouse coordinates.
-    const RenderBackend backend = GetRenderBackend();
-    if (backend == RenderBackend::Vulkan ||
-        (backend == RenderBackend::Unknown &&
-         (IsTrackedGlfwNoApiWindow() || IsTrackedSdlNoApiWindow()))) {
+    // Before Toolscreen's first frame, the tracked window can also be a hidden
+    // helper window, and its size would shrink the game into a corner.
+    if (GetRenderBackend() != RenderBackend::OpenGL) {
         return next(x, y, width, height);
     }
 
@@ -2804,7 +2803,8 @@ void* hkglfwCreateWindow(int width, int height, const char* title, void* monitor
         bool noApi = false;
         {
             std::lock_guard<std::mutex> lock(g_glfwWindowStateMutex);
-            if (IsRenderedGameWindow(g_glfwWindowState.hwnd)) return window;
+            // Minecraft 26.3+ uses SDL, so there a GLFW window belongs to a mod.
+            if (IsRenderedGameWindow(g_subclassedHwnd.load(std::memory_order_acquire))) return window;
             noApi = g_glfwWindowState.pendingNoApi;
         }
         TrackGlfwWindow(window, hwnd, noApi, GetCurrentThreadId());
@@ -3024,6 +3024,25 @@ static void TrackSdlWindowFromHandle(void* window) {
     if (changed) {
         LogCategory("init", "[WINDOW] SDL3 created the Minecraft HWND; deferring window-bound initialization until a real render backend frame.");
     }
+}
+
+// Minecraft 26.3+ keeps a hidden OpenGL utility window open next to the real one, which stays hidden as well until the
+// game has started. When that takes longer than the startup wait, the utility window is the one that was adopted. The
+// first frame of a visible window shows which one the game draws in.
+static bool ReplaceHiddenSdlHelperWindow(HWND trackedHwnd, HWND swapHwnd) {
+    if (!swapHwnd || !IsWindowVisible(swapHwnd) || IsWindowVisible(trackedHwnd) || IsRenderedGameWindow(trackedHwnd)) return false;
+    const auto getCurrentWindow = sdlGlGetCurrentWindowProc.load(std::memory_order_acquire);
+    void* window = getCurrentWindow ? getCurrentWindow() : nullptr;
+    if (!window || ResolveSdlWindowHwnd(window) != swapHwnd) return false;
+    Log("[WINDOW] The game draws in another window than the hidden one found at startup; switching to it.");
+    // A mod's hidden GLFW window would otherwise stay the preferred one.
+    void* glfwWindow = nullptr;
+    HWND glfwHwnd = NULL;
+    uint64_t generation = 0;
+    bool noApi = false;
+    if (GetTrackedGlfwWindow(glfwWindow, glfwHwnd, generation, noApi)) ClearTrackedGlfwWindow(glfwWindow, glfwHwnd);
+    TrackSdlWindowFromHandle(window);
+    return true;
 }
 
 static void TrackCreatedSdlWindow(void* window) {
@@ -4357,6 +4376,9 @@ static BOOL SwapBuffersHook_Impl(WGLSWAPBUFFERS next, HDC hDc) {
             }
         }
         const HWND swapHwnd = WindowFromDC(hDc);
+        if (hasTrackedNativeWindow && swapHwnd != trackedHwnd && ReplaceHiddenSdlHelperWindow(trackedHwnd, swapHwnd)) {
+            GetTrackedSdlWindow(trackedWindow, trackedHwnd, trackedGeneration, trackedNoApi);
+        }
         const bool isTrackedWindow = trackedWindow && trackedHwnd && !trackedNoApi && swapHwnd == trackedHwnd;
         const bool isLegacyLwjglWindow = !trackedWindow && IsLegacyLwjglWindow(swapHwnd);
         if (!isTrackedWindow && !isLegacyLwjglWindow) return next(hDc);

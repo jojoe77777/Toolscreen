@@ -1480,6 +1480,7 @@ set(TOOLSCREEN_GUI_INTEGRATION_TEST_CASES
     hook-blank-cursor
     hook-layer-child-process-stays-inert
     hook-game-window-tracking
+    hook-viewport-before-first-frame
     hook-chained-window-procedure
     hook-confined-cursor-area
     hook-sdl-display-change-resends-mode-size
