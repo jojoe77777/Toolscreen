@@ -17,6 +17,7 @@
 std::chrono::duration<double, std::milli> LimitFrameRate(int targetFPS);
 extern std::atomic<double> g_lastFrameTimeMs;
 extern std::atomic<double> g_originalFrameTimeMs;
+extern std::atomic<HWND> g_subclassedHwnd;
 
 namespace {
 
@@ -33,6 +34,8 @@ std::atomic<bool> g_loggedFirstBlit{ false };
 std::atomic<bool> g_loggedFinalBlitDecision{ false };
 // Time Toolscreen spent in the current frame, for the performance overlay
 std::atomic<double> g_frameOverheadMs{ 0.0 };
+// The command buffer with the final blit of a frame that the game presents through DXGI, until it is submitted
+std::atomic<VkCommandBuffer> g_dxgiFrameCommandBuffer{ VK_NULL_HANDLE };
 
 std::atomic<PFN_vkGetInstanceProcAddr> g_realGetInstanceProcAddr{ nullptr };
 std::atomic<PFN_vkGetDeviceProcAddr> g_realGetDeviceProcAddr{ nullptr };
@@ -324,6 +327,34 @@ VKAPI_ATTR void VKAPI_CALL hkDestroyInstance(VkInstance instance, const VkAlloca
     UpdateSnapshot([&](TrackingSnapshot& s) { RemoveInstance(s, instance); });
 }
 
+// The overlay is drawn with dynamic rendering. Minecraft enabled it up to 26.3, but 26.4 uses render passes and leaves it
+// off, and drivers may then return no address for its functions. Returns true when the device supports it and the game
+// left it off.
+bool ShouldEnableDynamicRendering(VkPhysicalDevice physicalDevice, const VkDeviceCreateInfo& info, VkInstance instance,
+                                  PFN_vkGetInstanceProcAddr gipa) {
+    for (auto* next = static_cast<const VkBaseInStructure*>(info.pNext); next; next = next->pNext) {
+        // The game made its own choice, and a second structure of the same kind is not allowed.
+        if (next->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES ||
+            next->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES) {
+            return false;
+        }
+    }
+    const auto getProperties =
+        reinterpret_cast<PFN_vkGetPhysicalDeviceProperties>(gipa(instance, "vkGetPhysicalDeviceProperties"));
+    const auto getFeatures =
+        reinterpret_cast<PFN_vkGetPhysicalDeviceFeatures2>(gipa(instance, "vkGetPhysicalDeviceFeatures2"));
+    if (!getProperties || !getFeatures) return false;
+    // Vulkan 1.2 contains the extensions that VK_KHR_dynamic_rendering depends on.
+    VkPhysicalDeviceProperties properties{};
+    getProperties(physicalDevice, &properties);
+    if (properties.apiVersion < VK_API_VERSION_1_2) return false;
+    VkPhysicalDeviceDynamicRenderingFeatures dynamicRendering{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES };
+    VkPhysicalDeviceFeatures2 features{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2 };
+    features.pNext = &dynamicRendering;
+    getFeatures(physicalDevice, &features);
+    return dynamicRendering.dynamicRendering == VK_TRUE;
+}
+
 VKAPI_ATTR VkResult VKAPI_CALL hkCreateDevice(VkPhysicalDevice physicalDevice, const VkDeviceCreateInfo* info,
                                                const VkAllocationCallbacks* allocator, VkDevice* device) {
     const auto createDevice = g_realCreateDevice.load(std::memory_order_acquire);
@@ -331,63 +362,71 @@ VKAPI_ATTR VkResult VKAPI_CALL hkCreateDevice(VkPhysicalDevice physicalDevice, c
     if (!createDevice) { return VK_ERROR_INITIALIZATION_FAILED; }
 
     VkDeviceCreateInfo augmentedInfo{};
+    VkPhysicalDeviceDynamicRenderingFeatures dynamicRenderingFeatures{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES };
     std::vector<const char*> augmentedExtensions;
     const VkDeviceCreateInfo* createInfo = info;
+    bool alreadyEnabledExternalHostMemory = false;
     bool enabledExternalHostMemory = false;
+    bool addedDynamicRendering = false;
     if (info && gipa) {
-        bool alreadyEnabled = false;
-        for (uint32_t index = 0; index < info->enabledExtensionCount; ++index) {
-            if (info->ppEnabledExtensionNames[index] &&
-                strcmp(info->ppEnabledExtensionNames[index],
-                       VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME) == 0) {
-                alreadyEnabled = true;
-                break;
+        const auto isEnabled = [&](const char* name) {
+            for (uint32_t index = 0; index < info->enabledExtensionCount; ++index) {
+                const char* enabled = info->ppEnabledExtensionNames[index];
+                if (enabled && strcmp(enabled, name) == 0) return true;
             }
-        }
-        auto snapshot = g_snapshot.load(std::memory_order_acquire);
-        auto enumerate =
-            reinterpret_cast<PFN_vkEnumerateDeviceExtensionProperties>(
-                gipa(
-                    snapshot ? snapshot->instance : VK_NULL_HANDLE,
-                    "vkEnumerateDeviceExtensionProperties"));
+            return false;
+        };
+        const auto snapshot = g_snapshot.load(std::memory_order_acquire);
+        const VkInstance instance = snapshot ? snapshot->instance : VK_NULL_HANDLE;
+        const auto enumerate = reinterpret_cast<PFN_vkEnumerateDeviceExtensionProperties>(
+            gipa(instance, "vkEnumerateDeviceExtensionProperties"));
         uint32_t extensionCount = 0;
         std::vector<VkExtensionProperties> supported;
-        if (enumerate &&
-            enumerate(physicalDevice, nullptr, &extensionCount, nullptr) ==
-                VK_SUCCESS &&
-            extensionCount > 0) {
+        if (enumerate && enumerate(physicalDevice, nullptr, &extensionCount, nullptr) == VK_SUCCESS && extensionCount > 0) {
             supported.resize(extensionCount);
-            if (enumerate(
-                    physicalDevice, nullptr, &extensionCount,
-                    supported.data()) == VK_SUCCESS) {
-                enabledExternalHostMemory = alreadyEnabled ||
-                    std::any_of(
-                        supported.begin(), supported.end(),
-                        [](const VkExtensionProperties& extension) {
-                            return strcmp(
-                                extension.extensionName,
-                                VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME) ==
-                                0;
-                        });
-            }
+            if (enumerate(physicalDevice, nullptr, &extensionCount, supported.data()) != VK_SUCCESS) supported.clear();
         }
-        if (enabledExternalHostMemory && !alreadyEnabled) {
-            augmentedInfo = *info;
-            augmentedExtensions.assign(
-                info->ppEnabledExtensionNames,
-                info->ppEnabledExtensionNames + info->enabledExtensionCount);
-            augmentedExtensions.push_back(
-                VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME);
-            augmentedInfo.enabledExtensionCount =
-                static_cast<uint32_t>(augmentedExtensions.size());
-            augmentedInfo.ppEnabledExtensionNames =
-                augmentedExtensions.data();
+        const auto isSupported = [&](const char* name) {
+            return std::any_of(supported.begin(), supported.end(), [&](const VkExtensionProperties& extension) {
+                return strcmp(extension.extensionName, name) == 0;
+            });
+        };
+
+        augmentedInfo = *info;
+        if (info->enabledExtensionCount > 0) {
+            augmentedExtensions.assign(info->ppEnabledExtensionNames, info->ppEnabledExtensionNames + info->enabledExtensionCount);
+        }
+        alreadyEnabledExternalHostMemory = isEnabled(VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME);
+        enabledExternalHostMemory = isSupported(VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME);
+        if (enabledExternalHostMemory && !alreadyEnabledExternalHostMemory) {
+            augmentedExtensions.push_back(VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME);
             createInfo = &augmentedInfo;
         }
+        if (isSupported(VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME) &&
+            ShouldEnableDynamicRendering(physicalDevice, *info, instance, gipa)) {
+            if (!isEnabled(VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME)) {
+                augmentedExtensions.push_back(VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME);
+            }
+            dynamicRenderingFeatures.dynamicRendering = VK_TRUE;
+            dynamicRenderingFeatures.pNext = const_cast<void*>(info->pNext);
+            augmentedInfo.pNext = &dynamicRenderingFeatures;
+            createInfo = &augmentedInfo;
+            addedDynamicRendering = true;
+        }
+        augmentedInfo.enabledExtensionCount = static_cast<uint32_t>(augmentedExtensions.size());
+        augmentedInfo.ppEnabledExtensionNames = augmentedExtensions.data();
     }
 
-    VkResult result =
-        createDevice(physicalDevice, createInfo, allocator, device);
+    VkResult result = createDevice(physicalDevice, createInfo, allocator, device);
+    if (result != VK_SUCCESS && createInfo != info) {
+        // The game must still start when the driver refuses what Toolscreen added.
+        Log("[VULKAN] The driver refused the device features Toolscreen added (VkResult " + std::to_string(result) +
+            "); creating the device without them.");
+        enabledExternalHostMemory = alreadyEnabledExternalHostMemory;
+        addedDynamicRendering = false;
+        result = createDevice(physicalDevice, info, allocator, device);
+    }
     if (result == VK_SUCCESS && device && *device) {
         PFN_vkGetDeviceProcAddr gdpa = g_realGetDeviceProcAddr.load(std::memory_order_acquire);
         if (!gdpa && gipa) {
@@ -418,6 +457,7 @@ VKAPI_ATTR VkResult VKAPI_CALL hkCreateDevice(VkPhysicalDevice physicalDevice, c
             std::string(nativeGdpa ? "true" : "false") +
             ", externalHostMemory=" +
             std::string(enabledExternalHostMemory ? "enabled" : "unavailable") +
+            ", addedDynamicRendering=" + std::string(addedDynamicRendering ? "true" : "false") +
             ".");
     }
     return result;
@@ -452,6 +492,7 @@ VKAPI_ATTR void VKAPI_CALL hkDestroyDevice(VkDevice device, const VkAllocationCa
         s.nativeDevices.erase(device);
         std::erase_if(s.images, [&](const auto& item) { return item.second.device == device; });
         std::erase_if(s.swapchains, [&](const auto& item) { return item.second.device == device; });
+        std::erase_if(s.dxgiPresentImages, [&](const auto& item) { return item.second.device == device; });
         std::erase_if(s.queues, [&](const auto& item) { return item.second.device == device; });
         std::erase_if(s.commandPools, [&](const auto& item) { return item.second == device; });
         std::erase_if(s.commandPoolFamilies, [&](const auto& item) {
@@ -605,7 +646,26 @@ VKAPI_ATTR VkResult VKAPI_CALL hkCreateImage(VkDevice device, const VkImageCreat
         metadata.type = info->imageType;
         metadata.samples = info->samples;
         metadata.tiling = info->tiling;
-        UpdateSnapshot([&](TrackingSnapshot& s) { s.images[*image] = metadata; });
+        const bool dxgi = IsDxgiPresentImage(*info);
+        SwapchainMetadata target{};
+        if (dxgi) {
+            target.device = device;
+            target.format = info->format;
+            target.extent = { info->extent.width, info->extent.height };
+            target.usage = info->usage;
+            // One imported image serves all frames, so it says nothing about how many are in flight. This is the number
+            // of buffers in the game's DXGI swapchain.
+            target.minImageCount = 3;
+            target.dxgi = true;
+        }
+        UpdateSnapshot([&](TrackingSnapshot& s) {
+            s.images[*image] = metadata;
+            if (dxgi) s.dxgiPresentImages[*image] = target;
+        });
+        if (dxgi) {
+            Log("[VULKAN] The game presents through DXGI; tracked its " + std::to_string(info->extent.width) + "x" +
+                std::to_string(info->extent.height) + " Direct3D 12 image.");
+        }
     }
     return result;
 }
@@ -616,7 +676,10 @@ VKAPI_ATTR void VKAPI_CALL hkDestroyImage(VkDevice device, VkImage image, const 
     if (!d) return CallLoader<&hkDestroyImage>("vkDestroyImage", device, image, allocator);
     VulkanRenderer::OnImageDestroyed(device, image);
     if (d->destroyImage) d->destroyImage(device, image, allocator);
-    UpdateSnapshot([&](TrackingSnapshot& s) { s.images.erase(image); });
+    UpdateSnapshot([&](TrackingSnapshot& s) {
+        s.images.erase(image);
+        s.dxgiPresentImages.erase(image);
+    });
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL hkCreateImageView(VkDevice device, const VkImageViewCreateInfo* info,
@@ -726,6 +789,30 @@ std::vector<VkCommandBuffer> CollectSubmittedCommandBuffers(uint32_t submitCount
     return result;
 }
 
+// Everything that hkQueuePresentKHR does around a present. With DXGI the game calls IDXGISwapChain::Present right after
+// this submit, on the same thread.
+void OnDxgiFrameSubmitted(VkDevice device, VkQueue queue) {
+    GameTest::OnRenderThreadFrame();
+    const auto overheadStart = std::chrono::steady_clock::now();
+    VulkanRenderer::OnQueuePresent(device, queue, nullptr, {});
+    g_frameOverheadMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - overheadStart).count();
+    g_lastFrameTimeMs = g_frameOverheadMs.exchange(0.0);
+    // The present itself is not hooked, so its time is not known.
+    g_originalFrameTimeMs = 0.0;
+    if (const auto config = GetConfigSnapshot(); config && config->fpsLimitOnVulkan) LimitFrameRate(config->fpsLimit);
+}
+
+template <typename SubmitInfo>
+void OnSubmitted(VkDevice device, VkQueue queue, uint32_t submitCount, const SubmitInfo* submits, VkFence fence) {
+    const auto buffers = CollectSubmittedCommandBuffers(submitCount, submits);
+    VulkanRenderer::OnQueueSubmit(device, queue, static_cast<uint32_t>(buffers.size()), buffers.data(), fence);
+    VkCommandBuffer frame = g_dxgiFrameCommandBuffer.load(std::memory_order_acquire);
+    if (frame != VK_NULL_HANDLE && std::find(buffers.begin(), buffers.end(), frame) != buffers.end() &&
+        g_dxgiFrameCommandBuffer.compare_exchange_strong(frame, VK_NULL_HANDLE, std::memory_order_acq_rel)) {
+        OnDxgiFrameSubmitted(device, queue);
+    }
+}
+
 VKAPI_ATTR VkResult VKAPI_CALL hkQueueSubmit(VkQueue queue, uint32_t submitCount, const VkSubmitInfo* submits, VkFence fence) {
     auto snapshot = g_snapshot.load(std::memory_order_acquire);
     auto queueIt = snapshot->queues.find(queue);
@@ -733,10 +820,7 @@ VKAPI_ATTR VkResult VKAPI_CALL hkQueueSubmit(VkQueue queue, uint32_t submitCount
     if (!d) return CallLoader<&hkQueueSubmit>("vkQueueSubmit", queue, submitCount, submits, fence);
     if (!d->queueSubmit) return VK_ERROR_INITIALIZATION_FAILED;
     VkResult result = d->queueSubmit(queue, submitCount, submits, fence);
-    if (result == VK_SUCCESS && RendererHooksReady()) {
-        auto buffers = CollectSubmittedCommandBuffers(submitCount, submits);
-        VulkanRenderer::OnQueueSubmit(queueIt->second.device, queue, static_cast<uint32_t>(buffers.size()), buffers.data(), fence);
-    }
+    if (result == VK_SUCCESS && RendererHooksReady()) OnSubmitted(queueIt->second.device, queue, submitCount, submits, fence);
     return result;
 }
 
@@ -748,10 +832,7 @@ VKAPI_ATTR VkResult VKAPI_CALL hkQueueSubmit2(VkQueue queue, uint32_t submitCoun
     PFN_vkQueueSubmit2 submit = d->queueSubmit2;
     if (!submit) return VK_ERROR_EXTENSION_NOT_PRESENT;
     VkResult result = submit(queue, submitCount, submits, fence);
-    if (result == VK_SUCCESS && RendererHooksReady()) {
-        auto buffers = CollectSubmittedCommandBuffers(submitCount, submits);
-        VulkanRenderer::OnQueueSubmit(queueIt->second.device, queue, static_cast<uint32_t>(buffers.size()), buffers.data(), fence);
-    }
+    if (result == VK_SUCCESS && RendererHooksReady()) OnSubmitted(queueIt->second.device, queue, submitCount, submits, fence);
     return result;
 }
 
@@ -763,10 +844,7 @@ VKAPI_ATTR VkResult VKAPI_CALL hkQueueSubmit2KHR(VkQueue queue, uint32_t submitC
     PFN_vkQueueSubmit2KHR submit = d->queueSubmit2KHR;
     if (!submit) return VK_ERROR_EXTENSION_NOT_PRESENT;
     VkResult result = submit(queue, submitCount, submits, fence);
-    if (result == VK_SUCCESS && RendererHooksReady()) {
-        auto buffers = CollectSubmittedCommandBuffers(submitCount, submits);
-        VulkanRenderer::OnQueueSubmit(queueIt->second.device, queue, static_cast<uint32_t>(buffers.size()), buffers.data(), fence);
-    }
+    if (result == VK_SUCCESS && RendererHooksReady()) OnSubmitted(queueIt->second.device, queue, submitCount, submits, fence);
     return result;
 }
 
@@ -846,7 +924,9 @@ VKAPI_ATTR void VKAPI_CALL hkCmdBlitImage(VkCommandBuffer commandBuffer, VkImage
     // is not guaranteed to retain the launcher version flag.  The old gate
     // therefore made an otherwise valid 26.2 final blit invisible to the
     // Vulkan renderer.
-    const bool hasTrackedDestination = dstIt != snapshot->images.end() && dstIt->second.swapchainImage;
+    const auto dxgiIt = snapshot->dxgiPresentImages.find(destination);
+    const bool presentsThroughDxgi = dxgiIt != snapshot->dxgiPresentImages.end();
+    const bool hasTrackedDestination = dstIt != snapshot->images.end() && (dstIt->second.swapchainImage || presentsThroughDxgi);
     const auto swapIt = hasTrackedDestination ? snapshot->swapchains.find(dstIt->second.swapchain)
                                               : snapshot->swapchains.end();
     const bool canonicalRegion =
@@ -859,15 +939,16 @@ VKAPI_ATTR void VKAPI_CALL hkCmdBlitImage(VkCommandBuffer commandBuffer, VkImage
         regions[0].dstSubresource.baseArrayLayer == 0 &&
         regions[0].srcSubresource.layerCount == 1 &&
         regions[0].dstSubresource.layerCount == 1;
-    const bool finalBlit = hasTrackedDestination && swapIt != snapshot->swapchains.end() &&
+    const bool hasTrackedSwapchain = presentsThroughDxgi || swapIt != snapshot->swapchains.end();
+    const bool finalBlit = hasTrackedDestination && hasTrackedSwapchain &&
                            destinationLayout == VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL &&
                            canonicalRegion;
     if (!g_loggedFinalBlitDecision.exchange(true, std::memory_order_acq_rel)) {
         Log("[VULKAN] Final-blit classifier: versionEligible=" +
             std::string(IsMinecraft26_2FinalOrNewer(g_gameVersion) ? "true" : "false") +
             ", trackedDestination=" + std::string(hasTrackedDestination ? "true" : "false") +
-            ", trackedSwapchain=" + std::string(swapIt != snapshot->swapchains.end() ? "true" : "false") +
-            ", transferDestinationLayout=" +
+            ", trackedSwapchain=" + std::string(hasTrackedSwapchain ? "true" : "false") + ", dxgi=" +
+            std::string(presentsThroughDxgi ? "true" : "false") + ", transferDestinationLayout=" +
             std::string(destinationLayout == VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL ? "true" : "false") +
             ", canonicalRegion=" + std::string(canonicalRegion ? "true" : "false") +
             ", accepted=" + std::string(finalBlit ? "true" : "false") + ".");
@@ -893,7 +974,15 @@ VKAPI_ATTR void VKAPI_CALL hkCmdBlitImage(VkCommandBuffer commandBuffer, VkImage
     context.dispatch = nativeDispatch;
     context.sourceMetadata = srcIt == snapshot->images.end() ? nullptr : &srcIt->second;
     context.destinationMetadata = &dstIt->second;
-    context.swapchain = swapIt == snapshot->swapchains.end() ? nullptr : &swapIt->second;
+    SwapchainMetadata dxgiSwapchain;
+    if (presentsThroughDxgi) {
+        dxgiSwapchain = dxgiIt->second;
+        dxgiSwapchain.hwnd = FindDxgiPresentWindow();
+        context.swapchain = &dxgiSwapchain;
+        g_dxgiFrameCommandBuffer.store(commandBuffer, std::memory_order_release);
+    } else {
+        context.swapchain = &swapIt->second;
+    }
     const auto overheadStart = std::chrono::steady_clock::now();
     const bool recorded = VulkanRenderer::RecordAfterFinalBlit(context, nativeDispatch->cmdBlitImage);
     g_frameOverheadMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - overheadStart).count();
@@ -924,6 +1013,26 @@ DEFINE_SYNC_CREATE(semaphore, Semaphore, createSemaphore)
 } // namespace
 
 namespace VulkanHooks {
+
+HWND FindDxgiPresentWindow() {
+    const HWND rendered = g_subclassedHwnd.load(std::memory_order_acquire);
+    return rendered && IsWindow(rendered) ? rendered : g_minecraftHwnd.load(std::memory_order_acquire);
+}
+
+bool IsDxgiPresentImage(const VkImageCreateInfo& info) {
+    constexpr VkImageUsageFlags kPresentUsage =
+        VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+    if (info.imageType != VK_IMAGE_TYPE_2D || info.mipLevels != 1 || info.arrayLayers != 1 || info.samples != VK_SAMPLE_COUNT_1_BIT ||
+        (info.usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT) == 0 || (info.usage & ~kPresentUsage) != 0) {
+        return false;
+    }
+    for (auto next = static_cast<const VkBaseInStructure*>(info.pNext); next; next = next->pNext) {
+        if (next->sType != VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO) continue;
+        return (reinterpret_cast<const VkExternalMemoryImageCreateInfo*>(next)->handleTypes &
+                VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D12_RESOURCE_BIT) != 0;
+    }
+    return false;
+}
 
 void AddInstance(TrackingSnapshot& snapshot, VkInstance instance) {
     snapshot.instances.push_back(instance);

@@ -47,6 +47,7 @@ Useful options:
 | Option | Purpose |
 | --- | --- |
 | `-GraphicsBackend opengl\|vulkan` | Renderer for 26.x clients (passed as `--graphicsBackend`). Older versions always use OpenGL. |
+| `-DxgiPresent` | 26.4+ with Vulkan: turn on Minecraft's "prefer DXGI present" option. |
 | `-LwjglVersion 3.3.3` | Versions before 26 only. Runs the game on this LWJGL version, like a launcher override. |
 | `-GlfwLibrary <file>` | Versions before 26 only. Makes the game load this GLFW file, like Prism's custom GLFW setting. Use a name other than `glfw.dll` to check that Toolscreen still finds it. |
 | `-Filter mode.,input.` | Run only tests whose name contains one of the comma-separated substrings. |

@@ -688,8 +688,41 @@ VkResult VKAPI_CALL CreateSurface(VkInstance, const VkWin32SurfaceCreateInfoKHR*
     return Create(surface);
 }
 void VKAPI_CALL DestroySurface(VkInstance, VkSurfaceKHR, const VkAllocationCallbacks*) {}
-VkResult VKAPI_CALL CreateDevice(VkPhysicalDevice, const VkDeviceCreateInfo*, const VkAllocationCallbacks*, VkDevice* device) {
+// What the driver offers and what the last created device asked for.
+bool offersDynamicRendering = false;
+bool refusesDynamicRendering = false;
+uint32_t apiVersion = VK_API_VERSION_1_3;
+int createDeviceCalls = 0;
+int dynamicRenderingExtensions = 0;
+int dynamicRenderingStructures = 0;
+bool dynamicRenderingEnabled = false;
+uint32_t enabledExtensions = 0;
+
+VkResult VKAPI_CALL CreateDevice(VkPhysicalDevice, const VkDeviceCreateInfo* info, const VkAllocationCallbacks*, VkDevice* device) {
+    ++createDeviceCalls;
+    dynamicRenderingExtensions = 0;
+    dynamicRenderingStructures = 0;
+    dynamicRenderingEnabled = false;
+    enabledExtensions = info->enabledExtensionCount;
+    for (uint32_t i = 0; i < info->enabledExtensionCount; ++i) {
+        if (std::string_view(info->ppEnabledExtensionNames[i]) == VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME) ++dynamicRenderingExtensions;
+    }
+    for (auto* next = static_cast<const VkBaseInStructure*>(info->pNext); next; next = next->pNext) {
+        if (next->sType != VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES) continue;
+        ++dynamicRenderingStructures;
+        dynamicRenderingEnabled = reinterpret_cast<const VkPhysicalDeviceDynamicRenderingFeatures*>(next)->dynamicRendering == VK_TRUE;
+    }
+    if (refusesDynamicRendering && dynamicRenderingExtensions > 0) return VK_ERROR_FEATURE_NOT_PRESENT;
     return Create(device);
+}
+VkResult VKAPI_CALL EnumerateDeviceExtensions(VkPhysicalDevice, const char*, uint32_t* count, VkExtensionProperties* properties) {
+    if (properties && *count > 0) strcpy_s(properties->extensionName, VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME);
+    *count = 1;
+    return VK_SUCCESS;
+}
+void VKAPI_CALL GetDeviceProperties(VkPhysicalDevice, VkPhysicalDeviceProperties* properties) { properties->apiVersion = apiVersion; }
+void VKAPI_CALL GetDeviceFeatures2(VkPhysicalDevice, VkPhysicalDeviceFeatures2* features) {
+    static_cast<VkPhysicalDeviceDynamicRenderingFeatures*>(features->pNext)->dynamicRendering = VK_TRUE;
 }
 void VKAPI_CALL DestroyDevice(VkDevice, const VkAllocationCallbacks*) {}
 void VKAPI_CALL GetDeviceQueue(VkDevice, uint32_t, uint32_t, VkQueue* queue) { Create(queue); }
@@ -700,6 +733,20 @@ VkResult VKAPI_CALL QueuePresent(VkQueue, const VkPresentInfoKHR*) {
     Sleep(20);
     return VK_SUCCESS;
 }
+VkResult VKAPI_CALL CreateImage(VkDevice, const VkImageCreateInfo*, const VkAllocationCallbacks*, VkImage* image) { return Create(image); }
+void VKAPI_CALL DestroyImage(VkDevice, VkImage, const VkAllocationCallbacks*) {}
+VkResult VKAPI_CALL CreateCommandPool(VkDevice, const VkCommandPoolCreateInfo*, const VkAllocationCallbacks*, VkCommandPool* pool) {
+    return Create(pool);
+}
+VkResult VKAPI_CALL AllocateCommandBuffers(VkDevice, const VkCommandBufferAllocateInfo* info, VkCommandBuffer* buffers) {
+    for (uint32_t i = 0; i < info->commandBufferCount; ++i) Create(&buffers[i]);
+    return VK_SUCCESS;
+}
+VkResult VKAPI_CALL QueueSubmit2(VkQueue, uint32_t, const VkSubmitInfo2*, VkFence) { return VK_SUCCESS; }
+std::vector<VkImage> blitDestinations;
+void VKAPI_CALL CmdBlitImage(VkCommandBuffer, VkImage, VkImageLayout, VkImage destination, VkImageLayout, uint32_t, const VkImageBlit*, VkFilter) {
+    blitDestinations.push_back(destination);
+}
 void VKAPI_CALL MissingExtensionFunction() {}
 
 PFN_vkVoidFunction VKAPI_CALL GetDeviceProcAddr(VkDevice, const char* name) {
@@ -708,6 +755,12 @@ PFN_vkVoidFunction VKAPI_CALL GetDeviceProcAddr(VkDevice, const char* name) {
     if (function == "vkGetDeviceQueue") return reinterpret_cast<PFN_vkVoidFunction>(&GetDeviceQueue);
     if (function == "vkCreateSwapchainKHR") return reinterpret_cast<PFN_vkVoidFunction>(&CreateSwapchain);
     if (function == "vkQueuePresentKHR") return reinterpret_cast<PFN_vkVoidFunction>(&QueuePresent);
+    if (function == "vkCreateImage") return reinterpret_cast<PFN_vkVoidFunction>(&CreateImage);
+    if (function == "vkDestroyImage") return reinterpret_cast<PFN_vkVoidFunction>(&DestroyImage);
+    if (function == "vkCreateCommandPool") return reinterpret_cast<PFN_vkVoidFunction>(&CreateCommandPool);
+    if (function == "vkAllocateCommandBuffers") return reinterpret_cast<PFN_vkVoidFunction>(&AllocateCommandBuffers);
+    if (function == "vkQueueSubmit2KHR") return reinterpret_cast<PFN_vkVoidFunction>(&QueueSubmit2);
+    if (function == "vkCmdBlitImage") return reinterpret_cast<PFN_vkVoidFunction>(&CmdBlitImage);
     return nullptr;
 }
 
@@ -720,6 +773,11 @@ PFN_vkVoidFunction VKAPI_CALL GetInstanceProcAddr(VkInstance instance, const cha
     if (function == "vkDestroySurfaceKHR") return reinterpret_cast<PFN_vkVoidFunction>(&DestroySurface);
     if (function == "vkCreateDevice") return reinterpret_cast<PFN_vkVoidFunction>(&CreateDevice);
     if (function == "vkGetDeviceProcAddr") return reinterpret_cast<PFN_vkVoidFunction>(&GetDeviceProcAddr);
+    if (offersDynamicRendering) {
+        if (function == "vkEnumerateDeviceExtensionProperties") return reinterpret_cast<PFN_vkVoidFunction>(&EnumerateDeviceExtensions);
+        if (function == "vkGetPhysicalDeviceProperties") return reinterpret_cast<PFN_vkVoidFunction>(&GetDeviceProperties);
+        if (function == "vkGetPhysicalDeviceFeatures2") return reinterpret_cast<PFN_vkVoidFunction>(&GetDeviceFeatures2);
+    }
     // The Vulkan loader also returns a function here for extensions that the device does not have.
     if (function == "vkGetMemoryHostPointerPropertiesEXT") return reinterpret_cast<PFN_vkVoidFunction>(&MissingExtensionFunction);
     return nullptr;
@@ -766,6 +824,50 @@ void RunVulkanFakeDriverTrackingTest(TestRunMode runMode = TestRunMode::Automate
     Expect(VulkanHooks::LoadDeviceExtensionFunction("vkGetMemoryHostPointerPropertiesEXT", device) == nullptr,
            "A function of an extension that the device lacks should not be used.");
 
+    // Minecraft 26.4 leaves dynamic rendering off, and the overlay needs it.
+    {
+        using namespace fake_vulkan;
+        const auto create = [&](const char* expectation, bool succeeds = true) {
+            createDeviceCalls = 0;
+            VkDevice created = VK_NULL_HANDLE;
+            const VkResult result = createDevice(reinterpret_cast<VkPhysicalDevice>(0x10), &deviceInfo, nullptr, &created);
+            Expect((result == VK_SUCCESS && created != VK_NULL_HANDLE) == succeeds, expectation);
+        };
+        const char* const gameExtensions[] = { VK_KHR_SWAPCHAIN_EXTENSION_NAME, VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME };
+        deviceInfo.enabledExtensionCount = 1;
+        deviceInfo.ppEnabledExtensionNames = gameExtensions;
+
+        create("A driver without dynamic rendering should still create the device.");
+        Expect(dynamicRenderingExtensions == 0 && enabledExtensions == 1, "An extension that the driver lacks should not be requested.");
+
+        offersDynamicRendering = true;
+        ScopeExit restoreDriver([&]() { offersDynamicRendering = refusesDynamicRendering = false; apiVersion = VK_API_VERSION_1_3; });
+        create("Dynamic rendering should not stop the device from being created.");
+        Expect(dynamicRenderingExtensions == 1 && dynamicRenderingEnabled && enabledExtensions == 2,
+               "Dynamic rendering should be enabled when the game leaves it off, next to the game's own extensions.");
+
+        // Minecraft up to 26.3 enables it itself.
+        VkPhysicalDeviceDynamicRenderingFeatures gameFeatures{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES };
+        gameFeatures.dynamicRendering = VK_TRUE;
+        deviceInfo.pNext = &gameFeatures;
+        deviceInfo.enabledExtensionCount = 2;
+        create("A game that enables dynamic rendering itself should get its device.");
+        Expect(dynamicRenderingExtensions == 1 && dynamicRenderingStructures == 1, "Dynamic rendering should not be requested twice.");
+        deviceInfo.pNext = nullptr;
+        deviceInfo.enabledExtensionCount = 1;
+
+        apiVersion = VK_API_VERSION_1_1;
+        create("A Vulkan 1.1 driver should still create the device.");
+        Expect(dynamicRenderingExtensions == 0, "Dynamic rendering should stay off where the extensions it depends on may be missing.");
+        apiVersion = VK_API_VERSION_1_3;
+
+        refusesDynamicRendering = true;
+        create("The game should get its device when the driver refuses what Toolscreen adds.");
+        Expect(createDeviceCalls == 2 && dynamicRenderingExtensions == 0 && enabledExtensions == 1,
+               "The second attempt should be the game's own request.");
+        deviceInfo = { VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO };
+    }
+
     // Presenting to the game window should update the times in the performance overlay.
     DummyWindow window(kWindowWidth, kWindowHeight);
     VkWin32SurfaceCreateInfoKHR surfaceInfo{ VK_STRUCTURE_TYPE_WIN32_SURFACE_CREATE_INFO_KHR };
@@ -792,7 +894,116 @@ void RunVulkanFakeDriverTrackingTest(TestRunMode runMode = TestRunMode::Automate
     Expect(g_originalFrameTimeMs.load() >= 15.0, "The time the driver needs to present should be measured.");
     Expect(g_lastFrameTimeMs.load() >= 0.0 && g_lastFrameTimeMs.load() < 15.0, "Toolscreen's own time should be measured without the present.");
 
+    // Minecraft 26.4 with "prefer DXGI present": no Vulkan swapchain, the final blit goes into a Direct3D 12 image.
+    {
+        const auto deviceFunction = [&]<typename Function>(const char* name, Function& function) {
+            function = reinterpret_cast<Function>(getDeviceProcAddr(device, name));
+            Expect(function != nullptr, std::string("Expected a hooked function for ") + name + ".");
+        };
+        PFN_vkCreateImage createImage;
+        PFN_vkDestroyImage destroyImage;
+        PFN_vkCreateCommandPool createCommandPool;
+        PFN_vkAllocateCommandBuffers allocateCommandBuffers;
+        PFN_vkQueueSubmit2KHR queueSubmit2;
+        PFN_vkCmdBlitImage cmdBlitImage;
+        deviceFunction("vkCreateImage", createImage);
+        deviceFunction("vkDestroyImage", destroyImage);
+        deviceFunction("vkCreateCommandPool", createCommandPool);
+        deviceFunction("vkAllocateCommandBuffers", allocateCommandBuffers);
+        deviceFunction("vkQueueSubmit2KHR", queueSubmit2);
+        deviceFunction("vkCmdBlitImage", cmdBlitImage);
+
+        VkExternalMemoryImageCreateInfo external{ VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO };
+        external.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D12_RESOURCE_BIT;
+        VkImageCreateInfo imageInfo{ VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO };
+        imageInfo.pNext = &external;
+        imageInfo.imageType = VK_IMAGE_TYPE_2D;
+        imageInfo.format = VK_FORMAT_R8G8B8A8_UNORM;
+        imageInfo.extent = { 640, 360, 1 };
+        imageInfo.mipLevels = imageInfo.arrayLayers = 1;
+        imageInfo.samples = VK_SAMPLE_COUNT_1_BIT;
+        imageInfo.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+        Expect(VulkanHooks::IsDxgiPresentImage(imageInfo), "Minecraft's Direct3D 12 image should be recognised.");
+        VkImage presented = VK_NULL_HANDLE;
+        createImage(device, &imageInfo, nullptr, &presented);
+        const auto tracked = VulkanHooks::GetSnapshot()->dxgiPresentImages;
+        Expect(tracked.size() == 1 && tracked.contains(presented), "The image should be tracked as what the game presents.");
+        const auto& target = tracked.at(presented);
+        Expect(target.dxgi && target.device == device && target.extent.width == 640 && target.extent.height == 360 &&
+                   target.format == VK_FORMAT_R8G8B8A8_UNORM,
+               "The tracked image should have the size and format of the game's image.");
+
+        // OBS exports its capture through a Direct3D 11 texture, and mods share textures that shaders read.
+        external.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D11_TEXTURE_KMT_BIT;
+        Expect(!VulkanHooks::IsDxgiPresentImage(imageInfo), "A Direct3D 11 image is not what the game presents.");
+        external.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D12_RESOURCE_BIT;
+        imageInfo.usage |= VK_IMAGE_USAGE_SAMPLED_BIT;
+        Expect(!VulkanHooks::IsDxgiPresentImage(imageInfo), "An image that shaders read is not what the game presents.");
+        imageInfo.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+        imageInfo.pNext = nullptr;
+        Expect(!VulkanHooks::IsDxgiPresentImage(imageInfo), "An ordinary image is not what the game presents.");
+        VkImage ordinary = VK_NULL_HANDLE;
+        createImage(device, &imageInfo, nullptr, &ordinary);
+        Expect(VulkanHooks::GetSnapshot()->dxgiPresentImages.size() == 1, "An ordinary image should not be tracked as presented.");
+
+        VkCommandPoolCreateInfo poolInfo{ VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO };
+        VkCommandPool pool = VK_NULL_HANDLE;
+        createCommandPool(device, &poolInfo, nullptr, &pool);
+        VkCommandBufferAllocateInfo bufferInfo{ VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO };
+        bufferInfo.commandPool = pool;
+        bufferInfo.commandBufferCount = 2;
+        VkCommandBuffer buffers[2]{};
+        allocateCommandBuffers(device, &bufferInfo, buffers);
+        VkImageBlit region{};
+        region.srcSubresource = region.dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
+        region.srcOffsets[1] = { 640, 360, 1 };
+        region.dstOffsets[0] = { 0, 360, 0 };
+        region.dstOffsets[1] = { 640, 0, 1 };
+        const auto submit = [&](VkCommandBuffer buffer) {
+            VkCommandBufferSubmitInfo submitted{ VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO };
+            submitted.commandBuffer = buffer;
+            VkSubmitInfo2 submitInfo{ VK_STRUCTURE_TYPE_SUBMIT_INFO_2 };
+            submitInfo.commandBufferInfoCount = 1;
+            submitInfo.pCommandBufferInfos = &submitted;
+            g_lastFrameTimeMs.store(-1.0);
+            queueSubmit2(queue, 1, &submitInfo, VK_NULL_HANDLE);
+            return g_lastFrameTimeMs.load() >= 0.0;
+        };
+        g_gameWindowHooksReady.store(true);
+        ScopeExit restoreHooksReady([&]() { g_gameWindowHooksReady.store(previousHooksReady); });
+        fake_vulkan::blitDestinations.clear();
+        cmdBlitImage(buffers[0], ordinary, VK_IMAGE_LAYOUT_GENERAL, ordinary, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region, VK_FILTER_NEAREST);
+        Expect(!submit(buffers[0]), "A blit into another image should not count as a frame.");
+        // The fake driver cannot draw overlays, so the game's own blit has to reach the presented image.
+        cmdBlitImage(buffers[0], ordinary, VK_IMAGE_LAYOUT_GENERAL, presented, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region, VK_FILTER_NEAREST);
+        Expect(fake_vulkan::blitDestinations == std::vector<VkImage>{ ordinary, presented },
+               "The game's frame should reach the presented image once when no overlay can be drawn.");
+        Expect(!submit(buffers[1]), "Submitting other work should not count as a frame.");
+        Expect(submit(buffers[0]), "Submitting the final blit should count as a frame, as a Vulkan present does.");
+        Expect(!submit(buffers[0]), "A frame should count once.");
+
+        // A mod that opens its own window must not take over from the one Toolscreen renders in.
+        {
+            DummyWindow modWindow(kWindowWidth, kWindowHeight);
+            const HWND previousSubclassed = g_subclassedHwnd.exchange(window.hwnd());
+            const HWND previousGame = g_minecraftHwnd.exchange(modWindow.hwnd());
+            ScopeExit restoreWindows([&]() {
+                g_subclassedHwnd.store(previousSubclassed);
+                g_minecraftHwnd.store(previousGame);
+            });
+            Expect(VulkanHooks::FindDxgiPresentWindow() == window.hwnd(), "The window that Toolscreen renders in should be kept.");
+            g_subclassedHwnd.store(NULL);
+            Expect(VulkanHooks::FindDxgiPresentWindow() == modWindow.hwnd(), "The tracked window should be used before the first frame.");
+        }
+
+        destroyImage(device, presented, nullptr);
+        Expect(VulkanHooks::GetSnapshot()->dxgiPresentImages.empty(), "The image should not be tracked after the game destroys it.");
+        imageInfo.pNext = &external;
+        createImage(device, &imageInfo, nullptr, &presented);
+    }
+
     reinterpret_cast<PFN_vkDestroyDevice>(getDeviceProcAddr(device, "vkDestroyDevice"))(device, nullptr);
+    Expect(VulkanHooks::GetSnapshot()->dxgiPresentImages.empty(), "No presented image should be left after its device is destroyed.");
     destroySurface(gameInstance, surface, nullptr);
     destroyInstance(gameInstance, nullptr);
     Expect(VulkanHooks::GetSnapshot()->instance == VK_NULL_HANDLE, "No instance should be left.");

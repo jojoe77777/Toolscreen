@@ -464,6 +464,9 @@ struct RendererState {
     MirrorSnapshotState eyeZoomSnapshot;
     // Frames that chose eyeZoomSnapshot as EyeZoom's source, for the in-game tests.
     uint64_t eyeZoomSnapshotFramesShown = 0;
+    // The images a frame is composed in when the game presents through DXGI. One per frame in flight.
+    std::array<MirrorSnapshotSlot, 3> dxgiFrameImages{};
+    uint32_t nextDxgiFrameImage = 0;
     std::vector<RetiredMirrorSnapshot> retiredMirrorSnapshots;
     std::unordered_map<std::string, TextureAsset> textureAssets;
     VulkanRenderer::TextureSources textureSources;
@@ -686,9 +689,14 @@ bool RunRenderStage(const char* stage, Work&& work) {
 // texture.  Toolscreen therefore must not create a second export image or use
 // the legacy OpenGL override; recording before Minecraft queues this command
 // buffer is the complete native integration point.
-void ObserveNativeObsCapture() {
+void ObserveNativeObsCapture(bool dxgi) {
     if (!GetModuleHandleA("graphics-hook64.dll")) return;
     if (!g_loggedNativeObsCapture.exchange(true, std::memory_order_acq_rel)) {
+        if (dxgi) {
+            Log("[VULKAN][OBS] OBS graphics-hook64.dll detected. The game presents through DXGI, so OBS captures what is on the "
+                "screen, including what is set to be hidden from OBS.");
+            return;
+        }
         Log("[VULKAN][OBS] OBS graphics-hook64.dll detected. The upper OBS Vulkan hook remains untouched; the "
             "process-local lower layer will redirect only OBS's validated export copy to a completed native "
             "Toolscreen composition. The real Minecraft swapchain image is still presented, with no GL redirect, "
@@ -3185,9 +3193,11 @@ bool InitializeRenderer(const VulkanRenderer::FinalBlitContext& context) {
         !g_state.dispatch.cmdPipelineBarrier ||
         !g_state.dispatch.cmdCopyBufferToImage || !g_state.dispatch.createQueryPool ||
         !g_state.dispatch.destroyQueryPool || !g_state.dispatch.getQueryPoolResults ||
-        !g_state.dispatch.cmdResetQueryPool || !g_state.dispatch.cmdWriteTimestamp ||
-        !hasDynamicRendering) {
-        return failInitialization("required Vulkan resource or dynamic-rendering dispatch is unavailable");
+        !g_state.dispatch.cmdResetQueryPool || !g_state.dispatch.cmdWriteTimestamp) {
+        return failInitialization("required Vulkan resource dispatch is unavailable");
+    }
+    if (!hasDynamicRendering) {
+        return failInitialization("the graphics driver does not offer dynamic rendering, which the overlay needs");
     }
 
     auto getProperties = reinterpret_cast<PFN_vkGetPhysicalDeviceProperties>(
@@ -3521,6 +3531,9 @@ void HarvestTimestamps() {
                 }
             }
             for (MirrorSnapshotSlot& slot : g_state.eyeZoomSnapshot.slots) {
+                slot.pendingFrameMask &= ~completedFrameBit;
+            }
+            for (MirrorSnapshotSlot& slot : g_state.dxgiFrameImages) {
                 slot.pendingFrameMask &= ~completedFrameBit;
             }
             for (RetiredMirrorSnapshot& retired :
@@ -6713,6 +6726,51 @@ void RecordScreenshotCopy(
         "command buffer; clipboard publication will follow GPU completion.");
 }
 
+// The image Minecraft shares with Direct3D 12 can only be copied to, so with DXGI the frame is composed in an image of
+// Toolscreen's own. Returns null when none is available; the frame then goes without overlays. The image is left ready
+// for the game's blit.
+MirrorCopyImage* BeginDxgiFrameImage(const VulkanRenderer::FinalBlitContext& context, const TimestampFrame* timestamp) {
+    if (!g_state.cmdCopyImage) return nullptr;
+    // Streaming textures belong to the image they are drawn in, so prefer one that no unfinished frame uses.
+    auto& slots = g_state.dxgiFrameImages;
+    auto slot = std::find_if(slots.begin(), slots.end(), [](const MirrorSnapshotSlot& candidate) { return candidate.pendingFrameMask == 0; });
+    if (slot == slots.end()) slot = slots.begin() + g_state.nextDxgiFrameImage;
+    g_state.nextDxgiFrameImage = static_cast<uint32_t>((slot - slots.begin() + 1) % slots.size());
+
+    ImageMetadata metadata = *context.destinationMetadata;
+    metadata.extent = { context.swapchain->extent.width, context.swapchain->extent.height, 1 };
+    if (!MirrorCopyMatches(slot->image, metadata)) {
+        if (slot->image.sampled.image) RetireMirrorCopyImage(std::move(slot->image));
+        *slot = {};
+        if (!CreateObsCompositionImage(metadata, slot->image)) {
+            static bool s_logged = false;
+            if (!std::exchange(s_logged, true)) {
+                Log("[VULKAN][DXGI] Could not create the " + std::to_string(metadata.extent.width) + "x" +
+                    std::to_string(metadata.extent.height) + " image for the overlays; showing the game without them.");
+            }
+            return nullptr;
+        }
+    }
+    slot->pendingFrameMask |= TimestampFrameBit(timestamp);
+
+    const VkImageMemoryBarrier toTransfer = MakeBarrier(slot->image.sampled.image, 0, VK_ACCESS_TRANSFER_WRITE_BIT,
+                                                        VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    context.dispatch->cmdPipelineBarrier(context.commandBuffer, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0,
+                                         nullptr, 0, nullptr, 1, &toTransfer);
+    return &slot->image;
+}
+
+// Copies the composed frame, which is in TRANSFER_SRC_OPTIMAL, to the image the game presents. Minecraft tells Direct3D
+// that the image is ready once its transfer commands are done, so this must stay a transfer command.
+void FinishDxgiFrameImage(const VulkanRenderer::FinalBlitContext& context, const MirrorCopyImage& frameImage, VkImage presentedImage) {
+    VkImageCopy region{};
+    region.srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
+    region.dstSubresource = region.srcSubresource;
+    region.extent = frameImage.extent;
+    g_state.cmdCopyImage(context.commandBuffer, frameImage.sampled.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, presentedImage,
+                         VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+}
+
 ObsCompositionSlot* BeginObsComposition(
     const VulkanRenderer::FinalBlitContext& context,
     PFN_vkCmdBlitImage originalBlit,
@@ -7160,7 +7218,8 @@ bool FinishObsComposition(
 
 namespace VulkanRenderer {
 
-static bool RecordFinalBlitFrame(const FinalBlitContext& context, PFN_vkCmdBlitImage originalBlit, bool& blitRecorded) {
+static bool RecordFinalBlitFrame(FinalBlitContext context, PFN_vkCmdBlitImage originalBlit, bool& blitRecorded,
+                                 bool& presentedImageWritten) {
     if (!originalBlit || !context.dispatch || !context.swapchain || !context.destinationMetadata) return false;
     if (!g_loggedRendererEntry.exchange(true, std::memory_order_acq_rel)) {
         Log("[VULKAN] Entering native final-blit renderer; current backend is " +
@@ -7308,15 +7367,25 @@ static bool RecordFinalBlitFrame(const FinalBlitContext& context, PFN_vkCmdBlitI
             presented.width, presented.height);
     }
     TimestampFrame* timestamp = BeginTimestamps(context.commandBuffer);
+    const VkImage presentedImage = context.destinationImage;
+    const MirrorCopyImage* dxgiFrameImage = context.swapchain->dxgi ? BeginDxgiFrameImage(context, timestamp) : nullptr;
+    ImageMetadata dxgiFrameMetadata;
+    if (dxgiFrameImage) {
+        dxgiFrameMetadata = *context.destinationMetadata;
+        dxgiFrameMetadata.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+        context.destinationImage = dxgiFrameImage->sampled.image;
+        context.destinationMetadata = &dxgiFrameMetadata;
+    }
     VkImageBlit adjusted = BuildAdjustedBlit(context);
     originalBlit(context.commandBuffer, context.sourceImage, context.sourceLayout, context.destinationImage,
                  context.destinationLayout, 1, &adjusted, context.filter);
     blitRecorded = true;
+    presentedImageWritten = !dxgiFrameImage;
     uint32_t obsCompositionSlotIndex = UINT32_MAX;
     ObsCompositionSlot* obsComposition = BeginObsComposition(
         context, originalBlit, virtualCameraCaptureRequested,
         timestamp, obsCompositionSlotIndex);
-    ObserveNativeObsCapture();
+    ObserveNativeObsCapture(context.swapchain->dxgi);
     WriteTimestamp(context.commandBuffer, timestamp, 1, VK_PIPELINE_STAGE_TRANSFER_BIT);
 
     if ((context.destinationMetadata->usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) == 0) {
@@ -7364,8 +7433,14 @@ static bool RecordFinalBlitFrame(const FinalBlitContext& context, PFN_vkCmdBlitI
         0, 0, nullptr, 0, nullptr, 1, &toColor);
 
     // Without the fonts and textures this frame needs, leave the overlays out of it.
-    SampledImage* destinationView =
-        prepared ? GetImageView(context.destinationImage, *context.destinationMetadata) : nullptr;
+    VkImageView destinationView = VK_NULL_HANDLE;
+    if (prepared && dxgiFrameImage) {
+        destinationView = dxgiFrameImage->sampled.view;
+    } else if (prepared) {
+        if (const SampledImage* view = GetImageView(context.destinationImage, *context.destinationMetadata)) destinationView = view->view;
+    }
+    const VkAccessFlags finalAccess = dxgiFrameImage ? VK_ACCESS_TRANSFER_READ_BIT : VK_ACCESS_TRANSFER_WRITE_BIT;
+    const VkImageLayout finalLayout = dxgiFrameImage ? VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL : VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
     if (!destinationView) {
         if (obsComposition) {
             VkImageMemoryBarrier compositionToCapture = MakeBarrier(
@@ -7388,14 +7463,16 @@ static bool RecordFinalBlitFrame(const FinalBlitContext& context, PFN_vkCmdBlitI
             context.destinationImage,
             VK_ACCESS_COLOR_ATTACHMENT_READ_BIT |
                 VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
-            VK_ACCESS_TRANSFER_WRITE_BIT,
+            finalAccess,
             VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-            VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+            finalLayout);
         context.dispatch->cmdPipelineBarrier(
             context.commandBuffer,
             VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
             VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1,
             &destinationToTransfer);
+        if (dxgiFrameImage) FinishDxgiFrameImage(context, *dxgiFrameImage, presentedImage);
+        presentedImageWritten = true;
         RestoreMirrorSource(context, mirrorSampleLayout, mirrorSource);
         WriteTimestamp(
             context.commandBuffer, timestamp, 4,
@@ -7425,7 +7502,7 @@ static bool RecordFinalBlitFrame(const FinalBlitContext& context, PFN_vkCmdBlitI
     {
         PROFILE_SCOPE_CAT("Vulkan overlay recording", "Vulkan");
         const bool recordedNativeOverlay =
-            RecordDrawData(context, destinationView->view);
+            RecordDrawData(context, destinationView);
         if (recordedNativeOverlay &&
             !g_loggedFirstNativeOverlayFrame.exchange(true, std::memory_order_acq_rel)) {
             Log("[VULKAN] First native dynamic-rendering overlay frame recorded.");
@@ -7446,11 +7523,13 @@ static bool RecordFinalBlitFrame(const FinalBlitContext& context, PFN_vkCmdBlitI
     RecordPresentedPixelSample(context, timestamp);
     RecordScreenshotCopy(context, timestamp);
     VkImageMemoryBarrier toTransfer = MakeBarrier(
-        context.destinationImage, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
-        VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+        context.destinationImage, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, finalAccess,
+        VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, finalLayout);
     context.dispatch->cmdPipelineBarrier(
         context.commandBuffer, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
         0, 0, nullptr, 0, nullptr, 1, &toTransfer);
+    if (dxgiFrameImage) FinishDxgiFrameImage(context, *dxgiFrameImage, presentedImage);
+    presentedImageWritten = true;
     RestoreMirrorSource(context, mirrorSampleLayout, mirrorSource);
     RecordColorPickerSample(context, timestamp);
     WriteTimestamp(
@@ -7469,8 +7548,9 @@ static bool RecordFinalBlitFrame(const FinalBlitContext& context, PFN_vkCmdBlitI
 bool RecordAfterFinalBlit(const FinalBlitContext& context, PFN_vkCmdBlitImage originalBlit) {
     std::lock_guard<std::recursive_mutex> lifecycleLock(g_rendererLifecycleMutex);
     bool blitRecorded = false;
+    bool presentedImageWritten = false;
     try {
-        return RecordFinalBlitFrame(context, originalBlit, blitRecorded);
+        return RecordFinalBlitFrame(context, originalBlit, blitRecorded, presentedImageWritten);
     } catch (const std::exception& e) {
         LogRenderException("Vulkan final blit", e);
         g_obsCompositionPass = false;
@@ -7485,7 +7565,7 @@ bool RecordAfterFinalBlit(const FinalBlitContext& context, PFN_vkCmdBlitImage or
             g_state.configSnapshot.reset();
         }
         // When false, the caller records Minecraft's own blit.
-        return blitRecorded;
+        return presentedImageWritten;
     }
 }
 
@@ -7950,6 +8030,10 @@ void Shutdown() {
         DestroyMirrorCopyImage(slot.image);
     }
     g_state.eyeZoomSnapshot = {};
+    for (MirrorSnapshotSlot& slot : g_state.dxgiFrameImages) {
+        DestroyMirrorCopyImage(slot.image);
+        slot = {};
+    }
     for (RetiredMirrorSnapshot& retired : g_state.retiredMirrorSnapshots) {
         DestroyMirrorCopyImage(retired.image);
     }

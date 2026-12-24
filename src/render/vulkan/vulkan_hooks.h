@@ -103,6 +103,8 @@ struct SwapchainMetadata {
     // same process.
     HWND hwnd = NULL;
     std::vector<VkImage> images;
+    // Stands for a DXGI swapchain (see TrackingSnapshot::dxgiPresentImages). There is no VkSwapchainKHR then.
+    bool dxgi = false;
 };
 
 struct SurfaceMetadata {
@@ -127,6 +129,9 @@ struct TrackingSnapshot {
     std::unordered_map<VkDevice, DeviceDispatch> nativeDevices;
     std::unordered_map<VkImage, ImageMetadata> images;
     std::unordered_map<VkSwapchainKHR, SwapchainMetadata> swapchains;
+    // Minecraft 26.4+ can present through DXGI. Its final blit then goes into a Direct3D 12 texture imported as a
+    // VkImage, which Direct3D copies to the back buffer.
+    std::unordered_map<VkImage, SwapchainMetadata> dxgiPresentImages;
     std::unordered_map<VkSurfaceKHR, SurfaceMetadata> surfaces;
     std::unordered_map<VkQueue, QueueMetadata> queues;
     std::unordered_map<VkCommandPool, VkDevice> commandPools;
@@ -135,6 +140,11 @@ struct TrackingSnapshot {
     std::unordered_map<VkCommandBuffer, uint32_t> commandBufferFamilies;
 };
 
+// True for the image Minecraft imports from Direct3D 12 to present through DXGI.
+bool IsDxgiPresentImage(const VkImageCreateInfo& info);
+// With DXGI no VkSurfaceKHR names the window. Mods can open windows of their own, so this stays with the one Toolscreen
+// already renders in for as long as it lives.
+HWND FindDxgiPresentWindow();
 void AddInstance(TrackingSnapshot& snapshot, VkInstance instance);
 void RemoveInstance(TrackingSnapshot& snapshot, VkInstance instance);
 
