@@ -1264,7 +1264,7 @@ set(TOOLSCREEN_GUI_INTEGRATION_TEST_CASES
     key-rebind-runtime-held-output-released-on-mouse-output-up
     key-rebind-runtime-held-output-released-on-modifier-output-up
     key-rebind-runtime-held-output-released-on-gui-open
-    key-rebind-runtime-held-mouse-output-ignores-auto-repeat
+    key-rebind-runtime-held-mouse-output-repeats
     key-rebind-runtime-early-release-keeps-source-held
     key-rebind-runtime-pause-output
     key-rebind-runtime-hotkey-on-source-keeps-pairs
@@ -1282,8 +1282,8 @@ set(TOOLSCREEN_GUI_INTEGRATION_TEST_CASES
     key-rebind-runtime-old-pause-output
     key-rebind-runtime-scroll-output
     key-rebind-runtime-cursor-hidden-in-menu
-    hotkey-runtime-press-ignores-auto-repeat
-    hotkey-runtime-toggles-ignore-auto-repeat
+    hotkey-runtime-press-repeats
+    hotkey-runtime-toggles-repeat
     hotkey-runtime-hold-follows-its-press
     hotkey-runtime-hold-ends-after-background-release
     hotkey-runtime-exclusion-detects-early-vulkan-key
