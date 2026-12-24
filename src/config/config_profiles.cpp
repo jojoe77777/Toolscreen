@@ -548,6 +548,11 @@ bool IsValidProfileName(const std::string& name) {
     return true;
 }
 
+bool IsProfileNameTaken(const std::string& name, const std::string& exceptName) {
+    // No lock, like the profile list in the GUI: a save on another thread holds it while it writes.
+    return ProfileNameExistsLocked(name, exceptName);
+}
+
 void ApplyProfileFields(const Config& src, Config& dst) {
     ApplyProfileFields(src, dst, ProfileSectionSelection{});
 }
@@ -811,11 +816,11 @@ bool EnsureProfilesConfigReady() {
     return SyncProfilesConfigWithDiskLocked(true, readable);
 }
 
-void SwitchProfile(const std::string& newProfileName) {
+bool SwitchProfile(const std::string& newProfileName) {
     // A save that is still writing would put its older snapshot over the profile saved below.
     if (!WaitForConfigSaveIdle(3000)) {
         Log("SwitchProfile: a config save is still running, not switching to '" + newProfileName + "'");
-        return;
+        return false;
     }
 
     const Config previousConfig = g_config;
@@ -842,7 +847,7 @@ void SwitchProfile(const std::string& newProfileName) {
 
         if (!LoadProfileConfigFromPath(GetProfilePath(resolvedNewProfileName), newProfileConfig)) {
             Log("LoadProfile: failed to parse profile '" + resolvedNewProfileName + "', using current config");
-            return;
+            return false;
         }
 
         const std::string previousTrackedProfileName = ResolveTrackedProfileNameLocked(g_profilesConfig.activeProfile);
@@ -960,6 +965,7 @@ void SwitchProfile(const std::string& newProfileName) {
     WriteCurrentModeToFile(g_config.defaultMode);
     ApplyProfileSwitchRuntimeConfig(previousConfig);
     if (pendingConfigSave) { g_configIsDirty.store(true, std::memory_order_release); }
+    return true;
 }
 
 bool CreateNewProfile(const std::string& name) {
@@ -1032,13 +1038,13 @@ bool DuplicateProfile(const std::string& srcName, const std::string& dstName) {
     return true;
 }
 
-void DeleteProfile(const std::string& name) {
+bool DeleteProfile(const std::string& name) {
     std::lock_guard<std::mutex> lock(g_profilesMutex);
     MergeProfilesFromDiskLocked();
     const std::string trackedName = ResolveTrackedProfileNameLocked(name);
-    if (trackedName.empty()) return;
-    if (g_profilesConfig.profiles.size() <= 1) return;
-    if (ProfileNamesEqual(trackedName, g_profilesConfig.activeProfile)) return;
+    if (trackedName.empty()) return false;
+    if (g_profilesConfig.profiles.size() <= 1) return false;
+    if (ProfileNamesEqual(trackedName, g_profilesConfig.activeProfile)) return false;
 
     const std::vector<ProfileMetadata> previousProfiles = g_profilesConfig.profiles;
     auto& profiles = g_profilesConfig.profiles;
@@ -1049,13 +1055,14 @@ void DeleteProfile(const std::string& name) {
     if (!SaveProfilesConfigLocked()) {
         g_profilesConfig.profiles = previousProfiles;
         Log("DeleteProfile: failed to update profiles metadata for '" + trackedName + "'");
-        return;
+        return false;
     }
 
     try {
         std::filesystem::remove(std::filesystem::path(GetProfilePath(trackedName)));
         std::error_code backupError;
         std::filesystem::remove(std::filesystem::path(GetTomlBackupPath(GetProfilePath(trackedName))), backupError);
+        return true;
     } catch (const std::exception& e) {
         g_profilesConfig.profiles = previousProfiles;
         SaveProfilesConfigLocked();
@@ -1065,6 +1072,7 @@ void DeleteProfile(const std::string& name) {
         SaveProfilesConfigLocked();
         Log("DeleteProfile: failed to delete file for '" + trackedName + "'");
     }
+    return false;
 }
 
 bool UpdateProfileMetadata(const std::string& currentName, const std::string& newName, const float color[3],

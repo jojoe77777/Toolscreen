@@ -534,6 +534,7 @@ bool ContainsFileName(const std::vector<std::string>& fileNames, std::string_vie
 void ResetGlobalTestState(const std::filesystem::path& root) {
     StopNinjabrainClient();
 
+    ResetSettingsWindowPlacementForTest();
     ResetExactKeyboardMessageStateForTest();
     ResetHotkeyRuntimeStateForTest();
     ResetLowLevelExactModifierStateForTest();
@@ -2677,5 +2678,10 @@ template <typename Fn> class ScopeExit {
 #include "gui_integration/ui_and_log_tests.inl"
 #include "gui_integration/hook_tests.inl"
 #include "gui_integration/vulkan_tests.inl"
+#include "gui_integration/ux_rebinds_tests.inl"
+#include "gui_integration/ux_modes_tests.inl"
+#include "gui_integration/ux_mirrors_images_tests.inl"
+#include "gui_integration/ux_windows_browsers_tests.inl"
+#include "gui_integration/ux_shell_tests.inl"
 #include "gui_integration/runner.inl"
 

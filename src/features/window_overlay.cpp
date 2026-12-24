@@ -435,6 +435,24 @@ void UpdateWindowOverlay(const std::string& overlayId) {
     entry.lastSearchTime = std::chrono::steady_clock::now() - std::chrono::seconds(100);
 }
 
+bool TryGetWindowOverlayStatus(const WindowOverlayConfig& config, WindowOverlayStatus& outStatus) {
+    std::unique_lock<std::mutex> lock(g_windowOverlayCacheMutex, std::try_to_lock);
+    if (!lock.owns_lock()) { return false; }
+
+    outStatus = WindowOverlayStatus::Searching;
+    const auto it = g_windowOverlayCache.find(config.name);
+    if (it == g_windowOverlayCache.end() || !it->second) { return true; }
+
+    const WindowOverlayCacheEntry& entry = *it->second;
+    const HWND target = entry.targetWindow.load(std::memory_order_relaxed);
+    // Other window names mean that the capture thread has not followed the config yet.
+    if (target && IsWindow(target) && entry.windowTitle == config.windowTitle && entry.windowClass == config.windowClass &&
+        entry.executableName == config.executableName) {
+        outStatus = entry.captureStatus.load(std::memory_order_relaxed);
+    }
+    return true;
+}
+
 bool IsWindowCaptureTooLarge(int width, int height) {
     return static_cast<size_t>(width) * static_cast<size_t>(height) * 4 >= kMaxWindowCaptureBytes;
 }
@@ -493,7 +511,11 @@ bool CaptureWindowContent(WindowOverlayCacheEntry& entry, const WindowOverlayCon
     std::lock_guard<std::mutex> lock(entry.captureMutex);
 
     HWND targetHwnd = entry.targetWindow.load(std::memory_order_relaxed);
-    if (!targetHwnd || !IsWindow(targetHwnd) || !IsWindowVisible(targetHwnd)) { return false; }
+    if (!targetHwnd || !IsWindow(targetHwnd)) { return false; }
+    if (!IsWindowVisible(targetHwnd)) {
+        entry.captureStatus.store(WindowOverlayStatus::NotShown, std::memory_order_relaxed);
+        return false;
+    }
 
     {
         HWND gameHwnd = g_minecraftHwnd.load(std::memory_order_relaxed);
@@ -531,10 +553,17 @@ bool CaptureWindowContent(WindowOverlayCacheEntry& entry, const WindowOverlayCon
     targetHwnd = entry.targetWindow.load(std::memory_order_relaxed);
     if (!targetHwnd || !IsWindow(targetHwnd)) { return false; }
 
+    struct StatusOnExit {
+        std::atomic<WindowOverlayStatus>& target;
+        WindowOverlayStatus value = WindowOverlayStatus::Failed;
+        ~StatusOnExit() { target.store(value, std::memory_order_relaxed); }
+    } status{ entry.captureStatus };
+
     BOOL isCloaked = FALSE;
     HRESULT hr = DwmGetWindowAttribute(targetHwnd, DWMWA_CLOAKED, &isCloaked, sizeof(isCloaked));
     bool windowIsCloaked = SUCCEEDED(hr) && isCloaked;
     bool windowIsIconic = IsIconic(targetHwnd);
+    if (windowIsIconic) { status.value = WindowOverlayStatus::NotShown; }
 
     // We avoid it for cloaked/iconic windows since they may not render properly
     bool shouldAvoidPrintWindow = windowIsCloaked || windowIsIconic;
@@ -545,6 +574,7 @@ bool CaptureWindowContent(WindowOverlayCacheEntry& entry, const WindowOverlayCon
         const bool responding = fullCheck ? IsWindowResponding(targetHwnd) : !IsHungAppWindow(targetHwnd);
         const auto checkEnd = std::chrono::steady_clock::now();
         if (!responding) {
+            status.value = WindowOverlayStatus::NotResponding;
             entry.notRespondingUntil = checkEnd + std::chrono::seconds(1);
             return false;
         }
@@ -568,6 +598,7 @@ bool CaptureWindowContent(WindowOverlayCacheEntry& entry, const WindowOverlayCon
     int captureHeight = windowHeight;
 
     if (IsWindowCaptureTooLarge(captureWidth, captureHeight)) {
+        status.value = WindowOverlayStatus::TooLarge;
         const bool newSize = entry.tooLargeWidth != captureWidth || entry.tooLargeHeight != captureHeight;
         if (newSize) {
             entry.tooLargeWidth = captureWidth;
@@ -732,6 +763,8 @@ bool CaptureWindowContent(WindowOverlayCacheEntry& entry, const WindowOverlayCon
     DeleteDC(hdcMem);
     if (hdcWindow) { ReleaseDC(targetHwnd, hdcWindow); }
     ReleaseDC(NULL, hdcScreen);
+
+    if (success && result && !windowIsIconic) { status.value = WindowOverlayStatus::Capturing; }
 
     // If Windows 10+ method failed and capture failed, show error texture
     if (!success && config.captureMethod != "BitBlt") { PublishWindowCaptureErrorFrame(entry); }

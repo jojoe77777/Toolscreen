@@ -81,7 +81,7 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.misc"))) {
     ImGui::SetNextWindowSize(ImVec2(700, 500), ImGuiCond_Appearing);
 
     if (ImGui::BeginPopupModal(trc("popup.licenses"), &s_showLicensesPopup, ImGuiWindowFlags_NoResize)) {
-        ImGui::TextWrapped("This software uses the following open-source libraries:");
+        ImGui::TextWrapped("%s", trc("misc.licenses_intro"));
         ImGui::Spacing();
         ImGui::Separator();
         ImGui::Spacing();

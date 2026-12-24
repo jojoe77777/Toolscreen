@@ -23,6 +23,28 @@ template <typename Map> typename Map::iterator NextBrowserOverlayInTurn(Map& pen
     return it != pending.end() ? it : pending.begin();
 }
 
+// What the browser of an overlay is doing. Unknown until the browser thread has picked the overlay up.
+enum class BrowserOverlayStatus {
+    Unknown,
+    Starting,
+    Loading,
+    Loaded,
+    InvalidAddress,
+    AddressNotFound,
+    CannotConnect,
+    TimedOut,
+    BadCertificate,
+    HttpError,
+    LoadFailed,
+    WebViewFailed,
+    BrowserExited,
+};
+
+struct BrowserOverlayStatusInfo {
+    BrowserOverlayStatus status = BrowserOverlayStatus::Unknown;
+    int code = 0; // The HTTP status for HttpError, the WebView2 or Windows error for the other failures
+};
+
 struct BrowserOverlayTextureFrame {
     GLuint textureId = 0;
     int textureWidth = 0;
@@ -41,6 +63,7 @@ void StopBrowserOverlayThread();
 void CleanupBrowserOverlayCache();
 void RemoveBrowserOverlayFromCache(const std::string& overlayId);
 void RequestBrowserOverlayRefresh(const std::string& overlayId);
+BrowserOverlayStatusInfo GetBrowserOverlayStatus(const std::string& overlayId);
 const BrowserOverlayConfig* FindBrowserOverlayConfig(const std::string& overlayId);
 const BrowserOverlayConfig* FindBrowserOverlayConfigIn(const std::string& overlayId, const Config& config);
 bool StageBrowserOverlayTestFrame(const BrowserOverlayConfig& config, const std::vector<unsigned char>& rgbaPixels, int width, int height);

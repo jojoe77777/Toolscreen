@@ -687,6 +687,17 @@ static int s_windowOverlayResizeInitialAdyAbs = 1;
 static POINT s_windowOverlayResizeAnchorScreen = { 0, 0 };
 static bool s_windowOverlayPrevLeftButton = false;
 static bool s_browserOverlayPrevLeftButton = false;
+std::string g_selectedBrowserOverlayName;
+std::string g_scrollToBrowserOverlayName;
+bool g_browserOverlayCropMode = false;
+static RECT s_selectedBrowserOverlayRect{};
+static bool s_browserOverlayDragDidMove = false;
+static bool s_isBrowserOverlayCornerResizing = false; // also while cropping
+static int s_browserOverlayResizeCorner = -1;
+static POINT s_browserOverlayResizeStartMouse = { 0, 0 };
+static POINT s_browserOverlayResizeAnchorScreen = { 0, 0 };
+static float s_browserOverlayResizeInitialScale = 1.0f;
+static ResolvedCrop s_browserOverlayInitialCrop{};
 static int s_windowOverlayCropInitialTop = 0, s_windowOverlayCropInitialBottom = 0;
 static int s_windowOverlayCropInitialLeft = 0, s_windowOverlayCropInitialRight = 0;
 static POINT s_windowOverlayCropStartMouse = { 0, 0 };
@@ -919,6 +930,7 @@ static void DeselectOverlaysExcept(OverlayEditKind keep) {
         s_isWindowOverlayDragging = false; s_draggedWindowOverlayName.clear(); s_isWindowOverlayCornerResizing = false;
     }
     if (keep != OverlayEditKind::Browser) {
+        g_selectedBrowserOverlayName.clear(); s_isBrowserOverlayCornerResizing = false;
         s_isBrowserOverlayDragging = false; s_draggedBrowserOverlayName.clear();
     }
     if (keep != OverlayEditKind::Ninjabrain) {
@@ -938,6 +950,7 @@ static void DeselectAllOverlays() {
     s_isDragging = false; s_draggedImageName.clear(); s_isImageCornerResizing = false;
     s_selectedWindowOverlayName.clear(); g_selectedWindowOverlayName.clear();
     s_isWindowOverlayDragging = false; s_draggedWindowOverlayName.clear(); s_isWindowOverlayCornerResizing = false;
+    g_selectedBrowserOverlayName.clear(); s_isBrowserOverlayCornerResizing = false;
     s_isBrowserOverlayDragging = false; s_draggedBrowserOverlayName.clear();
     s_ninjabrainSelected = false; s_isNinjabrainDragging = false; s_isNinjabrainResizing = false;
     s_selectedMirrorGroupName.clear(); s_drilledInGroupName.clear();
@@ -969,6 +982,10 @@ static bool CursorOnSelectedOverlayHandle(int mx, int my) {
     };
     if (!s_selectedImageName.empty()) { return onCorner(g_selectedImageScreenX, g_selectedImageScreenY, g_selectedImageScreenW, g_selectedImageScreenH); }
     if (!s_selectedWindowOverlayName.empty()) { return onCorner(g_selectedWindowOverlayScreenX, g_selectedWindowOverlayScreenY, g_selectedWindowOverlayScreenW, g_selectedWindowOverlayScreenH); }
+    if (!g_selectedBrowserOverlayName.empty()) {
+        const RECT& r = s_selectedBrowserOverlayRect;
+        return onCorner(r.left, r.top, r.right - r.left, r.bottom - r.top);
+    }
     if (!s_selectedMirrorName.empty()) { return onCorner(g_selectedMirrorScreenX, g_selectedMirrorScreenY, g_selectedMirrorScreenW, g_selectedMirrorScreenH); }
     if (s_ninjabrainSelected) { return onCorner(s_ninjabrainOverlayRectX, s_ninjabrainOverlayRectY, s_ninjabrainOverlayRectW, s_ninjabrainOverlayRectH); }
     return false;
@@ -5081,27 +5098,31 @@ static bool IsNinjabrainOverlayStale(const NinjabrainOverlayConfig& nb, const Ni
     return (std::chrono::steady_clock::now() - data.lastUpdateTime) >= hideDelay;
 }
 
-static const char* GetNinjabrainOverlayRenderEligibilityFailure(const SameThreadOverlayState& request) {
+static NinjabrainOverlayHiddenReason GetNinjabrainOverlayRenderEligibilityFailure(const std::string& modeId, bool excludeOnlyOnMyScreen) {
     auto configSnapshot = GetConfigSnapshot();
-    if (!configSnapshot) { return "config snapshot missing"; }
+    if (!configSnapshot) { return NinjabrainOverlayHiddenReason::Disabled; }
 
     const auto& nb = configSnapshot->ninjabrainOverlay;
-    if (!nb.enabled) { return "overlay disabled"; }
-    if (!g_ninjabrainOverlayVisible.load(std::memory_order_acquire)) { return "overlay visibility toggle disabled"; }
-    if (request.excludeOnlyOnMyScreen && nb.onlyOnMyScreen) { return "only-on-my-screen filtered out"; }
-    if (!request.excludeOnlyOnMyScreen && nb.onlyOnObs) { return "only-on-obs filtered out"; }
-    if (!IsNinjabrainOverlayModeAllowed(nb, request.modeId)) { return "mode not allowed"; }
+    if (!nb.enabled) { return NinjabrainOverlayHiddenReason::Disabled; }
+    if (!g_ninjabrainOverlayVisible.load(std::memory_order_acquire)) { return NinjabrainOverlayHiddenReason::ToggledOff; }
+    if (excludeOnlyOnMyScreen && nb.onlyOnMyScreen) { return NinjabrainOverlayHiddenReason::OnlyOnMyScreen; }
+    if (!excludeOnlyOnMyScreen && nb.onlyOnObs) { return NinjabrainOverlayHiddenReason::OnlyOnObs; }
+    if (!IsNinjabrainOverlayModeAllowed(nb, modeId)) { return NinjabrainOverlayHiddenReason::ModeNotAllowed; }
 
     const auto dataSnapshot = GetNinjabrainDataSnapshot();
-    if (!dataSnapshot) { return "data snapshot missing"; }
-    if (IsNinjabrainOverlayStale(nb, *dataSnapshot)) { return "data snapshot stale"; }
-    if (!HasNinjabrainOverlayContent(nb, *dataSnapshot)) { return "data snapshot has no renderable content"; }
+    if (!dataSnapshot) { return NinjabrainOverlayHiddenReason::NoResult; }
+    if (IsNinjabrainOverlayStale(nb, *dataSnapshot)) { return NinjabrainOverlayHiddenReason::Stale; }
+    if (!HasNinjabrainOverlayContent(nb, *dataSnapshot)) { return NinjabrainOverlayHiddenReason::NoResult; }
 
-    return nullptr;
+    return NinjabrainOverlayHiddenReason::None;
+}
+
+NinjabrainOverlayHiddenReason GetNinjabrainOverlayHiddenReason(const std::string& modeId) {
+    return GetNinjabrainOverlayRenderEligibilityFailure(modeId, false);
 }
 
 static bool ShouldRenderNinjabrainOverlayForRequest(const SameThreadOverlayState& request) {
-    return GetNinjabrainOverlayRenderEligibilityFailure(request) == nullptr;
+    return GetNinjabrainOverlayRenderEligibilityFailure(request.modeId, request.excludeOnlyOnMyScreen) == NinjabrainOverlayHiddenReason::None;
 }
 
 static bool ShouldRenderCursorTrailForRequest(const SameThreadOverlayState& request, const Config& cfg) {
@@ -5114,10 +5135,25 @@ static bool ShouldRenderCursorTrailForRequest(const SameThreadOverlayState& requ
 #ifdef TOOLSCREEN_GUI_INTEGRATION_TESTS
 const char* GetNinjabrainOverlayRenderEligibilityFailureForIntegrationTest(const std::string& modeId,
                                                                            bool excludeOnlyOnMyScreen) {
-    SameThreadOverlayState request;
-    request.modeId = modeId;
-    request.excludeOnlyOnMyScreen = excludeOnlyOnMyScreen;
-    return GetNinjabrainOverlayRenderEligibilityFailure(request);
+    switch (GetNinjabrainOverlayRenderEligibilityFailure(modeId, excludeOnlyOnMyScreen)) {
+    case NinjabrainOverlayHiddenReason::None:
+        return nullptr;
+    case NinjabrainOverlayHiddenReason::Disabled:
+        return "overlay disabled";
+    case NinjabrainOverlayHiddenReason::ToggledOff:
+        return "overlay visibility toggle disabled";
+    case NinjabrainOverlayHiddenReason::OnlyOnMyScreen:
+        return "only-on-my-screen filtered out";
+    case NinjabrainOverlayHiddenReason::OnlyOnObs:
+        return "only-on-obs filtered out";
+    case NinjabrainOverlayHiddenReason::ModeNotAllowed:
+        return "mode not allowed";
+    case NinjabrainOverlayHiddenReason::Stale:
+        return "data snapshot stale";
+    case NinjabrainOverlayHiddenReason::NoResult:
+        return "data snapshot has no renderable content";
+    }
+    return "unknown reason";
 }
 
 bool IsNinjabrainOverlayGrabbableForIntegrationTest() { return s_ninjabrainOverlayRectValid.load(std::memory_order_relaxed); }
@@ -5353,6 +5389,7 @@ static void RenderSameThreadImGui(const SameThreadOverlayState& request, bool re
         RenderMirrorGroupSelectionInfoPanel();
         RenderWindowOverlaySelectionInfoPanel();
         RenderImageSelectionInfoPanel();
+        RenderBrowserOverlaySelectionInfoPanel();
         ImGuiInputQueue_PublishCaptureState();
     }
 
@@ -8937,6 +8974,22 @@ void RenderModeInternal(const ModeConfig* modeToRender, const GLState& s, int cu
                 bool leftButtonDown = IsPrimaryMouseButtonDown();
                 std::string hoveredOverlay = "";
 
+                const auto getFrameSize = [&](const BrowserOverlayConfig& conf, int& width, int& height) {
+                    if (nativeInteractionOnly) {
+                        // Vulkan has no OpenGL context or loaded GL functions; only the frame size is needed here.
+                        BrowserOverlayPixelFrame pixelFrame{};
+                        if (!AcquireBrowserOverlayPixelFrame(conf, pixelFrame)) { return false; }
+                        width = pixelFrame.width;
+                        height = pixelFrame.height;
+                        return true;
+                    }
+                    BrowserOverlayTextureFrame frame{};
+                    if (!PrepareBrowserOverlayTexture(conf, frame)) { return false; }
+                    width = frame.textureWidth;
+                    height = frame.textureHeight;
+                    return true;
+                };
+
                 if (configSnap) {
                     std::unordered_map<std::string, const BrowserOverlayConfig*> overlayByName;
                     overlayByName.reserve(configSnap->browserOverlays.size());
@@ -8953,19 +9006,10 @@ void RenderModeInternal(const ModeConfig* modeToRender, const GLState& s, int cu
                         }
 
                         const BrowserOverlayConfig& conf = *overlayIt->second;
-                        BrowserOverlayTextureFrame frame{};
-                        if (nativeInteractionOnly) {
-                            // Vulkan has no OpenGL context or loaded GL functions; only the frame size is needed here.
-                            BrowserOverlayPixelFrame pixelFrame{};
-                            if (!AcquireBrowserOverlayPixelFrame(conf, pixelFrame)) { continue; }
-                            frame.textureWidth = pixelFrame.width;
-                            frame.textureHeight = pixelFrame.height;
-                        } else if (!PrepareBrowserOverlayTexture(conf, frame)) {
-                            continue;
-                        }
+                        int frameW = 0, frameH = 0;
+                        if (!getFrameSize(conf, frameW, frameH)) { continue; }
 
-                        const RECT rect = GetBrowserOverlayScreenRect(conf, *modeToRender, currentGeo, frame.textureWidth,
-                                                                      frame.textureHeight, fullW, fullH);
+                        const RECT rect = GetBrowserOverlayScreenRect(conf, *modeToRender, currentGeo, frameW, frameH, fullW, fullH);
                         if (PtInRect(&rect, mousePos)) {
                             hoveredOverlay = conf.name;
                             s_hoveredBrowserOverlayRectX = rect.left; s_hoveredBrowserOverlayRectY = rect.top;
@@ -8976,7 +9020,74 @@ void RenderModeInternal(const ModeConfig* modeToRender, const GLState& s, int cu
                     if (hoveredOverlay.empty()) { s_hoveredBrowserOverlayRectW = 0; s_hoveredBrowserOverlayRectH = 0; }
                 }
 
-                if (leftButtonDown && !s_browserOverlayPrevLeftButton && !s_editorClickConsumed && !s_isBrowserOverlayDragging &&
+                const bool pressed = leftButtonDown && !s_browserOverlayPrevLeftButton;
+                if (pressed) { s_browserOverlayDragDidMove = false; }
+
+                BrowserOverlayConfig* selectedOverlay = nullptr;
+                if (!g_selectedBrowserOverlayName.empty()) {
+                    for (auto& overlay : g_config.browserOverlays) {
+                        if (overlay.name == g_selectedBrowserOverlayName) { selectedOverlay = &overlay; break; }
+                    }
+                }
+                if (pressed && selectedOverlay && !s_isBrowserOverlayDragging && !s_isBrowserOverlayCornerResizing) {
+                    // The rectangle of the last frame, as it was when the user aimed at its corner.
+                    const RECT& r = s_selectedBrowserOverlayRect;
+                    const POINT corners[4] = { { r.left, r.top }, { r.right, r.top }, { r.left, r.bottom }, { r.right, r.bottom } };
+                    for (int c = 0; c < 4 && r.right > r.left && r.bottom > r.top; ++c) {
+                        const int dx = mousePos.x - corners[c].x, dy = mousePos.y - corners[c].y;
+                        if (dx * dx + dy * dy > 16 * 16) { continue; }
+                        s_isBrowserOverlayCornerResizing = true;
+                        s_browserOverlayResizeCorner = c;
+                        s_browserOverlayResizeStartMouse = mousePos;
+                        s_browserOverlayResizeAnchorScreen = corners[3 - c];
+                        s_browserOverlayResizeInitialScale = selectedOverlay->scale;
+                        s_browserOverlayInitialCrop = { selectedOverlay->crop_top, selectedOverlay->crop_bottom, selectedOverlay->crop_left,
+                                                        selectedOverlay->crop_right };
+                        break;
+                    }
+                }
+                if (s_isBrowserOverlayCornerResizing && leftButtonDown && selectedOverlay) {
+                    const int dx = mousePos.x - s_browserOverlayResizeStartMouse.x, dy = mousePos.y - s_browserOverlayResizeStartMouse.y;
+                    if (dx != 0 || dy != 0) { s_browserOverlayDragDidMove = true; }
+                    int frameW = 0, frameH = 0;
+                    if (s_browserOverlayDragDidMove && getFrameSize(*selectedOverlay, frameW, frameH)) {
+                        BrowserOverlayConfig& overlay = *selectedOverlay;
+                        if (!g_browserOverlayCropMode) {
+                            // Only the scale changes. Another page size would make the site lay itself out again.
+                            const auto anchorDistance = [](POINT p) {
+                                const float ax = static_cast<float>(p.x - s_browserOverlayResizeAnchorScreen.x);
+                                const float ay = static_cast<float>(p.y - s_browserOverlayResizeAnchorScreen.y);
+                                return (std::max)(1.0f, sqrtf(ax * ax + ay * ay));
+                            };
+                            const float ratio = anchorDistance(mousePos) / anchorDistance(s_browserOverlayResizeStartMouse);
+                            const float initialScale = s_browserOverlayResizeInitialScale;
+                            overlay.scale = std::clamp(initialScale * ratio, (std::min)(initialScale, 0.1f), (std::max)(initialScale, 20.0f));
+                            PinOverlayCorner(overlay.relativeTo,
+                                             GetBrowserOverlayScreenRect(overlay, *modeToRender, currentGeo, frameW, frameH, fullW, fullH),
+                                             s_browserOverlayResizeCorner, s_browserOverlayResizeAnchorScreen, overlay.x, overlay.y);
+                        } else {
+                            float stretchX, stretchY;
+                            GetViewportStretch(overlay.relativeTo, modeToRender->relativeStretching, false, currentGeo, stretchX, stretchY);
+                            const float cropScaleX = overlay.scale * stretchX > 0.0f ? overlay.scale * stretchX : 1.0f;
+                            const float cropScaleY = overlay.scale * stretchY > 0.0f ? overlay.scale * stretchY : 1.0f;
+                            const ResolvedCrop crop = DragCropCorner(s_browserOverlayInitialCrop, s_browserOverlayResizeCorner,
+                                                                     static_cast<int>(dx / cropScaleX), static_cast<int>(dy / cropScaleY),
+                                                                     overlay.cropToWidth, overlay.cropToHeight, frameW, frameH);
+                            overlay.crop_top = crop.top; overlay.crop_bottom = crop.bottom;
+                            overlay.crop_left = crop.left; overlay.crop_right = crop.right;
+                        }
+                        g_configIsDirty = true;
+                    }
+                }
+                bool resizeJustEnded = false;
+                if (s_isBrowserOverlayCornerResizing && !leftButtonDown) {
+                    s_isBrowserOverlayCornerResizing = false;
+                    s_browserOverlayResizeCorner = -1;
+                    if (s_browserOverlayDragDidMove) { SaveConfigImmediate(); }
+                    resizeJustEnded = true;
+                }
+
+                if (pressed && !s_editorClickConsumed && !s_isBrowserOverlayDragging && !s_isBrowserOverlayCornerResizing &&
                     !s_isCaptureZoneResizing && !s_isCaptureZoneDragging && !hoveredOverlay.empty() &&
                     !CursorOnSelectedOverlayHandle(mousePos.x, mousePos.y)) {
                     s_isBrowserOverlayDragging = true;
@@ -8989,6 +9100,7 @@ void RenderModeInternal(const ModeConfig* modeToRender, const GLState& s, int cu
                     int deltaY = mousePos.y - s_lastMousePos.y;
 
                     if (deltaX != 0 || deltaY != 0) {
+                        s_browserOverlayDragDidMove = true;
                         for (auto& overlay : g_config.browserOverlays) {
                             if (overlay.name == s_draggedBrowserOverlayName) {
                                 MoveOverlayByScreenDelta(overlay.relativeTo, deltaX, deltaY, overlay.x, overlay.y);
@@ -9001,9 +9113,25 @@ void RenderModeInternal(const ModeConfig* modeToRender, const GLState& s, int cu
                     }
                 }
                 else if (!leftButtonDown && s_isBrowserOverlayDragging) {
+                    g_selectedBrowserOverlayName = s_draggedBrowserOverlayName;
                     s_isBrowserOverlayDragging = false;
                     s_draggedBrowserOverlayName = "";
-                    SaveConfigImmediate();
+                    if (s_browserOverlayDragDidMove) { SaveConfigImmediate(); }
+                }
+                else if (!leftButtonDown && s_browserOverlayPrevLeftButton && hoveredOverlay.empty() && !s_browserOverlayDragDidMove &&
+                         !resizeJustEnded) {
+                    g_selectedBrowserOverlayName = "";
+                }
+
+                if (!g_selectedBrowserOverlayName.empty()) {
+                    const BrowserOverlayConfig* conf = FindBrowserOverlayConfig(g_selectedBrowserOverlayName);
+                    int frameW = 0, frameH = 0;
+                    if (!conf) {
+                        g_selectedBrowserOverlayName = "";
+                    } else if (getFrameSize(*conf, frameW, frameH)) {
+                        s_selectedBrowserOverlayRect =
+                            GetBrowserOverlayScreenRect(*conf, *modeToRender, currentGeo, frameW, frameH, fullW, fullH);
+                    }
                 }
 
                 s_hoveredBrowserOverlayName = hoveredOverlay;
@@ -9011,7 +9139,11 @@ void RenderModeInternal(const ModeConfig* modeToRender, const GLState& s, int cu
             }
         }
     } else {
-        if (s_isBrowserOverlayDragging) {
+        if (s_isBrowserOverlayDragging || s_isBrowserOverlayCornerResizing || !g_selectedBrowserOverlayName.empty()) {
+            g_selectedBrowserOverlayName = "";
+            g_browserOverlayCropMode = false;
+            s_isBrowserOverlayCornerResizing = false;
+            s_browserOverlayResizeCorner = -1;
             s_isBrowserOverlayDragging = false;
             s_draggedBrowserOverlayName = "";
             s_hoveredBrowserOverlayName = "";
@@ -9432,6 +9564,13 @@ static void RenderEditorSelectionHandles(const GLState& s, int fullW, int fullH,
             s_imageResizeCorner, s_isImageCornerResizing, 0.2f, 0.8f, 0.2f, 0.4f, 1, 0.4f, g_imageCropMode);
         drawSelectionBorder(g_selectedImageScreenX, g_selectedImageScreenY, g_selectedImageScreenW, g_selectedImageScreenH, 0.2f, 0.8f, 0.2f);
     }
+    if (g_browserOverlayDragMode.load(std::memory_order_relaxed) && !g_selectedBrowserOverlayName.empty()) {
+        const int rx = s_selectedBrowserOverlayRect.left, ry = s_selectedBrowserOverlayRect.top;
+        const int rw = s_selectedBrowserOverlayRect.right - rx, rh = s_selectedBrowserOverlayRect.bottom - ry;
+        drawCornerHandles(rx, ry, rw, rh, hoveredCorner(rx, ry, rw, rh), s_browserOverlayResizeCorner, s_isBrowserOverlayCornerResizing,
+                          0.7f, 0.3f, 0.9f, 0.85f, 0.55f, 1.0f, g_browserOverlayCropMode);
+        drawSelectionBorder(rx, ry, rw, rh, 0.7f, 0.3f, 0.9f);
+    }
 
     if (g_mirrorDragMode.load(std::memory_order_relaxed) && !s_hoveredMirrorGroupName.empty() &&
         s_hoveredMirrorGroupW > 0 && s_hoveredMirrorGroupH > 0) {
@@ -9461,6 +9600,7 @@ static void RenderEditorSelectionHandles(const GLState& s, int fullW, int fullH,
                             0.85f, 0.85f, 0.85f);
     }
     if (g_browserOverlayDragMode.load(std::memory_order_relaxed) && !s_hoveredBrowserOverlayName.empty() &&
+        s_hoveredBrowserOverlayName != g_selectedBrowserOverlayName && !s_isBrowserOverlayCornerResizing &&
         s_hoveredBrowserOverlayRectW > 0 && s_hoveredBrowserOverlayRectH > 0) {
         drawSelectionBorder(s_hoveredBrowserOverlayRectX, s_hoveredBrowserOverlayRectY, s_hoveredBrowserOverlayRectW, s_hoveredBrowserOverlayRectH,
                             0.85f, 0.85f, 0.85f);
@@ -9582,6 +9722,12 @@ void RenderNativeEditorOverlays() {
                 s_imageResizeCorner, s_isImageCornerResizing, 0.2f, 0.8f, 0.2f, g_imageCropMode);
         border(g_selectedImageScreenX, g_selectedImageScreenY, g_selectedImageScreenW, g_selectedImageScreenH, 0.2f, 0.8f, 0.2f);
     }
+    if (g_browserOverlayDragMode.load(std::memory_order_relaxed) && !g_selectedBrowserOverlayName.empty()) {
+        const int rx = s_selectedBrowserOverlayRect.left, ry = s_selectedBrowserOverlayRect.top;
+        const int rw = s_selectedBrowserOverlayRect.right - rx, rh = s_selectedBrowserOverlayRect.bottom - ry;
+        handles(rx, ry, rw, rh, s_browserOverlayResizeCorner, s_isBrowserOverlayCornerResizing, 0.7f, 0.3f, 0.9f, g_browserOverlayCropMode);
+        border(rx, ry, rw, rh, 0.7f, 0.3f, 0.9f);
+    }
     if (g_mirrorDragMode.load(std::memory_order_relaxed)) {
         if (!s_hoveredMirrorGroupName.empty()) border(s_hoveredMirrorGroupX, s_hoveredMirrorGroupY, s_hoveredMirrorGroupW, s_hoveredMirrorGroupH, 0.85f, 0.85f, 0.85f);
         if (!s_hoveredMirrorName.empty() && s_hoveredMirrorName != s_selectedMirrorName && s_hoveredMirrorGroupName.empty()) border(s_hoveredMirrorRectX, s_hoveredMirrorRectY, s_hoveredMirrorRectW, s_hoveredMirrorRectH, 0.85f, 0.85f, 0.85f);
@@ -9593,7 +9739,7 @@ void RenderNativeEditorOverlays() {
     }
     if (g_imageDragMode.load(std::memory_order_relaxed) && !s_hoveredImageName.empty() && s_hoveredImageName != s_selectedImageName) border(s_hoveredImageRectX, s_hoveredImageRectY, s_hoveredImageRectW, s_hoveredImageRectH, 0.85f, 0.85f, 0.85f);
     if (g_windowOverlayDragMode.load(std::memory_order_relaxed) && !s_hoveredWindowOverlayName.empty() && s_hoveredWindowOverlayName != s_selectedWindowOverlayName) border(s_hoveredWindowOverlayRectX, s_hoveredWindowOverlayRectY, s_hoveredWindowOverlayRectW, s_hoveredWindowOverlayRectH, 0.85f, 0.85f, 0.85f);
-    if (g_browserOverlayDragMode.load(std::memory_order_relaxed) && !s_hoveredBrowserOverlayName.empty()) border(s_hoveredBrowserOverlayRectX, s_hoveredBrowserOverlayRectY, s_hoveredBrowserOverlayRectW, s_hoveredBrowserOverlayRectH, 0.85f, 0.85f, 0.85f);
+    if (g_browserOverlayDragMode.load(std::memory_order_relaxed) && !s_hoveredBrowserOverlayName.empty() && s_hoveredBrowserOverlayName != g_selectedBrowserOverlayName) border(s_hoveredBrowserOverlayRectX, s_hoveredBrowserOverlayRectY, s_hoveredBrowserOverlayRectW, s_hoveredBrowserOverlayRectH, 0.85f, 0.85f, 0.85f);
 
     if (!g_currentlyEditingMirror.empty()) {
         if (const MirrorConfig* mirror = GetMutableMirror(g_currentlyEditingMirror)) {
@@ -9771,6 +9917,31 @@ void RenderWindowOverlaySelectionInfoPanel() {
                 g_configIsDirty = true; SaveConfigImmediate();
             }
             ImGui::PopStyleColor(3);
+        }
+    } ImGui::End();
+}
+void RenderBrowserOverlaySelectionInfoPanel() {
+    if (g_selectedBrowserOverlayName.empty() || !g_browserOverlayDragMode.load(std::memory_order_relaxed)) return;
+    const RECT& r = s_selectedBrowserOverlayRect;
+    const int w = r.right - r.left, h = r.bottom - r.top;
+    if (w <= 0 || h <= 0) return;
+    const ImGuiWindowFlags f = ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoNav;
+    ImGui::SetNextWindowBgAlpha(0.85f);
+    static ImVec2 s_panelSize(160.0f, 80.0f);
+    PlaceNextSelectionPanel(r.left, r.top, w, h, s_panelSize);
+    if (ImGui::Begin("##BrowserInfoPanel", nullptr, f)) {
+        s_panelSize = ImGui::GetWindowSize();
+        if (ImGui::IsWindowHovered()) s_cursorOverSelectionPopup = true;
+        ImGui::TextColored(ImVec4(0.85f, 0.55f, 1, 1), "%s", g_selectedBrowserOverlayName.c_str()); ImGui::Separator();
+        ImGui::Text("%d x %d px", w, h);
+        if (g_browserOverlayCropMode) { ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0,0.5f,0.5f,1)); ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0,0.6f,0.6f,1)); ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0,0.7f,0.7f,1));
+            if (ImGui::Button(trc("editor.crop_on"))) { g_browserOverlayCropMode = false; } ImGui::PopStyleColor(3);
+        } else { if (ImGui::Button(trc("editor.crop"))) { g_browserOverlayCropMode = true; } }
+        ImGui::SameLine(); if (ImGui::Button(trc("editor.edit"))) { g_scrollToBrowserOverlayName = g_selectedBrowserOverlayName; }
+        ImGui::SameLine();
+        if (ImGui::Button(trc("editor.detach"))) {
+            DetachFromCurrentMode(ModeSourceType::BrowserOverlay, g_selectedBrowserOverlayName);
+            g_selectedBrowserOverlayName = "";
         }
     } ImGui::End();
 }

@@ -289,6 +289,9 @@ bool RenderModeOverlaysForIntegrationTest(const Config& config, const ModeConfig
                                           int fullH, int gameX, int gameY, int gameW, int gameH,
                                           bool excludeOnlyOnMyScreen = false, GLuint gameTextureId = 0,
                                           bool renderGui = false, int renderW = 0, int renderH = 0);
+// Why the Ninjabrain overlay is not on the screen right now.
+enum class NinjabrainOverlayHiddenReason { None, Disabled, ToggledOff, OnlyOnMyScreen, OnlyOnObs, ModeNotAllowed, Stale, NoResult };
+NinjabrainOverlayHiddenReason GetNinjabrainOverlayHiddenReason(const std::string& modeId);
 #ifdef TOOLSCREEN_GUI_INTEGRATION_TESTS
 const char* GetNinjabrainOverlayRenderEligibilityFailureForIntegrationTest(const std::string& modeId,
                                                                            bool excludeOnlyOnMyScreen = false);
@@ -316,6 +319,7 @@ void RenderMirrorSelectionInfoPanel();
 void RenderMirrorGroupSelectionInfoPanel();
 void RenderWindowOverlaySelectionInfoPanel();
 void RenderImageSelectionInfoPanel();
+void RenderBrowserOverlaySelectionInfoPanel();
 void handleEyeZoomMode(const GLState& s, const EyeZoomConfig& zoomConfig, int fullW, int fullH, float opacity = 1.0f,
                        int animatedViewportX = -1, bool useSnapshot = false, GLuint preferredGameTexture = 0,
                        int preferredGameW = 0, int preferredGameH = 0, const BorderConfig* cloneBorder = nullptr);

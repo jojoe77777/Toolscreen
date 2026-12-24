@@ -1,6 +1,7 @@
 if (BeginSelectableSettingsTopTabItem(trc("tabs.modes"))) {
     g_currentlyEditingMirror = "";
     int mode_to_remove = -1;
+    int mode_to_duplicate = -1;
     static std::string pendingDefaultModeId;
 
     bool resolutionSupported = IsResolutionChangeSupported(g_gameVersion);
@@ -10,13 +11,6 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.modes"))) {
                                        g_gameVersion.valid ? g_gameVersion.minor : 0,
                                        g_gameVersion.valid ? g_gameVersion.patch : 0));
         ImGui::TextWrapped("%s", trc("modes.features_remain_functional"));
-        ImGui::PopStyleColor();
-        ImGui::Separator();
-    }
-
-    if (g_wmMouseMoveCount.load() > 50) {
-        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.5f, 0.5f, 1.0f));
-        ImGui::TextWrapped("%s", trc("modes.warning.raw_input"));
         ImGui::PopStyleColor();
         ImGui::Separator();
     }
@@ -149,6 +143,39 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.modes"))) {
         if (!hwnd) { return; }
 
         PublishConfigAndResizeActiveMode(hwnd, shouldResizeCurrentMode ? resizeSource : "gui:preemptive_eyezoom_sync");
+    };
+
+    // The pixel sizes that were replaced by a percentage, until the game closes.
+    struct ReplacedPixelSize {
+        int width = 0;
+        int height = 0;
+        float relativeWidth = 0.0f;
+        float relativeHeight = 0.0f;
+    };
+    static std::unordered_map<std::string, ReplacedPixelSize> s_replacedPixelSizes;
+
+    // Call after Manual Pixel Size was toggled. Turning it on again brings the old size back, unless the percentage was changed meanwhile.
+    auto keepOrRestorePixelSize = [&](const ModeConfig& before, ModeConfig& mode) {
+        const std::string key = g_profilesConfig.activeProfile + "/" + mode.id;
+        if (mode.useRelativeSize) {
+            s_replacedPixelSizes[key] = { before.width, before.height, mode.relativeWidth, mode.relativeHeight };
+            return;
+        }
+        const auto replaced = s_replacedPixelSizes.find(key);
+        if (replaced == s_replacedPixelSizes.end()) { return; }
+        const ReplacedPixelSize size = replaced->second;
+        s_replacedPixelSizes.erase(replaced);
+        if (before.relativeWidth != size.relativeWidth || before.relativeHeight != size.relativeHeight) { return; }
+        // Also when the size looks unchanged: the game can be using the percentage size, which is not stored in g_config.
+        applyManualModeDimensionChange(mode, true, size.width, 1, "gui:restored_pixel_width");
+        applyManualModeDimensionChange(mode, false, size.height, 1, "gui:restored_pixel_height");
+    };
+
+    auto renderDuplicateModeButton = [&](size_t modeIndex) {
+        ImGui::SameLine();
+        if (ImGui::Button((tr("button.duplicate") + "##mode").c_str())) { mode_to_duplicate = static_cast<int>(modeIndex); }
+        RecordConfigSearchSectionInteractionRect(("modes.duplicate." + g_config.modes[modeIndex].id).c_str());
+        if (ImGui::IsItemHovered()) { ImGui::SetTooltip("%s", trc("modes.tooltip.duplicate")); }
     };
 
     auto getModeSourceTypeLabel = [&](ModeSourceType type) -> const char* {
@@ -510,6 +537,7 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.modes"))) {
 
                 bool useManualPixelSize = !mode.useRelativeSize;
                 if (ImGui::Checkbox((tr("modes.label.manual_pixel_size") + "##Fullscreen").c_str(), &useManualPixelSize)) {
+                    const ModeConfig before = mode;
                     mode.useRelativeSize = !useManualPixelSize;
                     mode.widthExpr.clear();
                     mode.heightExpr.clear();
@@ -522,7 +550,10 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.modes"))) {
                         mode.relativeHeight = -1.0f;
                     }
                     g_configIsDirty = true;
+                    keepOrRestorePixelSize(before, mode);
                 }
+                ImGui::SameLine();
+                HelpMarker(trc("modes.tooltip.manual_pixel_size"));
 
                 ImGui::Columns(2, "dims", false);
                 ImGui::Text(trc("label.width"));
@@ -551,7 +582,7 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.modes"))) {
                     ImGui::TextDisabled("(%d px)", displayedWidth);
                 } else {
                     int tempWidth = mode.width;
-                    if (Spinner("##Width", &tempWidth, 1, 1)) {
+                    if (SpinnerDeferredTextInput("##Width", &tempWidth, 1, 1)) {
                         applyManualModeDimensionChange(mode, true, tempWidth, 1, "gui:fullscreen_width_spinner");
                     }
                 }
@@ -582,7 +613,7 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.modes"))) {
                     ImGui::TextDisabled("(%d px)", displayedHeight);
                 } else {
                     int tempHeight = mode.height;
-                    if (Spinner("##Height", &tempHeight, 1, 1)) {
+                    if (SpinnerDeferredTextInput("##Height", &tempHeight, 1, 1)) {
                         applyManualModeDimensionChange(mode, false, tempHeight, 1, "gui:fullscreen_height_spinner");
                     }
                 }
@@ -596,6 +627,15 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.modes"))) {
                     g_pendingModeSwitch.source = "GUI mode list";
                     Log("[GUI] Deferred mode switch to: " + mode.id);
                 }
+                renderDuplicateModeButton(i);
+
+                if (!resolutionSupported) { ImGui::EndDisabled(); }
+
+                if (g_currentModeId == mode.id) {
+                    ImGui::SameLine();
+                    ImGui::TextDisabled(trc("label.current"));
+                }
+
                 mode.stretch.enabled = true;
                 mode.stretch.x = 0;
                 mode.stretch.y = 0;
@@ -652,6 +692,7 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.modes"))) {
 
                 if (ImGui::TreeNode((tr("modes.sensitivity_override") + "##Fullscreen").c_str())) {
                     if (ImGui::Checkbox(trc("modes.override_sensitivity"), &mode.sensitivityOverrideEnabled)) { g_configIsDirty = true; }
+                    ImGui::SameLine();
                     HelpMarker(trc("modes.tooltip.override_sensitivity"));
 
                     if (mode.sensitivityOverrideEnabled) {
@@ -692,8 +733,6 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.modes"))) {
                     ImGui::TreePop();
                 }
 
-                if (!resolutionSupported) { ImGui::EndDisabled(); }
-
                 ImGui::TreePop();
             }
             ImGui::PopID();
@@ -720,14 +759,14 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.modes"))) {
                 ImGui::Text(trc("modes.game_width"));
                 ImGui::NextColumn();
                 int tempWidth2 = mode.width;
-                if (Spinner("##ModeWidth", &tempWidth2, 1, 1, screenWidth)) {
+                if (SpinnerDeferredTextInput("##ModeWidth", &tempWidth2, 1, 1, screenWidth)) {
                     applyManualModeDimensionChange(mode, true, tempWidth2, 1, "gui:eyezoom_width_spinner");
                 }
                 ImGui::NextColumn();
                 ImGui::Text(trc("modes.game_height"));
                 ImGui::NextColumn();
                 int tempHeight2 = mode.height;
-                if (Spinner("##ModeHeight", &tempHeight2, 1, 1, 16384)) {
+                if (SpinnerDeferredTextInput("##ModeHeight", &tempHeight2, 1, 1, 16384)) {
                     applyManualModeDimensionChange(mode, false, tempHeight2, 1, "gui:eyezoom_height_spinner");
                 }
                 ImGui::Columns(1);
@@ -783,7 +822,7 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.modes"))) {
                         g_configIsDirty = true;
                     }
                     ImGui::SameLine();
-                    bool defaultNodeOpen = ImGui::TreeNodeEx("##ezoverlay_default_node", ImGuiTreeNodeFlags_SpanAvailWidth, "Default");
+                    bool defaultNodeOpen = ImGui::TreeNodeEx("##ezoverlay_default_node", ImGuiTreeNodeFlags_SpanAvailWidth, "%s", trc("label.default"));
                     if (defaultNodeOpen) {
                         int maxOverlay = g_config.eyezoom.cloneWidth / 2;
                         ImGui::Text(trc("modes.eyezoom.overlay_pixels"));
@@ -842,7 +881,7 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.modes"))) {
                             ImGui::PushStyleColor(ImGuiCol_FrameBgActive, ImVec4(0.8f, 0.3f, 0.3f, 1.0f));
                         }
 
-                        if (ImGui::InputText("Name##ezov", &ov.name)) {
+                        if (ImGui::InputText((tr("label.name") + "##ezov").c_str(), &ov.name)) {
                             if (!HasDuplicateEyeZoomOverlayName(ov.name, ovi)) {
                                 g_configIsDirty = true;
                                 if (!ov.path.empty()) {
@@ -859,7 +898,9 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.modes"))) {
                             ImGui::TextColored(ImVec4(1.0f, 0.3f, 0.3f, 1.0f), trc("images.name_duplicate"));
                         }
 
+                        const std::string overlayErrorKey = "ezoverlay_" + ov.name;
                         if (RenderMaskedPathInput((tr("label.path") + "##ezov").c_str(), ov.path)) {
+                            ClearImageError(overlayErrorKey);
                             g_configIsDirty = true;
                             recheckOverlayFile = true;
                         }
@@ -873,9 +914,12 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.modes"))) {
                             if (result.completed) {
                                 if (result.success) {
                                     ov.path = result.path;
+                                    ClearImageError(overlayErrorKey);
                                     g_configIsDirty = true;
                                     recheckOverlayFile = true;
                                     LoadImageAsync(DecodedImageData::UserImage, "ezoverlay_" + ov.name, ov.path, g_toolscreenPath);
+                                } else if (!result.error.empty()) {
+                                    SetImageError(overlayErrorKey, result.error);
                                 }
                             }
                         }
@@ -902,6 +946,9 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.modes"))) {
                                 if (ImGui::IsItemHovered()) ImGui::SetTooltip(trc("error.file_not_exists"));
                             }
                         }
+
+                        const std::string overlayError = GetImageError(overlayErrorKey);
+                        if (!overlayError.empty()) { ImGui::TextColored(ImVec4(1.0f, 0.3f, 0.3f, 1.0f), "%s", overlayError.c_str()); }
 
                         ImGui::Text(trc("label.display_mode"));
                         ImGui::SameLine();
@@ -1001,7 +1048,7 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.modes"))) {
                 ImGui::Columns(1);
 
                 ImGui::Separator();
-                HelpMarker("Set the EyeZoom output rectangle size, then place it anywhere on screen using X/Y.");
+                HelpMarker(trc("modes.eyezoom.tooltip.zoom_area_output"));
 
                 int maxPosX = (std::max)(kEyeZoomMaxCustomPosition, g_config.eyezoom.positionX);
                 int maxPosY = (std::max)(kEyeZoomMaxCustomPosition, g_config.eyezoom.positionY);
@@ -1021,6 +1068,12 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.modes"))) {
 
                 ImGui::Separator();
                 ImGui::Text(trc("modes.eyezoom.color_settings"));
+                // A custom overlay replaces the numbered boxes. The center line is still drawn.
+                const int activeEyeZoomOverlay = g_config.eyezoom.activeOverlayIndex;
+                const bool usesCustomOverlay = activeEyeZoomOverlay >= 0 && activeEyeZoomOverlay < static_cast<int>(g_config.eyezoom.overlays.size()) &&
+                                               !g_config.eyezoom.overlays[activeEyeZoomOverlay].path.empty();
+                if (usesCustomOverlay) { ImGui::TextDisabled("%s", trc("modes.eyezoom.default_overlay_only")); }
+                ImGui::BeginDisabled(usesCustomOverlay);
                 {
                     ImVec4 col1 = ImVec4(g_config.eyezoom.gridColor1.r, g_config.eyezoom.gridColor1.g, g_config.eyezoom.gridColor1.b,
                                          g_config.eyezoom.gridColor1Opacity);
@@ -1039,6 +1092,7 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.modes"))) {
                         g_configIsDirty = true;
                     }
                 }
+                ImGui::EndDisabled();
                 {
                     ImVec4 col3 = ImVec4(g_config.eyezoom.centerLineColor.r, g_config.eyezoom.centerLineColor.g,
                                          g_config.eyezoom.centerLineColor.b, g_config.eyezoom.centerLineColorOpacity);
@@ -1048,6 +1102,7 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.modes"))) {
                         g_configIsDirty = true;
                     }
                 }
+                ImGui::BeginDisabled(usesCustomOverlay);
                 {
                     ImVec4 col4 = ImVec4(g_config.eyezoom.textColor.r, g_config.eyezoom.textColor.g, g_config.eyezoom.textColor.b,
                                          g_config.eyezoom.textColorOpacity);
@@ -1130,7 +1185,7 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.modes"))) {
                     ImGui::Text(trc("label.font_path"));
                     RenderCustomFontPathEditor("##EyeZoomTextFont", "##EyeZoomFont", 300.0f, eyeZoomFontOptions,
                                                g_config.eyezoom.textFontPath, s_eyeZoomFontPickerState,
-                                               "Select Font for EyeZoom Text", applyEyeZoomFontChange);
+                                               trc("label.select_eyezoom_font"), applyEyeZoomFontChange);
                 }
 
                 if (ImGui::Checkbox(trc("modes.eyezoom.link_rect_to_font"), &g_config.eyezoom.linkRectToFont)) {
@@ -1146,6 +1201,7 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.modes"))) {
                         g_configIsDirty = true;
                     }
                 }
+                ImGui::EndDisabled();
 
                 if (ImGui::TreeNode(trc("modes.background"))) {
                     if (ImGui::RadioButton(trc("modes.color"), mode.background.selectedMode == "color")) {
@@ -1183,7 +1239,7 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.modes"))) {
                         if (ImGui::ColorEdit3("##bgColor", &mode.background.color.r)) { g_configIsDirty = true; }
                     } else if (mode.background.selectedMode == "gradient") {
                         ImGui::SetNextItemWidth(200);
-                        if (ImGui::SliderFloat("Angle##bgGradAngle", &mode.background.gradientAngle, 0.0f, 360.0f, "%.0f deg")) {
+                        if (ImGui::SliderFloat((tr("modes.gradient_angle") + "##bgGradAngle").c_str(), &mode.background.gradientAngle, 0.0f, 360.0f, "%.0f deg")) {
                             mode.background.gradientFromTop = false;
                             g_configIsDirty = true;
                         }
@@ -1350,6 +1406,7 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.modes"))) {
 
                 if (ImGui::TreeNode((tr("modes.sensitivity_override") + "##EyeZoom").c_str())) {
                     if (ImGui::Checkbox(trc("modes.override_sensitivity"), &mode.sensitivityOverrideEnabled)) { g_configIsDirty = true; }
+                    ImGui::SameLine();
                     HelpMarker(trc("modes.tooltip.override_sensitivity"));
 
                     if (mode.sensitivityOverrideEnabled) {
@@ -1651,6 +1708,7 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.modes"))) {
 
                 if (ImGui::TreeNode((tr("modes.sensitivity_override") + "##Preemptive").c_str())) {
                     if (ImGui::Checkbox((tr("modes.override_sensitivity") + "##Preemptive").c_str(), &mode.sensitivityOverrideEnabled)) { g_configIsDirty = true; }
+                    ImGui::SameLine();
                     HelpMarker(trc("modes.tooltip.override_sensitivity"));
 
                     if (mode.sensitivityOverrideEnabled) {
@@ -1713,7 +1771,11 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.modes"))) {
 
 
                 bool useManualPixelSizeThin = !mode.useRelativeSize;
-                if (ImGui::Checkbox((tr("modes.label.manual_pixel_size") + "##Thin").c_str(), &useManualPixelSizeThin)) {
+                const bool toggledManualPixelSizeThin =
+                    ImGui::Checkbox((tr("modes.label.manual_pixel_size") + "##Thin").c_str(), &useManualPixelSizeThin);
+                RecordConfigSearchSectionInteractionRect("modes.thin_manual_pixel_size");
+                if (toggledManualPixelSizeThin) {
+                    const ModeConfig before = mode;
                     mode.useRelativeSize = !useManualPixelSizeThin;
                     mode.widthExpr.clear();
                     mode.heightExpr.clear();
@@ -1735,7 +1797,10 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.modes"))) {
                         mode.relativeHeight = -1.0f;
                     }
                     g_configIsDirty = true;
+                    keepOrRestorePixelSize(before, mode);
                 }
+                ImGui::SameLine();
+                HelpMarker(trc("modes.tooltip.manual_pixel_size"));
 
                 ImGui::Columns(2, "thin_dims", false);
 
@@ -1765,7 +1830,9 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.modes"))) {
                     ImGui::TextDisabled("(%d px)", mode.width);
                 } else {
                     int tempWidth3 = mode.width;
-                    if (Spinner("##Width", &tempWidth3, 1, 330, screenWidth)) {
+                    const bool widthChanged = SpinnerDeferredTextInput("##Width", &tempWidth3, 1, 330, screenWidth);
+                    RecordConfigSearchSectionInteractionRect("modes.thin_width");
+                    if (widthChanged) {
                         applyManualModeDimensionChange(mode, true, tempWidth3, 330, "gui:thin_width_spinner");
                     }
                 }
@@ -1794,7 +1861,7 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.modes"))) {
                     ImGui::TextDisabled("(%d px)", mode.height);
                 } else {
                     int tempHeight3 = mode.height;
-                    if (Spinner("##Height", &tempHeight3, 1, 1, screenHeight)) {
+                    if (SpinnerDeferredTextInput("##Height", &tempHeight3, 1, 1, screenHeight)) {
                         applyManualModeDimensionChange(mode, false, tempHeight3, 1, "gui:thin_height_spinner");
                     }
                 }
@@ -1806,6 +1873,7 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.modes"))) {
                     g_pendingModeSwitch.modeId = mode.id;
                     g_pendingModeSwitch.source = "GUI Thin mode";
                 }
+                renderDuplicateModeButton(i);
 
                 if (!resolutionSupported) { ImGui::EndDisabled(); }
 
@@ -1819,7 +1887,7 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.modes"))) {
                     RenderTransitionSettingsHorizontal(mode, "Thin");
                     if (ImGui::Checkbox(trc("modes.slide_mirrors_in"), &mode.slideMirrorsIn)) { g_configIsDirty = true; }
                     if (ImGui::IsItemHovered()) {
-                        ImGui::SetTooltip("Mirrors slide in from the screen edges instead of appearing instantly");
+                        ImGui::SetTooltip("%s", trc("modes.tooltip.slide_mirrors_in"));
                     }
                     ImGui::TreePop();
                 }
@@ -1985,6 +2053,7 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.modes"))) {
                 renderModeSourceAssignments(mode, mode.id);
                 if (ImGui::TreeNode(trc("modes.sensitivity_override"))) {
                     if (ImGui::Checkbox(trc("modes.override_sensitivity"), &mode.sensitivityOverrideEnabled)) { g_configIsDirty = true; }
+                    ImGui::SameLine();
                     HelpMarker(trc("modes.tooltip.override_sensitivity"));
 
                     if (mode.sensitivityOverrideEnabled) {
@@ -2046,6 +2115,7 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.modes"))) {
 
                 bool useManualPixelSizeWide = !mode.useRelativeSize;
                 if (ImGui::Checkbox((tr("modes.label.manual_pixel_size") + "##Wide").c_str(), &useManualPixelSizeWide)) {
+                    const ModeConfig before = mode;
                     mode.useRelativeSize = !useManualPixelSizeWide;
                     mode.widthExpr.clear();
                     mode.heightExpr.clear();
@@ -2058,7 +2128,10 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.modes"))) {
                         mode.relativeHeight = -1.0f;
                     }
                     g_configIsDirty = true;
+                    keepOrRestorePixelSize(before, mode);
                 }
+                ImGui::SameLine();
+                HelpMarker(trc("modes.tooltip.manual_pixel_size"));
 
                 ImGui::Columns(2, "wide_dims", false);
 
@@ -2086,7 +2159,7 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.modes"))) {
                     ImGui::TextDisabled("(%d px)", mode.width);
                 } else {
                     int tempWidth4 = mode.width;
-                    if (Spinner("##Width", &tempWidth4, 1, 1, screenWidth)) {
+                    if (SpinnerDeferredTextInput("##Width", &tempWidth4, 1, 1, screenWidth)) {
                         applyManualModeDimensionChange(mode, true, tempWidth4, 1, "gui:wide_width_spinner");
                     }
                 }
@@ -2115,7 +2188,7 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.modes"))) {
                     ImGui::TextDisabled("(%d px)", mode.height);
                 } else {
                     int tempHeight4 = mode.height;
-                    if (Spinner("##Height", &tempHeight4, 1, 1, screenHeight)) {
+                    if (SpinnerDeferredTextInput("##Height", &tempHeight4, 1, 1, screenHeight)) {
                         applyManualModeDimensionChange(mode, false, tempHeight4, 1, "gui:wide_height_spinner");
                     }
                 }
@@ -2127,6 +2200,7 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.modes"))) {
                     g_pendingModeSwitch.modeId = mode.id;
                     g_pendingModeSwitch.source = "GUI Wide mode";
                 }
+                renderDuplicateModeButton(i);
 
                 if (!resolutionSupported) { ImGui::EndDisabled(); }
 
@@ -2140,7 +2214,7 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.modes"))) {
                     RenderTransitionSettingsHorizontal(mode, "Wide");
                     if (ImGui::Checkbox(trc("modes.slide_mirrors_in"), &mode.slideMirrorsIn)) { g_configIsDirty = true; }
                     if (ImGui::IsItemHovered()) {
-                        ImGui::SetTooltip("Mirrors slide in from the screen edges instead of appearing instantly");
+                        ImGui::SetTooltip("%s", trc("modes.tooltip.slide_mirrors_in"));
                     }
                     ImGui::TreePop();
                 }
@@ -2307,6 +2381,7 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.modes"))) {
 
                 if (ImGui::TreeNode(trc("modes.sensitivity_override"))) {
                     if (ImGui::Checkbox(trc("modes.override_sensitivity"), &mode.sensitivityOverrideEnabled)) { g_configIsDirty = true; }
+                    ImGui::SameLine();
                     HelpMarker(trc("modes.tooltip.override_sensitivity"));
 
                     if (mode.sensitivityOverrideEnabled) {
@@ -2375,6 +2450,9 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.modes"))) {
             if (ImGui::BeginPopupModal(delete_popup_id.c_str(), NULL, ImGuiWindowFlags_AlwaysAutoResize)) {
                 const std::string delete_mode_confirm = tr("modes.delete_mode_confirm", mode.id);
                 ImGui::TextWrapped("%s", delete_mode_confirm.c_str());
+                const std::string affectedHotkeys = ListHotkeysLeadingTo([&](const std::string& modeId) { return EqualsIgnoreCase(modeId, mode.id); });
+                if (!affectedHotkeys.empty()) { ImGui::TextUnformatted(trc("modes.hotkeys_lose_target", affectedHotkeys)); }
+                if (EqualsIgnoreCase(g_config.defaultMode, mode.id)) { ImGui::TextUnformatted(trc("modes.delete_default_mode")); }
                 ImGui::TextUnformatted(trc("label.action_cannot_be_undone"));
                 ImGui::Separator();
                 if (ImGui::Button(trc("button.ok"), ImVec2(120, 0))) {
@@ -2418,10 +2496,10 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.modes"))) {
 
                 if (hasDuplicate) {
                     ImGui::SameLine();
-                    ImGui::TextColored(ImVec4(1.0f, 0.3f, 0.3f, 1.0f), "Name already exists!");
+                    ImGui::TextColored(ImVec4(1.0f, 0.3f, 0.3f, 1.0f), "%s", trc("images.name_duplicate"));
                 } else if (isReservedName) {
                     ImGui::SameLine();
-                    ImGui::TextColored(ImVec4(1.0f, 0.3f, 0.3f, 1.0f), "Name is reserved!");
+                    ImGui::TextColored(ImVec4(1.0f, 0.3f, 0.3f, 1.0f), "%s", trc("modes.name_reserved"));
                 }
 
                 if (!resolutionSupported) { ImGui::BeginDisabled(); }
@@ -2433,6 +2511,7 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.modes"))) {
 
                 bool useManualPixelSize = !mode.useRelativeSize;
                 if (ImGui::Checkbox((tr("modes.label.manual_pixel_size") + "##CustomMode").c_str(), &useManualPixelSize)) {
+                    const ModeConfig before = mode;
                     mode.useRelativeSize = !useManualPixelSize;
                     mode.widthExpr.clear();
                     mode.heightExpr.clear();
@@ -2456,9 +2535,10 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.modes"))) {
                     }
 
                     g_configIsDirty = true;
+                    keepOrRestorePixelSize(before, mode);
                 }
                 ImGui::SameLine();
-                HelpMarker("Off = mode size is entered as a % of current game window size.\nOn = mode size is entered directly in pixels.");
+                HelpMarker(trc("modes.tooltip.manual_pixel_size"));
 
                 ImGui::Columns(2, "dims", false);
 
@@ -2491,7 +2571,7 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.modes"))) {
                     ImGui::TextDisabled("(%d px)", mode.width);
                 } else {
                     int tempWidth5 = mode.width;
-                    if (Spinner("##Width", &tempWidth5, 1, 1)) {
+                    if (SpinnerDeferredTextInput("##Width", &tempWidth5, 1, 1)) {
                         applyManualModeDimensionChange(mode, true, tempWidth5, 1, "gui:custom_mode_width_spinner");
                     }
                 }
@@ -2526,7 +2606,7 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.modes"))) {
                     ImGui::TextDisabled("(%d px)", mode.height);
                 } else {
                     int tempHeight5 = mode.height;
-                    if (Spinner("##Height", &tempHeight5, 1, 1)) {
+                    if (SpinnerDeferredTextInput("##Height", &tempHeight5, 1, 1)) {
                         applyManualModeDimensionChange(mode, false, tempHeight5, 1, "gui:custom_mode_height_spinner");
                     }
                 }
@@ -2540,18 +2620,25 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.modes"))) {
                     g_pendingModeSwitch.source = "GUI mode detail";
                     Log("[GUI] Deferred mode switch to: " + mode.id);
                 }
+                renderDuplicateModeButton(i);
+
+                if (!resolutionSupported) { ImGui::EndDisabled(); }
+
+                if (g_currentModeId == mode.id) {
+                    ImGui::SameLine();
+                    ImGui::TextDisabled(trc("label.current"));
+                }
 
                 ImGui::Separator();
                 if (ImGui::TreeNode(trc("modes.transition_settings"))) {
                     RenderTransitionSettingsHorizontal(mode, "CustomMode");
                     if (ImGui::Checkbox(trc("modes.slide_mirrors_in"), &mode.slideMirrorsIn)) { g_configIsDirty = true; }
                     if (ImGui::IsItemHovered()) {
-                        ImGui::SetTooltip("Mirrors slide in from the screen edges instead of appearing instantly");
+                        ImGui::SetTooltip("%s", trc("modes.tooltip.slide_mirrors_in"));
                     }
                     ImGui::TreePop();
                 }
                 ImGui::Separator();
-                ;
 
                 if (ImGui::TreeNode(trc("modes.border_settings"))) {
                     if (ImGui::Checkbox(trc("modes.enable_border"), &mode.border.enabled)) {
@@ -2559,7 +2646,7 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.modes"))) {
                         g_configIsDirty = true;
                     }
                     ImGui::SameLine();
-                    HelpMarker("Draw a border around the game viewport. Border appears outside the game area.");
+                    HelpMarker(trc("modes.tooltip.enable_border"));
 
                     if (mode.border.enabled) {
                         ImGui::Text(trc("modes.color"));
@@ -2705,7 +2792,7 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.modes"))) {
                             onBackgroundImagePathChanged(mode, modeErrorKey);
                         }
                         ImGui::SameLine();
-                        if (ImGui::Button(("Browse...##mode_bg_" + mode.id).c_str())) {
+                        if (ImGui::Button((tr("button.browse") + "##mode_bg_" + mode.id).c_str())) {
                             ImagePickerResult result =
                                 OpenImagePickerAndValidate(g_minecraftHwnd.load(), g_toolscreenPath, g_toolscreenPath);
 
@@ -2732,43 +2819,46 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.modes"))) {
 
                 renderModeSourceAssignments(mode, mode.id);
 
-                if (ImGui::TreeNode("Stretch Properties")) {
-                    ImGui::TextDisabled("Override the game viewport placement and size inside the window.");
-                    if (ImGui::Checkbox("Enable Stretch", &mode.stretch.enabled)) g_configIsDirty = true;
+                if (ImGui::TreeNode(trc("modes.stretch_properties"))) {
+                    ImGui::TextDisabled("%s", trc("modes.stretch_properties.description"));
+                    if (ImGui::Checkbox(trc("modes.enable_stretch"), &mode.stretch.enabled)) g_configIsDirty = true;
+                    ImGui::BeginDisabled(!mode.stretch.enabled);
                     ImGui::Columns(2, "stretch_cols", false);
                     ImGui::SetColumnWidth(0, 150);
-                    ImGui::Text("X Position");
+                    ImGui::Text("%s", trc("modes.stretch_x"));
                     ImGui::NextColumn();
                     if (Spinner("##StretchX", &mode.stretch.x)) g_configIsDirty = true;
                     ImGui::SameLine();
-                    if (ImGui::Button("Center H")) {
+                    if (ImGui::Button(trc("modes.stretch_center_h"))) {
                         mode.stretch.x = (GetCachedWindowWidth() - mode.stretch.width) / 2;
                         g_configIsDirty = true;
                     }
                     ImGui::NextColumn();
-                    ImGui::Text("Width");
+                    ImGui::Text("%s", trc("label.width"));
                     ImGui::NextColumn();
                     if (Spinner("##StretchW", &mode.stretch.width, 1, 1)) g_configIsDirty = true;
                     ImGui::NextColumn();
-                    ImGui::Text("Y Position");
+                    ImGui::Text("%s", trc("modes.stretch_y"));
                     ImGui::NextColumn();
                     if (Spinner("##StretchY", &mode.stretch.y)) g_configIsDirty = true;
                     ImGui::SameLine();
-                    if (ImGui::Button("Center V")) {
+                    if (ImGui::Button(trc("modes.stretch_center_v"))) {
                         mode.stretch.y = (GetCachedWindowHeight() - mode.stretch.height) / 2;
                         g_configIsDirty = true;
                     }
                     ImGui::NextColumn();
-                    ImGui::Text("Height");
+                    ImGui::Text("%s", trc("label.height"));
                     ImGui::NextColumn();
                     if (Spinner("##StretchH", &mode.stretch.height, 1, 1)) g_configIsDirty = true;
                     ImGui::Columns(1);
+                    ImGui::EndDisabled();
                     ImGui::TreePop();
                 }
 
 
                 if (ImGui::TreeNode(trc("modes.sensitivity_override"))) {
                     if (ImGui::Checkbox(trc("modes.override_sensitivity"), &mode.sensitivityOverrideEnabled)) { g_configIsDirty = true; }
+                    ImGui::SameLine();
                     HelpMarker(trc("modes.tooltip.override_sensitivity"));
 
                     if (mode.sensitivityOverrideEnabled) {
@@ -2809,8 +2899,6 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.modes"))) {
                     ImGui::TreePop();
                 }
 
-                if (!resolutionSupported) { ImGui::EndDisabled(); }
-
                 ImGui::TreePop();
             }
             ImGui::PopID();
@@ -2840,6 +2928,7 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.modes"))) {
                 g_config.defaultMode = "Fullscreen";
             }
             g_config.modes.erase(g_config.modes.begin() + mode_to_remove);
+            s_replacedPixelSizes.clear(); // A new mode can get the same name.
             RemoveInvalidHotkeyModeReferences(g_config);
             ResetAllHotkeySecondaryModes();
             std::lock_guard<std::mutex> hotkeyLock(g_hotkeyMainKeysMutex);
@@ -2847,6 +2936,8 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.modes"))) {
             g_configIsDirty = true;
         }
     }
+
+    if (mode_to_duplicate != -1) { DuplicateMode(static_cast<size_t>(mode_to_duplicate)); }
 
     ImGui::Separator();
 
@@ -2879,6 +2970,10 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.modes"))) {
     if (ImGui::BeginPopupModal((tr("modes.change_default_mode_confirm") + "##confirm").c_str(), NULL,
                                ImGuiWindowFlags_AlwaysAutoResize)) {
         ImGui::TextWrapped("%s", trc("modes.change_default_mode_confirm_message", pendingDefaultModeId));
+        ImGui::TextUnformatted(trc("modes.change_default_mode_effect"));
+        const std::string affectedHotkeys =
+            ListHotkeysLeadingTo([&](const std::string& modeId) { return EqualsIgnoreCase(modeId, pendingDefaultModeId); }, false);
+        if (!affectedHotkeys.empty()) { ImGui::TextUnformatted(trc("modes.change_default_mode_hotkeys", affectedHotkeys)); }
         ImGui::Separator();
         if (ImGui::Button(trc("button.ok"), ImVec2(120, 0))) {
             g_config.defaultMode = pendingDefaultModeId;
@@ -2894,7 +2989,7 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.modes"))) {
 
     if (ImGui::Button(trc("modes.add_new_mode"))) {
         ModeConfig newMode;
-        newMode.id = MakeUniqueItemName("New Mode", g_config.modes.size(), &HasDuplicateModeName);
+        newMode.id = MakeUniqueItemName(tr("modes.new_mode"), g_config.modes.size(), &HasDuplicateModeName);
         newMode.useRelativeSize = true;
         newMode.relativeWidth = 1.0f;
         newMode.relativeHeight = 1.0f;
@@ -2915,14 +3010,17 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.modes"))) {
     if (!resolutionSupported) { ImGui::EndDisabled(); }
 
     if (ImGui::BeginPopupModal(trc("modes.reset_to_defaults"), NULL, ImGuiWindowFlags_AlwaysAutoResize)) {
-        ImGui::TextColored(ImVec4(1.0f, 0.7f, 0.0f, 1.0f), "WARNING:");
-        ImGui::Text("This will delete ALL user-created modes and restore the default modes.");
-        ImGui::Text("This action cannot be undone.");
+        ImGui::TextColored(ImVec4(1.0f, 0.7f, 0.0f, 1.0f), "%s", trc("label.warning"));
+        ImGui::TextUnformatted(trc("modes.reset_warning"));
+        const std::string affectedHotkeys = ListHotkeysLeadingTo([](const std::string& modeId) { return !IsHardcodedMode(modeId); });
+        if (!affectedHotkeys.empty()) { ImGui::TextUnformatted(trc("modes.hotkeys_lose_target", affectedHotkeys)); }
+        ImGui::TextUnformatted(trc("label.action_cannot_be_undone"));
         ImGui::Separator();
-        const bool confirmReset = ImGui::Button("Confirm Reset", ImVec2(120, 0));
+        const bool confirmReset = ImGui::Button(trc("button.confirm_reset"), ImVec2(120, 0));
         RecordConfigSearchSectionInteractionRect("reset.confirm");
         if (confirmReset) {
             g_config.modes = GetDefaultModes();
+            s_replacedPixelSizes.clear();
             g_config.eyezoom = GetDefaultEyeZoomConfig();
             SetOverlayTextFontSize(g_config.eyezoom.textFontSize);
 
@@ -2976,7 +3074,7 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.modes"))) {
         }
         ImGui::SetItemDefaultFocus();
         ImGui::SameLine();
-        if (ImGui::Button("Cancel", ImVec2(120, 0))) { ImGui::CloseCurrentPopup(); }
+        if (ImGui::Button(trc("button.cancel"), ImVec2(120, 0))) { ImGui::CloseCurrentPopup(); }
         ImGui::EndPopup();
     }
 

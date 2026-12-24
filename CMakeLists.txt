@@ -1070,6 +1070,11 @@ set(TOOLSCREEN_GUI_INTEGRATION_SUITE_FILES
     ${CMAKE_CURRENT_SOURCE_DIR}/tests/gui_integration/ui_and_log_tests.inl
     ${CMAKE_CURRENT_SOURCE_DIR}/tests/gui_integration/hook_tests.inl
     ${CMAKE_CURRENT_SOURCE_DIR}/tests/gui_integration/vulkan_tests.inl
+    ${CMAKE_CURRENT_SOURCE_DIR}/tests/gui_integration/ux_rebinds_tests.inl
+    ${CMAKE_CURRENT_SOURCE_DIR}/tests/gui_integration/ux_modes_tests.inl
+    ${CMAKE_CURRENT_SOURCE_DIR}/tests/gui_integration/ux_mirrors_images_tests.inl
+    ${CMAKE_CURRENT_SOURCE_DIR}/tests/gui_integration/ux_windows_browsers_tests.inl
+    ${CMAKE_CURRENT_SOURCE_DIR}/tests/gui_integration/ux_shell_tests.inl
     ${CMAKE_CURRENT_SOURCE_DIR}/tests/gui_integration/runner.inl
 )
 
@@ -1284,6 +1289,33 @@ set(TOOLSCREEN_GUI_INTEGRATION_TEST_CASES
     key-rebind-runtime-cursor-hidden-in-menu
     hotkey-runtime-press-repeats
     hotkey-runtime-rebind-matches-trigger
+    key-rebind-ux-list
+    key-rebind-ux-left-click-while-off
+    key-rebind-ux-mode-switch-undo
+    key-rebind-ux-swap
+    key-rebind-ux-inherited
+    key-rebind-ux-pick-original
+    key-rebind-ux-custom-keys
+    key-rebind-ux-layout-view-saved
+    key-rebind-ux-layout-view-old-config
+    settings-ux-modes-pixel-size
+    settings-ux-modes-duplicate
+    settings-ux-hotkeys-bind-and-delete
+    settings-ux-hotkeys-old-game-version
+    settings-ux-basic-use-global-sensitivity
+    settings-overlay-rename
+    settings-overlay-duplicate
+    settings-image-typed-path
+    settings-raw-output-disables-matching
+    vulkan-browser-overlay-editor
+    settings-window-browser-tabs
+    settings-ninjabrain-modes-and-reasons
+    settings-ux-search-finds-labels
+    settings-ux-window-placement
+    settings-ux-theme-custom
+    settings-ux-save-failed-warning
+    settings-ux-config-error-redaction
+    profile-ux-name-taken
     hotkey-runtime-toggles-repeat
     hotkey-runtime-hold-follows-its-press
     hotkey-runtime-hold-ends-after-background-release

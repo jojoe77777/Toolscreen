@@ -122,6 +122,19 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.other"))) {
     ImGui::Text(trc("label.toggle_borderless"));
     ImGui::SameLine();
 
+    const std::string borderlessKeyStr = GetKeyComboString(g_config.borderlessHotkey);
+    const char* borderlessBtnLabel = (s_mainHotkeyToBind == -998)
+                                         ? trc("hotkeys.press_keys")
+                                         : (borderlessKeyStr.empty() ? trc("hotkeys.click_to_bind") : borderlessKeyStr.c_str());
+    if (ImGui::Button((std::string(borderlessBtnLabel) + "##bind_borderless").c_str(), ImVec2(150, 0))) {
+        s_mainHotkeyToBind = -998;
+        s_altHotkeyToBind = { -1, -1 };
+        s_exclusionToBind = { -1, -1 };
+        MarkHotkeyBindingActive();
+    }
+    RecordConfigSearchSectionInteractionRect("basic.bind_borderless");
+    ImGui::SameLine();
+
     if (!canToggleBorderless) { ImGui::BeginDisabled(); }
     if (ImGui::Button(trc("general.go_borderless"), ImVec2(150, 0))) {
         ToggleBorderlessWindowedFullscreen(hwnd);
@@ -237,7 +250,7 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.other"))) {
     if (usingCustomMainGuiFont) {
         ImGui::Text(trc("label.font_path"));
         RenderCustomFontPathEditor("##FontPath", "##MainGuiFont", 300.0f, mainGuiFontOptions, g_config.fontPath,
-                                   s_mainGuiFontPickerState, "Select Main GUI Font", applyMainGuiFontChange);
+                                   s_mainGuiFontPickerState, trc("label.select_main_gui_font"), applyMainGuiFontChange);
     }
 
     ImGui::Text(trc("label.scale"));

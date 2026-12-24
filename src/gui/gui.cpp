@@ -280,6 +280,10 @@ void SetNextSettingsModalCentered(ImGuiCond condition = ImGuiCond_Always) {
         return value;
     }
 
+    // Terms after this one keep a page visible, but the search first opens a page that matches without them.
+    constexpr std::string_view kSearchDetails = "\x01";
+    bool s_searchDetailsCount = true;
+
     bool MatchesSearchTerms(std::string_view query, std::initializer_list<std::string_view> searchTerms) {
         query = TrimSearchQuery(query);
         while (!query.empty()) {
@@ -292,6 +296,12 @@ void SetNextSettingsModalCentered(ImGuiCond condition = ImGuiCond_Always) {
             bool tokenMatched = false;
             for (const std::string_view searchTerm : searchTerms) {
                 if (searchTerm.empty()) {
+                    continue;
+                }
+                if (searchTerm == kSearchDetails) {
+                    if (!s_searchDetailsCount) {
+                        break;
+                    }
                     continue;
                 }
                 if (ContainsTextIgnoreCase(searchTerm, token)) {
@@ -419,10 +429,9 @@ void SetNextSettingsModalCentered(ImGuiCond condition = ImGuiCond_Always) {
             return basicModeEnabled;
         case ConfigTopTabId::Supporters:
             return true;
-        case ConfigTopTabId::Hotkeys:
-            return !basicModeEnabled && IsResolutionChangeSupported(g_gameVersion);
         case ConfigTopTabId::Modes:
         case ConfigTopTabId::Overlays:
+        case ConfigTopTabId::Hotkeys:
         case ConfigTopTabId::Inputs:
         case ConfigTopTabId::Settings:
         case ConfigTopTabId::Appearance:
@@ -454,7 +463,66 @@ void SetNextSettingsModalCentered(ImGuiCond condition = ImGuiCond_Always) {
                 "mirrors",
                 "mirror group",
                 "gradient",
-                "capture zone"
+                "capture zone",
+                kSearchDetails,
+                trc("mirrors.name"),
+                trc("label.fps"),
+                trc("label.realtime"),
+                trc("mirrors.capture_width"),
+                trc("mirrors.capture_height"),
+                trc("mirrors.target_color"),
+                trc("mirrors.color_picker"),
+                trc("mirrors.add_target_color"),
+                trc("mirrors.color_sensitivity"),
+                trc("mirrors.opacity"),
+                trc("mirrors.raw_output"),
+                trc("mirrors.color_passthrough"),
+                trc("mirrors.gradient_output"),
+                trc("mirrors.output_color"),
+                trc("modes.gradient_angle"),
+                trc("modes.color_stops"),
+                trc("modes.gradient_animation"),
+                trc("modes.gradient_animation_speed"),
+                trc("modes.gradient_animation_rotate"),
+                trc("modes.gradient_animation_slide"),
+                trc("modes.gradient_animation_wave"),
+                trc("modes.gradient_animation_spiral"),
+                trc("modes.gradient_animation_fade"),
+                trc("mirrors.shape.rectangle"),
+                trc("mirrors.shape.circle_ellipse"),
+                trc("mirrors.dynamic_border"),
+                trc("mirrors.static_border"),
+                trc("mirrors.border_thickness"),
+                trc("mirrors.border_color"),
+                trc("mirrors.border_shape"),
+                trc("mirrors.border_radius"),
+                trc("mirrors.x_offset"),
+                trc("mirrors.y_offset"),
+                trc("mirrors.width"),
+                trc("mirrors.height"),
+                trc("mirrors.output_scale"),
+                trc("mirrors.separate_x_y"),
+                trc("mirrors.relative_to_screen"),
+                trc("mirrors.relative_to"),
+                trc("mirrors.add_new_capture_zone"),
+                trc("mirrors.add_new_mirror"),
+                trc("mirrors.create_interactively"),
+                trc("mirrors.reset_to_defaults"),
+                trc("mirrors.delete_mirror"),
+                trc("mirrors.delete_group"),
+                trc("mirrors.add_mirror"),
+                trc("mirrors.add_new_group"),
+                trc("overlays.edit_overlays"),
+                trc("overlays.shown_in_modes"),
+                trc("button.duplicate"),
+                "color picker",
+                "opacity",
+                "fps",
+                "scale",
+                "position",
+                "edit overlays",
+                "shown in modes",
+                "duplicate"
             });
         case ConfigNestedTabId::Images:
             return MatchesSearchTerms(query, {
@@ -468,7 +536,45 @@ void SetNextSettingsModalCentered(ImGuiCond condition = ImGuiCond_Always) {
                 "images",
                 "image overlay",
                 "opacity",
-                "color key"
+                "color key",
+                kSearchDetails,
+                trc("images.name"),
+                trc("images.path"),
+                trc("button.browse"),
+                trc("button.validate"),
+                trc("label.opacity"),
+                trc("images.pixelated_scaling"),
+                trc("images.only_on_my_screen"),
+                trc("label.width"),
+                trc("label.height"),
+                trc("images.relative_sizing"),
+                trc("label.scale"),
+                trc("label.relative_to"),
+                trc("images.crop_top"),
+                trc("images.crop_bottom"),
+                trc("images.crop_left"),
+                trc("images.crop_right"),
+                trc("label.crop_to_width"),
+                trc("label.crop_to_height"),
+                trc("images.enable_background"),
+                trc("images.bg_color"),
+                trc("images.bg_opacity"),
+                trc("images.enable_color_key"),
+                trc("images.add_color_key"),
+                trc("images.enable_border"),
+                trc("images.border_radius"),
+                trc("button.add_image"),
+                trc("button.reset_defaults"),
+                trc("images.delete_images"),
+                trc("overlays.edit_overlays"),
+                trc("overlays.shown_in_modes"),
+                trc("button.duplicate"),
+                "sensitivity",
+                "crop",
+                "position",
+                "edit overlays",
+                "shown in modes",
+                "duplicate"
             });
         case ConfigNestedTabId::WindowOverlays:
             return MatchesSearchTerms(query, {
@@ -483,7 +589,51 @@ void SetNextSettingsModalCentered(ImGuiCond condition = ImGuiCond_Always) {
                 "window overlay",
                 "window overlays",
                 "capture window",
-                "interaction"
+                "interaction",
+                kSearchDetails,
+                trc("window.overlays_name"),
+                trc("window.overlays_choose_window"),
+                trc("window.overlays_match_priority"),
+                trc("window.overlays_match_priority_title"),
+                trc("window.overlays_match_priority_title_executable"),
+                trc("label.opacity"),
+                trc("window.overlays_pixelated_scaling"),
+                trc("window.overlays_only_on_my_screen"),
+                trc("label.scale"),
+                trc("mirrors.separate_x_y"),
+                trc("label.relative_to"),
+                trc("window.overlays_crop_top"),
+                trc("window.overlays_crop_bottom"),
+                trc("window.overlays_crop_left"),
+                trc("window.overlays_crop_right"),
+                trc("label.crop_to_width"),
+                trc("label.crop_to_height"),
+                trc("label.fps"),
+                trc("window.overlays_search_interval"),
+                trc("window.overlays_capture_method"),
+                trc("window.overlays_force_update"),
+                trc("window.overlays_enable_interaction"),
+                trc("window.overlays_enable_background"),
+                trc("window.overlays_bg_color"),
+                trc("window.overlays_bg_opacity"),
+                trc("window.overlays_enable_color_keying"),
+                trc("window.overlays_add_color_key"),
+                trc("window.overlays_enable_border"),
+                trc("images.border_width"),
+                trc("images.border_radius"),
+                trc("button.add_overlay"),
+                trc("button.reset_defaults"),
+                trc("window.overlays_delete"),
+                trc("overlays.edit_overlays"),
+                trc("overlays.shown_in_modes"),
+                trc("button.duplicate"),
+                "opacity",
+                "fps",
+                "crop",
+                "position",
+                "edit overlays",
+                "shown in modes",
+                "duplicate"
             });
         case ConfigNestedTabId::BrowserOverlays:
             return MatchesSearchTerms(query, {
@@ -500,7 +650,52 @@ void SetNextSettingsModalCentered(ImGuiCond condition = ImGuiCond_Always) {
                 "url",
                 "css",
                 "reload",
-                "fps"
+                "fps",
+                kSearchDetails,
+                trc("browser.overlays_name"),
+                trc("browser.overlays_url"),
+                trc("button.refresh"),
+                trc("browser.overlays_edit_custom_css"),
+                trc("label.width"),
+                trc("label.height"),
+                trc("label.opacity"),
+                trc("browser.overlays_pixelated_scaling"),
+                trc("browser.overlays_only_on_my_screen"),
+                trc("label.scale"),
+                trc("label.relative_to"),
+                trc("window.overlays_crop_top"),
+                trc("window.overlays_crop_bottom"),
+                trc("window.overlays_crop_left"),
+                trc("window.overlays_crop_right"),
+                trc("label.crop_to_width"),
+                trc("label.crop_to_height"),
+                trc("label.fps"),
+                trc("browser.overlays_reload_interval"),
+                trc("browser.overlays_transparent_background"),
+                trc("browser.overlays_reload_on_update"),
+                trc("browser.overlays_mute_audio"),
+                trc("browser.overlays_hardware_acceleration"),
+                trc("browser.overlays_allow_system_media_keys"),
+                trc("browser.overlays_enable_background"),
+                trc("browser.overlays_bg_color"),
+                trc("browser.overlays_bg_opacity"),
+                trc("window.overlays_enable_color_keying"),
+                trc("window.overlays_add_color_key"),
+                trc("browser.overlays_enable_border"),
+                trc("images.border_radius"),
+                trc("browser.overlays_add_new_browser_overlay"),
+                trc("button.reset_defaults"),
+                trc("browser.overlays_delete"),
+                trc("overlays.edit_overlays"),
+                trc("overlays.shown_in_modes"),
+                trc("button.duplicate"),
+                "opacity",
+                "crop",
+                "sound",
+                "position",
+                "edit overlays",
+                "shown in modes",
+                "duplicate"
             });
         case ConfigNestedTabId::Ninjabrain:
             return MatchesSearchTerms(query, {
@@ -522,7 +717,78 @@ void SetNextSettingsModalCentered(ImGuiCond condition = ImGuiCond_Always) {
                 "ninjabrain",
                 "blind",
                 "throws",
-                "presets"
+                "presets",
+                kSearchDetails,
+                trc("ninjabrain.enable"),
+                trc("label.status"),
+                trc("ninjabrain.retry_button"),
+                trc("ninjabrain.all_modes"),
+                trc("ninjabrain.opacity"),
+                trc("ninjabrain.bg_opacity"),
+                trc("ninjabrain.only_on_my_screen"),
+                trc("ninjabrain.only_on_obs"),
+                trc("ninjabrain.hide_if_stale"),
+                trc("ninjabrain.hide_if_stale_delay"),
+                trc("ninjabrain.font"),
+                trc("ninjabrain.custom_font_path"),
+                trc("ninjabrain.scale"),
+                trc("ninjabrain.relative_to"),
+                trc("ninjabrain.predictions"),
+                trc("ninjabrain.eye_throw_rows"),
+                trc("ninjabrain.coords_display"),
+                trc("ninjabrain.coords_display_chunk"),
+                trc("ninjabrain.coords_display_block"),
+                trc("ninjabrain.outline_width"),
+                trc("ninjabrain.text_outline_color"),
+                trc("ninjabrain.always_show"),
+                trc("ninjabrain.show_direction_to_stronghold"),
+                trc("ninjabrain.show_boat_state_top_bar"),
+                trc("ninjabrain.boat_state_size"),
+                trc("ninjabrain.border_width"),
+                trc("ninjabrain.border_radius"),
+                trc("ninjabrain.corner_radius"),
+                trc("ninjabrain.bg_color"),
+                trc("ninjabrain.header_fill"),
+                trc("ninjabrain.throws_background"),
+                trc("ninjabrain.border_color"),
+                trc("ninjabrain.divider_color"),
+                trc("ninjabrain.color_headers"),
+                trc("ninjabrain.color_data"),
+                trc("ninjabrain.throws_text_color"),
+                trc("ninjabrain.divine_text_color"),
+                trc("ninjabrain.coord_positive_color"),
+                trc("ninjabrain.subpixel_positive_color"),
+                trc("ninjabrain.certainty_color"),
+                trc("label.width"),
+                trc("ninjabrain.show_throw_details"),
+                trc("ninjabrain.static_column_widths"),
+                trc("ninjabrain.section_layout_mode"),
+                trc("ninjabrain.section_layout_manual"),
+                trc("ninjabrain.section_layout_flow"),
+                trc("ninjabrain.side_padding"),
+                trc("ninjabrain.content_padding_top"),
+                trc("ninjabrain.content_padding_bottom"),
+                trc("ninjabrain.results_margin_left"),
+                trc("ninjabrain.results_margin_right"),
+                trc("ninjabrain.results_margin_top"),
+                trc("ninjabrain.results_margin_bottom"),
+                trc("ninjabrain.row_spacing"),
+                trc("ninjabrain.results_column_gap"),
+                trc("ninjabrain.manual_section_anchor"),
+                trc("ninjabrain.manual_section_offset_x"),
+                trc("ninjabrain.manual_section_draw_order"),
+                trc("ninjabrain.section_failed_result"),
+                trc("ninjabrain.info_messages_placement"),
+                trc("ninjabrain.info_messages_font_size"),
+                trc("ninjabrain.info_messages_icon_size"),
+                trc("ninjabrain.failure_line_gap"),
+                trc("ninjabrain.reset_button"),
+                trc("overlays.edit_overlays"),
+                "opacity",
+                "position",
+                "colors",
+                "eye throws",
+                "edit overlays"
             });
         }
 
@@ -552,7 +818,40 @@ void SetNextSettingsModalCentered(ImGuiCond condition = ImGuiCond_Always) {
                 "mouse sensitivity",
                 "crosshair",
                 "windows mouse speed",
-                "confine cursor"
+                "confine cursor",
+                kSearchDetails,
+                trc("inputs.configure_cursors_for_different_game_states"),
+                trc("inputs.crosshair_cursor"),
+                trc("inputs.arrow_pointer_cursor"),
+                trc("inputs.custom_cursor"),
+                trc("game_state.title"),
+                trc("game_state.wall"),
+                trc("game_state.inworld_free"),
+                trc("button.reset_defaults"),
+                trc("cursor_trail.section_title"),
+                trc("cursor_trail.enabled"),
+                trc("cursor_trail.only_on_my_screen"),
+                trc("cursor_trail.only_on_obs"),
+                trc("cursor_trail.lifetime_ms"),
+                trc("cursor_trail.stamp_spacing"),
+                trc("cursor_trail.color"),
+                trc("cursor_trail.opacity"),
+                trc("cursor_trail.blend_mode"),
+                trc("cursor_trail.blend_mode.alpha"),
+                trc("cursor_trail.blend_mode.additive"),
+                trc("cursor_trail.sprite_path"),
+                trc("cursor_trail.sprite_size"),
+                trc("cursor_trail.use_gradient"),
+                trc("cursor_trail.head_color"),
+                trc("cursor_trail.tail_color"),
+                trc("cursor_trail.tail_size_scale"),
+                trc("cursor_trail.use_velocity_size"),
+                trc("cursor_trail.velocity_size_intensity"),
+                trc("cursor_trail.advanced"),
+                "cursor trail",
+                "mouse trail",
+                "gradient",
+                "blend"
             });
         case ConfigInputsSubTabId::Keyboard:
             return MatchesSearchTerms(query, {
@@ -574,7 +873,50 @@ void SetNextSettingsModalCentered(ImGuiCond condition = ImGuiCond_Always) {
                 "rebind",
                 "rebinds",
                 "keybind",
-                "typing"
+                "typing",
+                kSearchDetails,
+                trc("inputs.suppress_caps_lock_toggle"),
+                trc("inputs.indicator_when_active"),
+                trc("inputs.indicator_when_inactive"),
+                trc("inputs.indicator_both_states"),
+                trc("inputs.indicator_image_enabled"),
+                trc("inputs.indicator_image_disabled"),
+                trc("inputs.open_keyboard_layout"),
+                trc("inputs.keyboard_layout"),
+                trc("inputs.physical_layout"),
+                trc("inputs.key_labels"),
+                trc("inputs.custom_unicode"),
+                trc("inputs.disable_key"),
+                trc("inputs.cannot_type"),
+                trc("inputs.rebind_applies_when"),
+                trc("inputs.rebind_layout_cursor_free"),
+                trc("inputs.rebind_layout_cursor_grabbed"),
+                trc("inputs.full_rebind_label"),
+                trc("inputs.split_rebind_label"),
+                trc("inputs.uppercase_label"),
+                trc("inputs.shift_layer_label"),
+                trc("inputs.shift_layer_caps_lock_label"),
+                trc("inputs.types_label"),
+                trc("inputs.triggers_label"),
+                trc("inputs.custom_layout_keys"),
+                trc("inputs.add_custom_bind"),
+                trc("inputs.remove_custom_bind"),
+                trc("inputs.scroll_up_label"),
+                trc("inputs.scroll_down_label"),
+                trc("inputs.scan_group_numpad"),
+                trc("inputs.bind_text_override_vk"),
+                trc("inputs.bind_output_scan"),
+                trc("inputs.keyboard_layout_scale"),
+                trc("inputs.input_label"),
+                "scroll wheel",
+                "position",
+                "keyboard layout",
+                "repeat delay",
+                "unicode",
+                "swap keys",
+                "disable key",
+                "caps lock",
+                "toggle hotkey"
             });
         }
 
@@ -598,7 +940,32 @@ void SetNextSettingsModalCentered(ImGuiCond condition = ImGuiCond_Always) {
                 "eyezoom",
                 "preemptive",
                 "mirror",
-                "sensitivity"
+                "sensitivity",
+                kSearchDetails,
+                trc("general.go_borderless"),
+                trc("general.mode_table.mode"),
+                trc("general.mode_table.width"),
+                trc("general.mode_table.height"),
+                trc("general.mode_table.hotkey"),
+                trc("general.mode_table.eyezoom_settings"),
+                trc("eyezoom.clone_width"),
+                trc("eyezoom.overlay_pixels"),
+                trc("general.global_sensitivity"),
+                trc("general.eyezoom_sensitivity"),
+                trc("general.preemptive_sensitivity"),
+                trc("general.ninjabrainbot_overlay_image"),
+                trc("general.ninjabrainbot_overlay_api"),
+                trc("general.group"),
+                trc("general.add_mirror_or_group"),
+                "thin",
+                "wide",
+                "hotkey",
+                "bind",
+                "size",
+                "resolution",
+                "ninjabrain",
+                "ninb",
+                "overlay"
             });
         case ConfigTopTabId::BasicOther:
             return MatchesSearchTerms(query, {
@@ -613,7 +980,36 @@ void SetNextSettingsModalCentered(ImGuiCond condition = ImGuiCond_Always) {
                 "hotkey",
                 "font",
                 "display",
-                "animation"
+                "animation",
+                kSearchDetails,
+                trc("hotkeys.gui_hotkey_open_close"),
+                trc("label.toggle_image_overlays"),
+                trc("label.toggle_window_overlays"),
+                trc("label.toggle_ninjabrain_overlay"),
+                trc("label.toggle_borderless"),
+                trc("label.status"),
+                trc("general.go_borderless"),
+                trc("settings.auto_borderless"),
+                trc("label.hide_animations_in_game"),
+                trc("startup_indicator.section"),
+                trc("startup_indicator.none"),
+                trc("startup_indicator.shortcut_reminder"),
+                trc("startup_indicator.custom"),
+                trc("startup_indicator.image_path"),
+                trc("startup_indicator.scale"),
+                trc("startup_indicator.preview"),
+                trc("label.font_path"),
+                trc("label.scale"),
+                "bind",
+                "borderless",
+                "hide animations",
+                "ninjabrain",
+                "startup indicator",
+                "launch",
+                "welcome",
+                "toast",
+                "scale",
+                "text size"
             });
         case ConfigTopTabId::Supporters:
             return MatchesSearchTerms(query, {
@@ -650,7 +1046,86 @@ void SetNextSettingsModalCentered(ImGuiCond condition = ImGuiCond_Always) {
                 "wide",
                 "stretch",
                 "transition",
-                "background"
+                "background",
+                kSearchDetails,
+                trc("modes.game_width"),
+                trc("modes.game_height"),
+                trc("modes.label.manual_pixel_size"),
+                trc("modes.switch_to_this_mode"),
+                trc("modes.status.default_mode"),
+                trc("modes.add_new_mode"),
+                trc("modes.delete_mode"),
+                trc("modes.reset_to_defaults"),
+                trc("modes.sources"),
+                trc("modes.add_source"),
+                trc("modes.background_color"),
+                trc("modes.color"),
+                trc("modes.gradient"),
+                trc("modes.color_stops"),
+                trc("modes.gradient_angle"),
+                trc("modes.gradient_animation"),
+                trc("modes.gradient_animation_speed"),
+                trc("modes.gradient_animation_rotate"),
+                trc("modes.gradient_animation_slide"),
+                trc("modes.gradient_animation_wave"),
+                trc("modes.gradient_animation_spiral"),
+                trc("modes.gradient_animation_fade"),
+                trc("modes.image_fit.fill"),
+                trc("button.duplicate"),
+                trc("modes.bg_image_path"),
+                trc("modes.image_fit"),
+                trc("modes.image_fit.tile"),
+                trc("modes.image_scale"),
+                trc("modes.image_tile_size"),
+                trc("modes.image_tile_spacing"),
+                trc("modes.enable_border"),
+                trc("modes.border_width"),
+                trc("images.border_radius"),
+                trc("modes.override_sensitivity"),
+                trc("modes.separate_xy_sensitivity"),
+                trc("modes.sensitivity_x"),
+                trc("modes.sensitivity_y"),
+                trc("transition.preview_transition"),
+                trc("transition.relative_stretching"),
+                trc("transition.skip_x_animation"),
+                trc("transition.skip_y_animation"),
+                trc("modes.eyezoom.slide_zoom_in"),
+                trc("modes.slide_mirrors_in"),
+                trc("modes.eyezoom.settings"),
+                trc("modes.eyezoom.clone_settings_source"),
+                trc("modes.eyezoom.clone_width"),
+                trc("modes.eyezoom.clone_height"),
+                trc("modes.eyezoom.overlay_pixels"),
+                trc("modes.eyezoom.add_overlay"),
+                trc("modes.eyezoom.clip_to_zoom_area"),
+                trc("modes.eyezoom.use_custom_position"),
+                trc("modes.eyezoom.zoom_area_output"),
+                trc("modes.eyezoom.zoom_area_width"),
+                trc("modes.eyezoom.zoom_area_height"),
+                trc("modes.eyezoom.color_settings"),
+                trc("modes.eyezoom.grid_color_1"),
+                trc("modes.eyezoom.center_line_color"),
+                trc("modes.eyezoom.text_color"),
+                trc("modes.eyezoom.text_settings"),
+                trc("modes.eyezoom.auto_font_size"),
+                trc("modes.eyezoom.per_square_auto_font_size"),
+                trc("modes.eyezoom.text_font_size"),
+                trc("modes.eyezoom.text_font"),
+                trc("modes.eyezoom.link_rect_to_font"),
+                trc("modes.eyezoom.override_rect_height"),
+                trc("label.font_path"),
+                trc("label.display_mode"),
+                trc("label.placement"),
+                trc("label.position_x"),
+                trc("label.position_y"),
+                trc("label.opacity"),
+                "width",
+                "height",
+                "size",
+                "resolution",
+                "clone",
+                "animation",
+                "bounce"
             });
         case ConfigTopTabId::Overlays:
             return MatchesSearchTerms(query, {
@@ -675,7 +1150,40 @@ void SetNextSettingsModalCentered(ImGuiCond condition = ImGuiCond_Always) {
                 "bind",
                 "keybind",
                 "toggle",
-                "debounce"
+                "debounce",
+                kSearchDetails,
+                trc("hotkeys.gui_hotkey_open_close"),
+                trc("hotkeys.toggle_borderless_prefix"),
+                trc("hotkeys.toggle_image_overlays_prefix"),
+                trc("hotkeys.toggle_window_overlays_prefix"),
+                trc("hotkeys.toggle_ninjabrain_overlay_prefix"),
+                trc("hotkeys.state_source.active"),
+                trc("hotkeys.modes"),
+                trc("hotkeys.add_alt_mode"),
+                trc("hotkeys.debounce_ms"),
+                trc("hotkeys.trigger_on_release"),
+                trc("hotkeys.trigger_only_when_holding"),
+                trc("hotkeys.block_key_from_game"),
+                trc("hotkeys.allow_exit_to_default_mode_regardless_of_game_state"),
+                trc("hotkeys.add_exclusion"),
+                trc("hotkeys.add_new_hotkey"),
+                trc("hotkeys.delete_hotkey"),
+                trc("hotkeys.reset_to_defaults"),
+                trc("hotkeys.sensitivity_prefix"),
+                trc("hotkeys.sensitivity_x"),
+                trc("hotkeys.sensitivity_y"),
+                trc("mirrors.separate_x_y"),
+                trc("hotkeys.toggle"),
+                trc("hotkeys.add_sensitivity_hotkey"),
+                trc("hotkeys.state_source.hermes"),
+                trc("hotkeys.state_source.stateoutput"),
+                trc("button.duplicate"),
+                "borderless",
+                "ninjabrain",
+                "overlay visibility",
+                "alternative mode",
+                "hold",
+                "conditions"
             });
         case ConfigTopTabId::Inputs:
             return MatchesSearchTerms(query, {
@@ -725,7 +1233,46 @@ void SetNextSettingsModalCentered(ImGuiCond condition = ImGuiCond_Always) {
                 "video cache",
                 "font",
                 "logging",
-                "debug"
+                "debug",
+                kSearchDetails,
+                trc("startup_indicator.section"),
+                trc("startup_indicator.none"),
+                trc("startup_indicator.shortcut_reminder"),
+                trc("startup_indicator.custom"),
+                trc("startup_indicator.image_path"),
+                trc("startup_indicator.scale"),
+                trc("startup_indicator.preview"),
+                trc("settings.mirrors_match_colorspace"),
+                trc("settings.mirrors_assume_srgb"),
+                trc("settings.mirrors_assume_linear"),
+                trc("settings.disable_hook_chaining"),
+                trc("settings.debug_mpeg_video_memory_uploaded_clips"),
+                trc("settings.debug_mpeg_video_memory_uploaded_textures"),
+                trc("settings.debug_mpeg_video_memory_vram"),
+                trc("settings.enable_verbose_logging"),
+                trc("settings.log_animation"),
+                trc("settings.log_obs"),
+                trc("settings.log_window_overlay"),
+                trc("settings.log_browser_overlay"),
+                trc("settings.log_ninjabrain"),
+                trc("settings.log_file_monitor"),
+                trc("settings.log_image_monitor"),
+                trc("settings.log_performance"),
+                trc("settings.log_init"),
+                trc("settings.log_cursor_textures"),
+                "startup indicator",
+                "launch",
+                "welcome",
+                "toast",
+                "reminder",
+                "hotkey",
+                "fullscreen",
+                "discord",
+                "obs",
+                "gamma",
+                "profiler",
+                "verbose",
+                "text size"
             });
         case ConfigTopTabId::Appearance:
             return MatchesSearchTerms(query, {
@@ -760,7 +1307,55 @@ void SetNextSettingsModalCentered(ImGuiCond condition = ImGuiCond_Always) {
                 "colors",
                 "windowbg",
                 "button",
-                "tab"
+                "tab",
+                kSearchDetails,
+                trc("appearance.dark"),
+                trc("appearance.light"),
+                trc("appearance.classic"),
+                trc("appearance.dracula"),
+                trc("appearance.nord"),
+                trc("appearance.solarized"),
+                trc("appearance.monokai"),
+                trc("appearance.catppuccin"),
+                trc("appearance.one_dark"),
+                trc("appearance.gruvbox"),
+                trc("appearance.tokyo_night"),
+                trc("appearance.purple"),
+                trc("appearance.pink"),
+                trc("appearance.blue"),
+                trc("appearance.teal"),
+                trc("appearance.red"),
+                trc("appearance.green"),
+                trc("appearance.custom"),
+                trc("appearance.reset_to_default_dark"),
+                trc("appearance.border"),
+                trc("appearance.text_disabled"),
+                trc("appearance.frame_background"),
+                trc("appearance.frame_hovered"),
+                trc("appearance.frame_active"),
+                trc("appearance.title_background"),
+                trc("appearance.title_active"),
+                trc("appearance.title_collapsed"),
+                trc("appearance.button_active"),
+                trc("appearance.header"),
+                trc("appearance.header_hovered"),
+                trc("appearance.header_active"),
+                trc("appearance.tab_hovered"),
+                trc("appearance.scrollbar_bg"),
+                trc("appearance.scrollbar_grab"),
+                trc("appearance.scrollbar_grab_hovered"),
+                trc("appearance.scrollbar_grab_active"),
+                trc("appearance.check_mark"),
+                trc("appearance.text_selected_bg"),
+                trc("appearance.separator_hovered"),
+                trc("appearance.separator_active"),
+                trc("appearance.resize_grip_hovered"),
+                trc("appearance.resize_grip_active"),
+                "childbg",
+                "popupbg",
+                "checkbox",
+                "selection",
+                "scrollbar"
             });
         case ConfigTopTabId::Misc:
             return MatchesSearchTerms(query, {
@@ -776,7 +1371,11 @@ void SetNextSettingsModalCentered(ImGuiCond condition = ImGuiCond_Always) {
                 "licenses",
                 "config folder",
                 "debug info",
-                "share link"
+                "share link",
+                kSearchDetails,
+                trc("button.join_discord"),
+                "discord",
+                "logs"
             });
         }
 
@@ -811,12 +1410,29 @@ void SetNextSettingsModalCentered(ImGuiCond condition = ImGuiCond_Always) {
         return MatchesSearchTerms(s_configGuiSearchState.query, searchTerms);
     }
 
+    ImGuiID s_searchedPage = 0; // whose sections this frame checked
+    bool s_searchSectionsMatched = false;
+    ImGuiID s_pageWithoutMatches = 0;
+    std::string s_queryWithoutMatches;
+
     bool ShouldRenderConfigSearchSection(bool parentSearchMatch, std::initializer_list<std::string_view> searchTerms) {
         if (!IsConfigGuiSearchActive()) {
             return true;
         }
 
-        return parentSearchMatch || DoesActiveConfigSearchMatch(searchTerms);
+        // Every page asks right at its start, where the ID is the one of its tab.
+        s_searchedPage = ImGui::GetID("##searched_page");
+        const bool matches = parentSearchMatch || DoesActiveConfigSearchMatch(searchTerms);
+        s_searchSectionsMatched |= matches;
+        return matches || (s_searchedPage == s_pageWithoutMatches && s_configGuiSearchState.query == s_queryWithoutMatches);
+    }
+
+    // A page that is found by its own terms, but has no section that matches, shows all its sections instead of nothing.
+    void UpdateSearchSectionFallback() {
+        s_pageWithoutMatches = s_searchSectionsMatched ? 0 : s_searchedPage;
+        if (s_pageWithoutMatches != 0) { s_queryWithoutMatches = s_configGuiSearchState.query; }
+        s_searchedPage = 0;
+        s_searchSectionsMatched = false;
     }
 
     ImGuiTreeNodeFlags GetConfigSearchSectionOpenFlags(bool parentSearchMatch,
@@ -953,7 +1569,10 @@ void SetNextSettingsModalCentered(ImGuiCond condition = ImGuiCond_Always) {
             return;
         }
 
-        const std::optional<ConfigGuiSearchMatch> searchMatch = FindConfigGuiSearchMatch(basicModeEnabled);
+        s_searchDetailsCount = false;
+        std::optional<ConfigGuiSearchMatch> searchMatch = FindConfigGuiSearchMatch(basicModeEnabled);
+        s_searchDetailsCount = true;
+        if (!searchMatch.has_value()) { searchMatch = FindConfigGuiSearchMatch(basicModeEnabled); }
         if (!searchMatch.has_value()) {
             ClearGuiTabSelectionOverride();
             return;
@@ -1605,6 +2224,220 @@ bool FinishBrowserOverlayNameEdit() {
     overlay.name = edit.newName;
     g_configIsDirty = true;
     return true;
+}
+
+// The highlighted rows of the Mirrors tab.
+std::string s_mirrorsTabSelectedMirror;
+std::string s_mirrorsTabSelectedGroup;
+
+// Renames an overlay of any type except browser overlays, with everything that refers to it by name.
+void RenameOverlay(ModeSourceType type, std::string& name, const std::string& newName) {
+    const std::string oldName = std::exchange(name, newName);
+    for (auto& mode : g_config.modes) { RenameModeSource(mode, type, oldName, newName); }
+    g_configIsDirty = true;
+
+    if (type == ModeSourceType::Mirror) {
+        for (auto& group : g_config.mirrorGroups) {
+            for (auto& item : group.mirrors) {
+                if (item.mirrorId == oldName) { item.mirrorId = newName; }
+            }
+        }
+        {
+            std::unique_lock<std::shared_mutex> lock(g_mirrorInstancesMutex);
+            auto it = g_mirrorInstances.find(oldName);
+            if (it != g_mirrorInstances.end()) {
+                auto node = g_mirrorInstances.extract(it);
+                node.key() = newName;
+                node.mapped().cachedRenderState.isValid = false;
+                node.mapped().forceUpdateFrames = 3;
+                g_mirrorInstances.insert(std::move(node));
+            }
+        }
+        {
+            // The capture thread has to use the new name too.
+            std::lock_guard<std::mutex> lock(g_threadedMirrorConfigMutex);
+            for (auto& conf : g_threadedMirrorConfigs) {
+                if (conf.name == oldName) {
+                    conf.name = newName;
+                    break;
+                }
+            }
+        }
+        if (s_mirrorsTabSelectedMirror == oldName) { s_mirrorsTabSelectedMirror = newName; }
+    } else if (type == ModeSourceType::MirrorGroup) {
+        if (s_mirrorsTabSelectedGroup == oldName) { s_mirrorsTabSelectedGroup = newName; }
+    } else if (type == ModeSourceType::Image) {
+        // Render looks images up by name; re-key the loaded texture so it stays visible.
+        std::lock_guard<std::mutex> lock(g_userImagesMutex);
+        auto it = g_userImages.find(oldName);
+        if (it != g_userImages.end() && g_userImages.find(newName) == g_userImages.end()) {
+            auto node = g_userImages.extract(it);
+            node.key() = newName;
+            g_userImages.insert(std::move(node));
+        }
+    } else if (type == ModeSourceType::WindowOverlay) {
+        // Render and capture look overlays up by name; re-key the cache entry so it stays visible.
+        std::lock_guard<std::mutex> lock(g_windowOverlayCacheMutex);
+        auto it = g_windowOverlayCache.find(oldName);
+        if (it != g_windowOverlayCache.end() && g_windowOverlayCache.find(newName) == g_windowOverlayCache.end()) {
+            auto node = g_windowOverlayCache.extract(it);
+            node.key() = newName;
+            g_windowOverlayCache.insert(std::move(node));
+        }
+    }
+}
+
+// Name edits by ModeSourceType. Browser overlays have their own above.
+PendingNameEdit s_overlayNameEdits[4];
+
+// Returns true if it renamed the overlay. Also call it when the section of the edited overlay is collapsed.
+bool FinishOverlayNameEdit(ModeSourceType type) {
+    const PendingNameEdit edit = std::exchange(s_overlayNameEdits[static_cast<size_t>(type)], {});
+    if (edit.index < 0) { return false; }
+
+    const auto finish = [&](auto& overlays, bool (*isDuplicate)(const std::string&, size_t)) {
+        const size_t index = static_cast<size_t>(edit.index);
+        // Another name means that the list has been replaced since, by a profile switch for example.
+        if (index >= overlays.size() || overlays[index].name != edit.oldName || edit.newName.empty() ||
+            edit.newName == edit.oldName || isDuplicate(edit.newName, index)) {
+            return false;
+        }
+        RenameOverlay(type, overlays[index].name, edit.newName);
+        return true;
+    };
+    switch (type) {
+    case ModeSourceType::Mirror:
+        return finish(g_config.mirrors, &HasDuplicateMirrorName);
+    case ModeSourceType::MirrorGroup:
+        return finish(g_config.mirrorGroups, &HasDuplicateMirrorGroupName);
+    case ModeSourceType::Image:
+        return finish(g_config.images, &HasDuplicateImageName);
+    case ModeSourceType::WindowOverlay:
+        return finish(g_config.windowOverlays, &HasDuplicateWindowOverlayName);
+    default:
+        return false;
+    }
+}
+
+// The text for the name field: what is being typed, or else the current name.
+std::string GetOverlayNameEditText(ModeSourceType type, int index, const std::string& name) {
+    const PendingNameEdit& edit = s_overlayNameEdits[static_cast<size_t>(type)];
+    return edit.index == index ? edit.newName : name;
+}
+
+// Call right after drawing the name field.
+void UpdateOverlayNameEdit(ModeSourceType type, int index, const std::string& oldName, const std::string& typedName) {
+    UpdatePendingNameEdit(s_overlayNameEdits[static_cast<size_t>(type)], index, oldName, typedName,
+                          [type] { FinishOverlayNameEdit(type); });
+}
+
+// A free name for a copy.
+std::string MakeCopyItemName(const std::string& name, size_t itemCount, bool (*isDuplicate)(const std::string&, size_t)) {
+    const std::string copyName = tr("overlays.copy_name", name.c_str());
+    std::string freeName = copyName;
+    for (int number = 2; isDuplicate(freeName, itemCount); ++number) { freeName = copyName + " " + std::to_string(number); }
+    return freeName;
+}
+
+void AddOverlayToCurrentMode(ModeSourceType type, const std::string& id) {
+    const std::string currentModeId = GetPublishedCurrentModeId();
+    for (auto& mode : g_config.modes) {
+        if (mode.id == currentModeId) {
+            AddModeSource(mode, type, id);
+            break;
+        }
+    }
+}
+
+// Whether an enabled part of the mode draws this overlay. Mirrors can also be drawn by a group.
+bool DoesModeShowOverlay(const ModeConfig& mode, ModeSourceType type, const std::string& id) {
+    return std::any_of(mode.sources.begin(), mode.sources.end(), [&](const ModeSourceRef& source) {
+        if (source.type == type) { return source.id == id; }
+        if (type != ModeSourceType::Mirror || source.type != ModeSourceType::MirrorGroup) { return false; }
+        return std::any_of(g_config.mirrorGroups.begin(), g_config.mirrorGroups.end(), [&](const MirrorGroupConfig& group) {
+            return group.name == source.id && std::any_of(group.mirrors.begin(), group.mirrors.end(),
+                                                          [&](const MirrorGroupItem& item) { return item.enabled && item.mirrorId == id; });
+        });
+    });
+}
+
+std::string ListModesShowingOverlay(ModeSourceType type, const std::string& id) {
+    std::string names;
+    for (const auto& mode : g_config.modes) {
+        if (DoesModeShowOverlay(mode, type, id)) { names += (names.empty() ? "" : ", ") + mode.id; }
+    }
+    return names;
+}
+
+// Call right after the collapsible row of the overlay, on the same line.
+void RenderOverlayUnusedNote(ModeSourceType type, const std::string& id) {
+    for (const auto& mode : g_config.modes) {
+        if (DoesModeShowOverlay(mode, type, id)) { return; }
+    }
+    ImGui::SameLine();
+    ImGui::TextColored(ImVec4(1.0f, 0.6f, 0.2f, 1.0f), "%s", trc("overlays.not_in_any_mode"));
+}
+
+// The same choice as the Sources list of each mode in the Modes tab.
+void RenderOverlayModesEditor(ModeSourceType type, const std::string& id) {
+    if (id.empty()) { return; }
+    const std::string names = ListModesShowingOverlay(type, id);
+    const std::string label = tr("overlays.shown_in_modes", names.empty() ? trc("overlays.no_modes") : names.c_str());
+    const bool open = ImGui::TreeNodeEx("##shown_in_modes", ImGuiTreeNodeFlags_SpanAvailWidth, "%s", label.c_str());
+    RecordConfigSearchSectionInteractionRect(("overlays.shown_in_modes." + id).c_str());
+    if (!open) { return; }
+
+    for (auto& mode : g_config.modes) {
+        bool listed = std::any_of(mode.sources.begin(), mode.sources.end(),
+                                  [&](const ModeSourceRef& source) { return source.type == type && source.id == id; });
+        if (ImGui::Checkbox((mode.id + "##shown_in_mode").c_str(), &listed)) {
+            if (listed) {
+                AddModeSource(mode, type, id);
+            } else {
+                RemoveAllModeSources(mode, type, id);
+            }
+            g_configIsDirty = true;
+        }
+        RecordConfigSearchSectionInteractionRect(("overlays.shown_in_mode." + mode.id).c_str());
+        if (!listed && DoesModeShowOverlay(mode, type, id)) {
+            ImGui::SameLine();
+            ImGui::TextDisabled("%s", trc("overlays.shown_by_group"));
+        }
+    }
+    ImGui::TreePop();
+}
+
+// For delete prompts. Call after the question.
+void RenderOverlayDeleteDetails(ModeSourceType type, const std::string& id) {
+    const std::string modes = ListModesShowingOverlay(type, id);
+    if (!modes.empty()) { ImGui::TextUnformatted(tr("overlays.delete_used_in_modes", modes.c_str()).c_str()); }
+    if (type == ModeSourceType::Mirror) {
+        std::string groups;
+        for (const auto& group : g_config.mirrorGroups) {
+            if (std::any_of(group.mirrors.begin(), group.mirrors.end(), [&](const MirrorGroupItem& item) { return item.mirrorId == id; })) {
+                groups += (groups.empty() ? "" : ", ") + group.name;
+            }
+        }
+        if (!groups.empty()) { ImGui::TextUnformatted(tr("overlays.delete_used_in_groups", groups.c_str()).c_str()); }
+    }
+    ImGui::TextUnformatted(trc("overlays.delete_cannot_undo"));
+}
+
+// The switch is also the "Edit overlays" icon in the title bar.
+void RenderOverlayDragHint() {
+    ImGui::TextWrapped("%s", trc("overlays.drag_hint"));
+    bool editorOn = g_overlayEditorMode.load(std::memory_order_relaxed);
+    if (ImGui::Checkbox(trc("overlays.edit_overlays"), &editorOn)) { g_overlayEditorMode.store(editorOn, std::memory_order_relaxed); }
+    RecordConfigSearchSectionInteractionRect("overlays.edit_overlays");
+}
+
+// Overlays of one kind that their hotkey has hidden.
+void RenderOverlaysHiddenWarning(std::atomic<bool>& visible) {
+    if (visible.load(std::memory_order_acquire)) { return; }
+    ImGui::TextColored(ImVec4(1.0f, 0.6f, 0.2f, 1.0f), "%s", trc("overlays.hidden_by_hotkey"));
+    ImGui::SameLine();
+    if (ImGui::SmallButton(trc("overlays.show_now"))) { visible.store(true, std::memory_order_release); }
+    RecordConfigSearchSectionInteractionRect("overlays.show_now");
 }
 
 enum class UploadStatus {
@@ -2580,8 +3413,10 @@ void ResetGuiTransientInteractionState() {
 
     g_selectedMirrorName = "";
     g_selectedWindowOverlayName = "";
+    g_selectedBrowserOverlayName = "";
     g_selectedImageName = "";
     g_windowOverlayCropMode = false;
+    g_browserOverlayCropMode = false;
     g_imageCropMode = false;
     g_overlayEditorMode.store(false);
 
@@ -2615,6 +3450,87 @@ void RedactBrowserOverlaySecrets(Config& config) {
         overlay.url = RedactUrlForUpload(overlay.url);
         if (!overlay.customCss.empty()) { overlay.customCss = "<redacted>"; }
     }
+}
+
+// Where the value of a url or customCss key starts in this line, or npos.
+static size_t FindBrowserSecretValue(std::string_view line) {
+    std::string lower(line);
+    std::transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    size_t best = std::string::npos;
+    for (const std::string_view key : { std::string_view("url"), std::string_view("customcss") }) {
+        for (size_t at = lower.find(key); at != std::string::npos; at = lower.find(key, at + 1)) {
+            if (at > 0 && (std::isalnum(static_cast<unsigned char>(lower[at - 1])) || lower[at - 1] == '_' || lower[at - 1] == '-')) { continue; }
+            size_t next = at + key.size();
+            if (next < lower.size() && (lower[next] == '"' || lower[next] == '\'')) { ++next; }
+            next = lower.find_first_not_of(" \t", next);
+            if (next != std::string::npos && lower[next] == '=') { best = (std::min)(best, next + 1); }
+        }
+    }
+    return best;
+}
+
+// A line such as "name = " or "[table]", which can follow a value whose closing quote is missing.
+static bool StartsTomlEntry(std::string_view line) {
+    const size_t start = line.find_first_not_of(" \t");
+    if (start == std::string_view::npos) { return false; }
+    if (line[start] == '[') { return true; }
+    size_t end = start;
+    while (end < line.size() && (std::isalnum(static_cast<unsigned char>(line[end])) || line[end] == '_' || line[end] == '-')) { ++end; }
+    return end > start && line.substr(end).starts_with(" = ");
+}
+
+std::string RedactBrowserOverlayLines(const std::string& toml) {
+    if (toml.find('\0') != std::string::npos) { return "<not a text file, " + std::to_string(toml.size()) + " bytes>"; }
+
+    const auto endOfLine = [&toml](size_t from) { return (std::min)(toml.find('\n', from), toml.size()); };
+    // Position behind the closing quotes, or npos.
+    const auto findClose = [&toml](size_t from, const std::string& quotes, size_t limit) {
+        for (size_t at = from; at < limit; ++at) {
+            if (quotes[0] == '"' && toml[at] == '\\') {
+                ++at;
+            } else if (toml.compare(at, quotes.size(), quotes) == 0) {
+                return at + quotes.size();
+            }
+        }
+        return std::string::npos;
+    };
+
+    std::string result;
+    size_t pos = 0;
+    while (pos < toml.size()) {
+        size_t end = endOfLine(pos);
+        const std::string_view line = std::string_view(toml).substr(pos, end - pos);
+        const size_t valueOffset = FindBrowserSecretValue(line);
+        if (valueOffset == std::string::npos) {
+            result.append(line);
+        } else {
+            result.append(line.substr(0, valueOffset)).append(" \"<redacted>\"");
+
+            const size_t value = (std::min)(toml.find_first_not_of(" \t", pos + valueOffset), toml.size());
+            const char quote = value < end ? toml[value] : '\0';
+            bool closed = false;
+            if (quote == '"' || quote == '\'') {
+                const std::string tripleQuotes(3, quote);
+                if (toml.compare(value, 3, tripleQuotes) == 0) {
+                    const size_t close = findClose(value + 3, tripleQuotes, toml.size());
+                    end = close == std::string::npos ? toml.size() : endOfLine(close);
+                    closed = true;
+                } else {
+                    closed = findClose(value + 1, std::string(1, quote), end) != std::string::npos;
+                }
+            }
+            // The rest of a value without a closing quote can be on the next lines.
+            while (!closed && end < toml.size()) {
+                const size_t nextEnd = endOfLine(end + 1);
+                if (StartsTomlEntry(std::string_view(toml).substr(end + 1, nextEnd - end - 1))) { break; }
+                end = nextEnd;
+            }
+            if (end < toml.size() && end > 0 && toml[end - 1] == '\r') { result += '\r'; }
+        }
+        if (end < toml.size()) { result += '\n'; }
+        pos = end + 1;
+    }
+    return result;
 }
 
 std::string RedactMclogsResponse(const std::string& responseBody) {
@@ -2725,9 +3641,77 @@ void RenameMode(size_t modeIndex, const std::string& newId) {
     }
 }
 
+// Adds a custom mode that looks like the given one.
+static void DuplicateMode(size_t modeIndex) {
+    ModeConfig copy = g_config.modes[modeIndex];
+    if (EqualsIgnoreCase(copy.id, "Fullscreen")) {
+        // A percentage size here can still be from an older window size.
+        copy.width = ResolveModeDisplayWidth(copy, copy.stretch.width, copy.stretch.height);
+        copy.height = ResolveModeDisplayHeight(copy, copy.stretch.width, copy.stretch.height);
+        // Fullscreen is stretched to the whole window at every resize. A copy keeps its stretch size, so leave out one that does nothing now.
+        if (copy.width == copy.stretch.width && copy.height == copy.stretch.height) { copy.stretch.enabled = false; }
+    }
+    copy.id = MakeCopyItemName(copy.id, g_config.modes.size(), &HasDuplicateModeName);
+    if (copy.background.selectedMode == "image" && !copy.background.image.empty()) {
+        LoadImageAsync(DecodedImageData::Type::Background, copy.id, copy.background.image, g_toolscreenPath);
+    }
+    g_config.modes.push_back(std::move(copy));
+    g_configIsDirty = true;
+}
+
+// The keys of every mode hotkey that leads to a mode for which usesMode is true.
+template <typename Predicate>
+static std::string ListHotkeysLeadingTo(Predicate usesMode, bool includeAlternatives = true) {
+    std::string list;
+    const auto add = [&](const std::vector<DWORD>& keys, const std::string& modeId) {
+        if (modeId.empty() || !usesMode(modeId)) { return; }
+        if (!list.empty()) { list += ", "; }
+        list += keys.empty() ? tr("hotkeys.none") : GetKeyComboString(keys);
+    };
+    for (const auto& hotkey : g_config.hotkeys) {
+        add(hotkey.keys, hotkey.secondaryMode);
+        if (!includeAlternatives) { continue; }
+        for (const auto& alt : hotkey.altSecondaryModes) { add(alt.keys, alt.mode); }
+    }
+    return list;
+}
+
+// Why a hotkey does nothing or less than expected with this target, or an empty string.
+static std::string GetHotkeyTargetWarning(const std::string& modeId, bool isAlternative) {
+    if (modeId.empty()) { return tr(isAlternative ? "hotkeys.warning.no_alt_mode" : "hotkeys.warning.no_target"); }
+    if (GetModeFromSnapshot(g_config, modeId) == nullptr) { return tr("hotkeys.warning.missing_mode", modeId); }
+    // Alternative keys can still switch between the default mode and the target mode.
+    if (!isAlternative && EqualsIgnoreCase(modeId, g_config.defaultMode)) { return tr("hotkeys.warning.default_mode", modeId); }
+    return {};
+}
+
+static std::string GetSensitivityHotkeyValueText(const SensitivityHotkeyConfig& hotkey) {
+    if (hotkey.separateXY) { return std::format("X {:.3f}x / Y {:.3f}x", hotkey.sensitivityX, hotkey.sensitivityY); }
+    return std::format("{:.3f}x", hotkey.sensitivity);
+}
+
+// The keys of a hotkey that a key rebind also uses as its source.
+static std::string ListReboundKeys(const std::vector<DWORD>& keys) {
+    std::string list;
+    if (!g_config.keyRebinds.enabled) { return list; }
+    for (const DWORD key : keys) {
+        const bool rebound = std::any_of(g_config.keyRebinds.rebinds.begin(), g_config.keyRebinds.rebinds.end(), [&](const KeyRebind& rebind) {
+            return rebind.enabled && MatchesConfiguredInputKeyEvent(key, key, rebind.fromKey);
+        });
+        if (!rebound) { continue; }
+        if (!list.empty()) { list += ", "; }
+        list += VkToString(key);
+    }
+    return list;
+}
+
 void CloseSettingsGuiWindow() {
     // The last settings frame published its edits, but not this one.
-    if (FinishBrowserOverlayNameEdit()) { PublishGuiConfigSnapshot(); }
+    bool renamedOverlay = FinishBrowserOverlayNameEdit();
+    for (const ModeSourceType type : { ModeSourceType::Mirror, ModeSourceType::MirrorGroup, ModeSourceType::Image, ModeSourceType::WindowOverlay }) {
+        renamedOverlay |= FinishOverlayNameEdit(type);
+    }
+    if (renamedOverlay) { PublishGuiConfigSnapshot(); }
     FinishModeNameEdit();
     g_showGui = false;
     RequestSaveAfterGuiClose();
@@ -2904,7 +3888,7 @@ void ClearGuiTabSelectionOverride() {
 void RenderConfigErrorGUI() {
     ImVec2 center = GetSettingsGuiCenterPosition();
     ImGui::SetNextWindowPos(center, ImGuiCond_Always, ImVec2(0.5f, 0.5f));
-    ImGui::SetNextWindowSize(ImVec2(600, 0));
+    ImGui::SetNextWindowSize(ImVec2(600.0f * ComputeGuiScaleFactorFromCachedWindowSize(), 0));
     if (ImGui::Begin(trc("error.configuration_error"), NULL,
                      ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoMove)) {
         static std::chrono::steady_clock::time_point s_lastCopyTime{};
@@ -2913,12 +3897,11 @@ void RenderConfigErrorGUI() {
             std::lock_guard<std::mutex> lock(g_configErrorMutex);
             errorMsg = g_configLoadError;
         }
-        ImGui::TextWrapped("A critical error occurred while loading the configuration file (config.toml).");
+        ImGui::TextWrapped("%s", trc("error.config_intro"));
         ImGui::Separator();
         ImGui::TextWrapped("%s", errorMsg.c_str());
         ImGui::Separator();
-        ImGui::TextWrapped("The application cannot continue. To get help, copy the debug info and send it to a "
-                           "developer. Otherwise, please quit the game.");
+        ImGui::TextWrapped("%s", trc("error.config_help"));
         ImGui::Separator();
 
         bool show_feedback =
@@ -2926,7 +3909,8 @@ void RenderConfigErrorGUI() {
 
         float button_width_copy = ImGui::CalcTextSize(trc("button.copy_debug_info")).x + ImGui::GetStyle().FramePadding.x * 2.0f;
         float button_width_quit = ImGui::CalcTextSize(trc("button.quit")).x + ImGui::GetStyle().FramePadding.x * 2.0f;
-        float total_button_width = button_width_copy + button_width_quit + ImGui::GetStyle().ItemSpacing.x;
+        float button_width_folder = ImGui::CalcTextSize(trc("button.open_config")).x + ImGui::GetStyle().FramePadding.x * 2.0f;
+        float total_button_width = button_width_copy + button_width_folder + button_width_quit + ImGui::GetStyle().ItemSpacing.x * 2.0f;
         ImGui::SetCursorPosX((ImGui::GetWindowWidth() - total_button_width) * 0.5f);
 
         if (ImGui::Button(trc("button.copy_debug_info"))) {
@@ -2936,7 +3920,7 @@ void RenderConfigErrorGUI() {
             if (f.is_open()) {
                 std::ostringstream ss;
                 ss << f.rdbuf();
-                configContent = ss.str();
+                configContent = RedactBrowserOverlayLines(ss.str());
                 f.close();
             }
 
@@ -2952,10 +3936,16 @@ void RenderConfigErrorGUI() {
         }
 
         ImGui::SameLine();
+        if (ImGui::Button(trc("button.open_config"))) {
+            const HINSTANCE shellResult = ShellExecuteW(NULL, L"open", g_toolscreenPath.c_str(), NULL, NULL, SW_SHOWNORMAL);
+            if ((INT_PTR)shellResult <= 32) { Log("ERROR: Failed to open Toolscreen config folder."); }
+        }
+
+        ImGui::SameLine();
         if (ImGui::Button(trc("button.quit"))) { exit(0); }
 
         if (show_feedback) {
-            const char* feedback_text = "Debug info copied to clipboard!";
+            const char* feedback_text = trc("error.config_copied");
             float feedback_width = ImGui::CalcTextSize(feedback_text).x;
             ImGui::SetCursorPosX((ImGui::GetWindowWidth() - feedback_width) * 0.5f);
             ImGui::TextUnformatted(feedback_text);
@@ -2989,6 +3979,18 @@ void RenderInteractiveCreateBanner() {
     ImGui::End();
     ImGui::PopStyleColor();
 }
+
+// Size and position that the user gave the settings window. Kept until the game closes.
+struct SettingsWindowPlacement {
+    bool valid = false;
+    ImVec2 size;         // without the GUI scale
+    ImVec2 freeSpacePos; // 0 to 1, where the window sits in the space around it
+};
+static SettingsWindowPlacement s_settingsWindowPlacement;
+
+#ifdef TOOLSCREEN_GUI_INTEGRATION_TESTS
+void ResetSettingsWindowPlacementForTest() { s_settingsWindowPlacement = {}; }
+#endif
 
 void RenderSettingsGUI() {
     // Start network-backed optional UI data only once the DLL is fully loaded
@@ -3067,6 +4069,8 @@ void RenderSettingsGUI() {
         ImGui::Text(trc("hotkeys.bind_hotkey.tooltip.prompt"));
         ImGui::Text(trc("hotkeys.bind_hotkey.tooltip.confirm"));
         ImGui::Text(trc("hotkeys.bind_hotkey.tooltip.cancel"));
+        ImGui::TextDisabled("%s", trc("hotkeys.bind_hotkey.ignored_inputs"));
+        if (s_exclusionToBind.hotkey_idx != -1) { ImGui::TextDisabled("%s", trc("hotkeys.bind_hotkey.exclusion_one_key")); }
         ImGui::Separator();
 
         static uint64_t s_lastBindingInputSeqHotkeyBind = 0;
@@ -3091,7 +4095,7 @@ void RenderSettingsGUI() {
 
                 std::string conflict = FindHotkeyConflict(keys, excludeLabel);
                 if (!conflict.empty()) {
-                    s_hotkeyConflictMessage = "Already assigned to " + conflict;
+                    s_hotkeyConflictMessage = tr("hotkeys.bind_hotkey.already_assigned", conflict);
                     s_bindingKeys.clear();
                     s_bindingKeySet.clear();
                     s_hadKeysPressed = false;
@@ -3189,10 +4193,17 @@ void RenderSettingsGUI() {
             if (!canClear) { ImGui::BeginDisabled(); }
             const bool clearPressed = ImGui::Button(trc("button.clear"));
             RecordConfigSearchSectionInteractionRect("hotkeys.bind_clear");
+            // The settings must stay reachable, so the GUI hotkey goes back to its default instead.
+            const bool isGuiHotkey = s_mainHotkeyToBind == -999;
+            if (isGuiHotkey && ImGui::IsItemHovered()) {
+                ImGui::SetTooltip("%s", trc("hotkeys.bind_hotkey.tooltip.clear_gui", GetKeyComboString(ConfigDefaults::GetDefaultGuiHotkey())));
+            }
             if (clearPressed) {
-                finalize_bind({});
-                ImGui::EndPopup();
-                return;
+                finalize_bind(isGuiHotkey ? ConfigDefaults::GetDefaultGuiHotkey() : std::vector<DWORD>{});
+                if (s_hotkeyConflictMessage.empty()) {
+                    ImGui::EndPopup();
+                    return;
+                }
             }
             if (!canClear) { ImGui::EndDisabled(); }
 
@@ -3329,6 +4340,11 @@ void RenderSettingsGUI() {
             ImGui::Text(trc("hotkeys.bind_hotkey.current_none"));
         }
 
+        if (s_exclusionToBind.hotkey_idx == -1) {
+            const std::string reboundKeys = ListReboundKeys(s_bindingKeys);
+            if (!reboundKeys.empty()) { ImGui::TextDisabled("%s", trc("hotkeys.rebound_key_note", reboundKeys)); }
+        }
+
         if (!s_hotkeyConflictMessage.empty())
             ImGui::TextColored(ImVec4(1.0f, 0.3f, 0.3f, 1.0f), "%s", s_hotkeyConflictMessage.c_str());
 
@@ -3360,11 +4376,26 @@ void RenderSettingsGUI() {
         s_lastDisplaySize = io.DisplaySize;
     }
 
+    ImVec2 placedWindowSize(850.0f * windowScaleFactor, 650.0f * windowScaleFactor);
+    const ImVec2 userWindowSize(std::round(s_settingsWindowPlacement.size.x * windowScaleFactor),
+                                std::round(s_settingsWindowPlacement.size.y * windowScaleFactor));
+    const bool userSizeFits = s_settingsWindowPlacement.valid && userWindowSize.x <= io.DisplaySize.x && userWindowSize.y <= io.DisplaySize.y;
+    if (userSizeFits) { placedWindowSize = userWindowSize; }
+
+    bool windowPlaced = false;
     if (g_guiNeedsRecenter.exchange(false)) {
-        ImGui::SetNextWindowPos(GetSettingsGuiCenterPosition(), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
-        ImGui::SetNextWindowSize(ImVec2(850.0f * windowScaleFactor, 650.0f * windowScaleFactor), ImGuiCond_Always);
+        if (userSizeFits) {
+            const ImVec2 freeSpacePos = s_settingsWindowPlacement.freeSpacePos;
+            ImGui::SetNextWindowPos(ImVec2(std::round((io.DisplaySize.x - placedWindowSize.x) * freeSpacePos.x),
+                                           std::round((io.DisplaySize.y - placedWindowSize.y) * freeSpacePos.y)), ImGuiCond_Always);
+        } else {
+            ImGui::SetNextWindowPos(GetSettingsGuiCenterPosition(), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
+        }
+        ImGui::SetNextWindowSize(placedWindowSize, ImGuiCond_Always);
+        windowPlaced = true;
     } else if (windowScaleChanged) {
-        ImGui::SetNextWindowSize(ImVec2(850.0f * windowScaleFactor, 650.0f * windowScaleFactor), ImGuiCond_Always);
+        ImGui::SetNextWindowSize(placedWindowSize, ImGuiCond_Always);
+        windowPlaced = true;
     }
 
     std::string windowTitle = "Toolscreen v" + GetToolscreenVersionString() + " by jojoe77777";
@@ -3375,6 +4406,26 @@ void RenderSettingsGUI() {
     bool windowOpen = true;
     const bool windowVisible = ImGui::Begin(windowTitle.c_str(), &windowOpen, ImGuiWindowFlags_NoCollapse);
     ImGui::PopStyleVar();
+    {
+        // Only a drag changes these without windowPlaced.
+        static ImVec2 s_lastWindowPos;
+        static ImVec2 s_lastWindowSize;
+        const ImVec2 windowPos = ImGui::GetWindowPos();
+        const ImVec2 windowSize = ImGui::GetWindowSize();
+        const bool moved = windowPos.x != s_lastWindowPos.x || windowPos.y != s_lastWindowPos.y ||
+                           windowSize.x != s_lastWindowSize.x || windowSize.y != s_lastWindowSize.y;
+        if (moved && !windowPlaced && !ImGui::IsWindowAppearing() && ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
+            const auto freeSpacePos = [](float pos, float freeSpace) {
+                return freeSpace > 0.0f ? std::clamp(pos / freeSpace, 0.0f, 1.0f) : 0.5f;
+            };
+            s_settingsWindowPlacement.valid = true;
+            s_settingsWindowPlacement.size = ImVec2(windowSize.x / windowScaleFactor, windowSize.y / windowScaleFactor);
+            s_settingsWindowPlacement.freeSpacePos = ImVec2(freeSpacePos(windowPos.x, io.DisplaySize.x - windowSize.x),
+                                                            freeSpacePos(windowPos.y, io.DisplaySize.y - windowSize.y));
+        }
+        s_lastWindowPos = windowPos;
+        s_lastWindowSize = windowSize;
+    }
     if (!windowOpen) {
         CloseSettingsGuiWindow();
     }
@@ -3476,10 +4527,9 @@ void RenderSettingsGUI() {
                     ImVec2(boxMin.x + (boxMax.x - boxMin.x - nameSize.x) * 0.5f, boxMin.y + (pillH - nameSize.y) * 0.5f),
                     IM_COL32(255, 255, 255, 255), profileDisplayName.c_str());
 
-                if (profileActivated) {
-                    openProfileManagerPopup = true;
-                    profileManagerPopupAnchor = ImVec2(pillMin.x, pillMax.y + margin);
-                }
+                RecordConfigSearchSectionInteractionRect("profiles.header_button");
+                profileManagerPopupAnchor = ImVec2(pillMin.x, pillMax.y + margin);
+                if (profileActivated) { openProfileManagerPopup = true; }
                 if (hovered) {
                     ImGui::SetTooltip("%s", tr("profiles.header_button", g_profilesConfig.activeProfile).c_str());
                 }
@@ -3636,11 +4686,17 @@ void RenderSettingsGUI() {
             static std::string s_loadedProfileName;
             static ImVec2 s_profilePopupAnchor(0.0f, 0.0f);
             static bool s_deleteConfirmationArmed = false;
+            // What waits until the user decides about the unsaved changes.
+            enum class PendingProfileAction { None, Switch, Create, Close };
+            static PendingProfileAction s_pendingProfileAction = PendingProfileAction::None;
+            static std::string s_pendingSwitchTo;
+            static const char* s_profileErrorKey = nullptr;
 
             auto loadActiveProfileEditorState = [&]() {
                 s_loadedProfileName = g_profilesConfig.activeProfile;
                 s_renameBuffer = g_profilesConfig.activeProfile;
                 s_deleteConfirmationArmed = false;
+                s_pendingProfileAction = PendingProfileAction::None;
                 for (const auto& pm : g_profilesConfig.profiles) {
                     if (pm.name == g_profilesConfig.activeProfile) {
                         s_renameColor[0] = pm.color[0];
@@ -3660,18 +4716,64 @@ void RenderSettingsGUI() {
             auto duplicateActiveProfile = [&]() {
                 std::string base = g_profilesConfig.activeProfile + " " + tr("profiles.copy_suffix");
                 std::string newName = base;
-                for (int i = 2; !DuplicateProfile(g_profilesConfig.activeProfile, newName); i++) {
-                    newName = base + " " + std::to_string(i);
-                    if (i > 99) break;
-                }
+                for (int i = 2; i <= 100 && IsProfileNameTaken(newName); i++) { newName = base + " " + std::to_string(i); }
+                s_profileErrorKey = DuplicateProfile(g_profilesConfig.activeProfile, newName) ? nullptr : "profiles.error.duplicate";
             };
 
+            auto hasPendingProfileEdits = [&]() {
+                if (s_renameBuffer != g_profilesConfig.activeProfile) { return true; }
+                for (const auto& pm : g_profilesConfig.profiles) {
+                    if (pm.name != g_profilesConfig.activeProfile) { continue; }
+                    return pm.color[0] != s_renameColor[0] || pm.color[1] != s_renameColor[1] || pm.color[2] != s_renameColor[2] ||
+                           !(pm.sections == s_editSections);
+                }
+                return false;
+            };
+
+            auto canUseEditedProfileName = [&]() {
+                return s_renameBuffer == g_profilesConfig.activeProfile ||
+                       (IsValidProfileName(s_renameBuffer) && !IsProfileNameTaken(s_renameBuffer, g_profilesConfig.activeProfile));
+            };
+
+            auto applyProfileEdits = [&]() {
+                const bool applied = UpdateProfileMetadata(g_profilesConfig.activeProfile, s_renameBuffer, s_renameColor, s_editSections);
+                s_profileErrorKey = applied ? nullptr : "profiles.error.apply";
+                if (applied) { loadActiveProfileEditorState(); }
+                return applied;
+            };
+
+            auto switchToProfile = [&](const std::string& name) {
+                const bool switched = SwitchProfile(name);
+                s_profileErrorKey = switched ? nullptr : "profiles.error.switch";
+                if (switched) { loadActiveProfileEditorState(); }
+                return switched;
+            };
+
+            auto createNewProfile = [&]() {
+                if (!CreateNewProfile(s_newProfileName)) {
+                    s_profileErrorKey = "profiles.error.create";
+                    return;
+                }
+                switchToProfile(s_newProfileName);
+                s_newProfileName.clear();
+            };
+
+            constexpr const char* kProfilePopupId = "##ProfileManagerPopup";
+            static bool s_profilePopupWasOpen = false;
             if (s_loadedProfileName != g_profilesConfig.activeProfile) { loadActiveProfileEditorState(); }
             if (openProfileManagerPopup) {
-                loadActiveProfileEditorState();
+                // Edits are only left if the popup was open until now. Other differences come from a changed profile list.
+                if (!s_profilePopupWasOpen || !hasPendingProfileEdits()) { loadActiveProfileEditorState(); }
+                s_profileErrorKey = nullptr;
                 s_profilePopupAnchor = profileManagerPopupAnchor;
-                ImGui::OpenPopup("##ProfileManagerPopup");
+                ImGui::OpenPopup(kProfilePopupId);
+            } else if (s_profilePopupWasOpen && !ImGui::IsPopupOpen(kProfilePopupId) && hasPendingProfileEdits()) {
+                // A click outside closed it. Bring it back to ask about the changes.
+                s_pendingProfileAction = PendingProfileAction::Close;
+                s_profilePopupAnchor = profileManagerPopupAnchor;
+                ImGui::OpenPopup(kProfilePopupId);
             }
+            s_profilePopupWasOpen = false;
 
             std::string switchTo;
             for (const auto& pm : g_profilesConfig.profiles) {
@@ -3683,12 +4785,57 @@ void RenderSettingsGUI() {
 
             ImGui::SetNextWindowPos(s_profilePopupAnchor, ImGuiCond_Appearing);
             ImGui::SetNextWindowSize(ImVec2(720.0f * windowScaleFactor, 488.0f * windowScaleFactor), ImGuiCond_Appearing);
-            if (ImGui::BeginPopup("##ProfileManagerPopup")) {
+            if (ImGui::BeginPopup(kProfilePopupId)) {
+                s_profilePopupWasOpen = true;
                 ImGui::TextUnformatted(tr("profiles.header_button", g_profilesConfig.activeProfile).c_str());
                 ImGui::Separator();
                 ImGui::BeginChild("##profileManagerPanel", ImVec2(0.0f, 0.0f), false);
                 ImGui::TextWrapped("%s", trc("profiles.manage_hint"));
                 ImGui::Spacing();
+
+                if (s_profileErrorKey) {
+                    ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.4f, 0.4f, 1.0f));
+                    ImGui::TextWrapped("%s", trc(s_profileErrorKey));
+                    ImGui::PopStyleColor();
+                    RecordConfigSearchSectionInteractionRect("profiles.error");
+                }
+
+                if (s_pendingProfileAction != PendingProfileAction::None && !hasPendingProfileEdits()) {
+                    s_pendingProfileAction = PendingProfileAction::None;
+                }
+                if (s_pendingProfileAction != PendingProfileAction::None) {
+                    ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.75f, 0.3f, 1.0f));
+                    ImGui::TextWrapped("%s", trc("profiles.unsaved_prompt", g_profilesConfig.activeProfile));
+                    ImGui::PopStyleColor();
+
+                    const PendingProfileAction action = s_pendingProfileAction;
+                    bool runAction = false;
+                    ImGui::BeginDisabled(!canUseEditedProfileName());
+                    if (ImGui::Button(trc("profiles.unsaved_apply"))) { runAction = applyProfileEdits(); }
+                    RecordConfigSearchSectionInteractionRect("profiles.unsaved_apply");
+                    ImGui::EndDisabled();
+                    ImGui::SameLine();
+                    if (ImGui::Button(trc("profiles.unsaved_discard"))) {
+                        loadActiveProfileEditorState();
+                        runAction = true;
+                    }
+                    RecordConfigSearchSectionInteractionRect("profiles.unsaved_discard");
+                    ImGui::SameLine();
+                    if (ImGui::Button(trc("profiles.unsaved_keep_editing"))) { s_pendingProfileAction = PendingProfileAction::None; }
+                    RecordConfigSearchSectionInteractionRect("profiles.unsaved_keep_editing");
+                    ImGui::Separator();
+
+                    if (runAction) {
+                        s_pendingProfileAction = PendingProfileAction::None;
+                        if (action == PendingProfileAction::Switch) {
+                            switchToProfile(s_pendingSwitchTo);
+                        } else if (action == PendingProfileAction::Create) {
+                            createNewProfile();
+                        } else {
+                            ImGui::CloseCurrentPopup();
+                        }
+                    }
+                }
 
                 if (ImGui::BeginTable("##profileManagerLayout", 2, ImGuiTableFlags_SizingStretchProp | ImGuiTableFlags_BordersInnerV)) {
                     ImGui::TableSetupColumn("##profileManagerListColumn", ImGuiTableColumnFlags_WidthFixed, 220.0f * scaleFactor);
@@ -3714,6 +4861,7 @@ void RenderSettingsGUI() {
 
                             ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(pm.color[0], pm.color[1], pm.color[2], 1.0f));
                             if (ImGui::Selectable(label.c_str(), selected)) { clickedProfile = pm.name; }
+                            RecordConfigSearchSectionInteractionRect(("profiles.item." + pm.name).c_str());
                             ImGui::PopStyleColor();
 
                             if (selected) { ImGui::SetItemDefaultFocus(); }
@@ -3722,8 +4870,14 @@ void RenderSettingsGUI() {
                     }
                     // Switching can replace the profile list, so it waits until the loop above is done.
                     if (!clickedProfile.empty()) {
-                        if (clickedProfile != g_profilesConfig.activeProfile) { SwitchProfile(clickedProfile); }
-                        loadActiveProfileEditorState();
+                        if (clickedProfile != g_profilesConfig.activeProfile) {
+                            if (hasPendingProfileEdits()) {
+                                s_pendingProfileAction = PendingProfileAction::Switch;
+                                s_pendingSwitchTo = clickedProfile;
+                            } else {
+                                switchToProfile(clickedProfile);
+                            }
+                        }
                     }
 
                     ImGui::Spacing();
@@ -3733,19 +4887,25 @@ void RenderSettingsGUI() {
                     ImGui::TextUnformatted(trc("label.name"));
                     ImGui::SetNextItemWidth(-FLT_MIN);
                     ImGui::InputText("##newProfileNameInline", &s_newProfileName);
+                    RecordConfigSearchSectionInteractionRect("profiles.new_name");
                     const bool newNameValid = IsValidProfileName(s_newProfileName);
-                    if (!s_newProfileName.empty() && !newNameValid) {
-                        ImGui::TextColored(ImVec4(1, 0.4f, 0.4f, 1), "%s", trc("profiles.invalid_name"));
+                    const bool newNameTaken = newNameValid && IsProfileNameTaken(s_newProfileName);
+                    if (!s_newProfileName.empty() && (!newNameValid || newNameTaken)) {
+                        ImGui::TextColored(ImVec4(1, 0.4f, 0.4f, 1), "%s",
+                                           newNameTaken ? trc("profiles.name_taken") : trc("profiles.invalid_name"));
+                        if (newNameTaken) { RecordConfigSearchSectionInteractionRect("profiles.new_name_taken"); }
                     }
-                    ImGui::BeginDisabled(!newNameValid);
+                    ImGui::BeginDisabled(!newNameValid || newNameTaken);
                     if (ImGui::Button(trc("profiles.action.new"), ImVec2(-FLT_MIN, 0.0f))) {
-                        if (CreateNewProfile(s_newProfileName)) {
-                            SwitchProfile(s_newProfileName);
-                            loadActiveProfileEditorState();
-                            s_newProfileName.clear();
+                        if (hasPendingProfileEdits()) {
+                            s_pendingProfileAction = PendingProfileAction::Create;
+                        } else {
+                            createNewProfile();
                         }
                     }
+                    RecordConfigSearchSectionInteractionRect("profiles.new_button");
                     ImGui::EndDisabled();
+                    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) { ImGui::SetTooltip("%s", trc("profiles.tooltip.new")); }
                     ImGui::EndChild();
 
                     ImGui::TableNextColumn();
@@ -3754,27 +4914,16 @@ void RenderSettingsGUI() {
                     ImGui::TextWrapped("%s", tr("profiles.header_button", g_profilesConfig.activeProfile).c_str());
                     ImGui::TextUnformatted(trc("label.name"));
                     ImGui::InputText("##renameProfileNameInline", &s_renameBuffer);
+                    RecordConfigSearchSectionInteractionRect("profiles.rename_name");
 
-                    const ProfileMetadata* activeProfile = nullptr;
-                    for (const auto& pm : g_profilesConfig.profiles) {
-                        if (pm.name == g_profilesConfig.activeProfile) {
-                            activeProfile = &pm;
-                            break;
-                        }
-                    }
+                    const bool hasEditableChanges = hasPendingProfileEdits();
+                    const bool renameValid = canUseEditedProfileName() && hasEditableChanges;
 
-                    const bool nameChanged = s_renameBuffer != g_profilesConfig.activeProfile;
-                    const bool nameValid = IsValidProfileName(s_renameBuffer);
-                    const bool colorChanged = activeProfile != nullptr &&
-                        (activeProfile->color[0] != s_renameColor[0] ||
-                         activeProfile->color[1] != s_renameColor[1] ||
-                         activeProfile->color[2] != s_renameColor[2]);
-                    const bool sectionsChanged = activeProfile != nullptr && !(activeProfile->sections == s_editSections);
-                    const bool hasEditableChanges = nameChanged || colorChanged || sectionsChanged;
-                    const bool renameValid = (nameChanged ? nameValid : true) && hasEditableChanges;
-
-                    if (nameChanged && !nameValid) {
-                        ImGui::TextColored(ImVec4(1, 0.4f, 0.4f, 1), "%s", trc("profiles.invalid_name"));
+                    if (!canUseEditedProfileName()) {
+                        const bool nameTaken = IsValidProfileName(s_renameBuffer);
+                        ImGui::TextColored(ImVec4(1, 0.4f, 0.4f, 1), "%s",
+                                           nameTaken ? trc("profiles.name_taken") : trc("profiles.invalid_name"));
+                        if (nameTaken) { RecordConfigSearchSectionInteractionRect("profiles.rename_name_taken"); }
                     }
 
                     ImGui::ColorEdit3(trc("profiles.color"), s_renameColor, ImGuiColorEditFlags_NoInputs);
@@ -3783,16 +4932,16 @@ void RenderSettingsGUI() {
                         ImGui::TableNextColumn();
                         ImGui::BeginDisabled(!renameValid);
                         if (ImGui::Button(trc("button.apply"), ImVec2(ImGui::GetContentRegionAvail().x, 0.0f))) {
-                            if (UpdateProfileMetadata(g_profilesConfig.activeProfile, s_renameBuffer, s_renameColor, s_editSections)) {
-                                loadActiveProfileEditorState();
-                            }
+                            applyProfileEdits();
                         }
+                        RecordConfigSearchSectionInteractionRect("profiles.apply");
                         ImGui::EndDisabled();
 
                         ImGui::TableNextColumn();
                         if (ImGui::Button(trc("profiles.action.duplicate"), ImVec2(ImGui::GetContentRegionAvail().x, 0.0f))) {
                             duplicateActiveProfile();
                         }
+                        if (ImGui::IsItemHovered()) { ImGui::SetTooltip("%s", trc("profiles.tooltip.duplicate")); }
 
                         ImGui::TableNextColumn();
                         ImGui::BeginDisabled(!hasEditableChanges);
@@ -3807,10 +4956,14 @@ void RenderSettingsGUI() {
                     ImGui::Spacing();
                     ImGui::SeparatorText(trc("profiles.sections"));
                     ImGui::TextWrapped("%s", trc("profiles.sections_hint"));
+                    // The empty line keeps the checkboxes in place when the text appears.
+                    ImGui::TextColored(ImVec4(1.0f, 0.75f, 0.3f, 1.0f), "%s", hasEditableChanges ? trc("profiles.unsaved_changes") : " ");
+                    if (hasEditableChanges) { RecordConfigSearchSectionInteractionRect("profiles.unsaved_changes"); }
                     if (ImGui::BeginTable("##profileSectionsInline", 2, ImGuiTableFlags_SizingStretchSame)) {
                         auto drawSectionCheckbox = [](const char* label, bool* value) {
                             ImGui::TableNextColumn();
                             ImGui::Checkbox(label, value);
+                            if (value == &s_editSections.modes) { RecordConfigSearchSectionInteractionRect("profiles.section.modes"); }
                         };
 
                         drawSectionCheckbox(trc("profiles.section.modes"), &s_editSections.modes);
@@ -3847,9 +5000,7 @@ void RenderSettingsGUI() {
                             if (ImGui::Button(trc("profiles.action.confirm_delete"), ImVec2(ImGui::GetContentRegionAvail().x, 0.0f))) {
                                 if (!switchTo.empty()) {
                                     const std::string toDelete = g_profilesConfig.activeProfile;
-                                    SwitchProfile(switchTo);
-                                    DeleteProfile(toDelete);
-                                    loadActiveProfileEditorState();
+                                    if (switchToProfile(switchTo) && !DeleteProfile(toDelete)) { s_profileErrorKey = "profiles.error.delete"; }
                                 } else {
                                     Log("DeleteProfile: no fallback profile found");
                                 }
@@ -3892,6 +5043,14 @@ void RenderSettingsGUI() {
             ImGui::Separator();
         }
 
+        if (g_configSaveFailed.load(std::memory_order_acquire)) {
+            ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.75f, 0.3f, 1.0f));
+            ImGui::TextWrapped("%s", trc("config.save_failed"));
+            ImGui::PopStyleColor();
+            RecordConfigSearchSectionInteractionRect("config.save_failed");
+            ImGui::Separator();
+        }
+
         bool wantImageDrag = false;
         bool wantWindowOverlayDrag = false;
         bool wantBrowserOverlayDrag = false;
@@ -3903,7 +5062,8 @@ void RenderSettingsGUI() {
 
             SyncDerivedThemeColors();
 
-            if (!g_scrollToMirrorName.empty() || !g_scrollToMirrorGroupName.empty() || !g_scrollToImageName.empty() || !g_scrollToWindowOverlayName.empty()) {
+            if (!g_scrollToMirrorName.empty() || !g_scrollToMirrorGroupName.empty() || !g_scrollToImageName.empty() || !g_scrollToWindowOverlayName.empty() ||
+                !g_scrollToBrowserOverlayName.empty()) {
                 if (g_config.basicModeEnabled) { g_config.basicModeEnabled = false; g_configIsDirty = true; }
                 // A search could be hiding the tab.
                 s_configGuiSearchState.query.clear();
@@ -3913,6 +5073,8 @@ void RenderSettingsGUI() {
                     s_forcedSettingsNestedTabLabel = GetConfigNestedTabLabel(ConfigNestedTabId::Mirrors);
                 } else if (!g_scrollToImageName.empty()) {
                     s_forcedSettingsNestedTabLabel = GetConfigNestedTabLabel(ConfigNestedTabId::Images);
+                } else if (!g_scrollToBrowserOverlayName.empty()) {
+                    s_forcedSettingsNestedTabLabel = GetConfigNestedTabLabel(ConfigNestedTabId::BrowserOverlays);
                 } else {
                     s_forcedSettingsNestedTabLabel = GetConfigNestedTabLabel(ConfigNestedTabId::WindowOverlays);
                 }
@@ -3920,7 +5082,18 @@ void RenderSettingsGUI() {
 
             if (!HasVisibleConfigTopTabs(g_config.basicModeEnabled)) {
                 ImGui::Spacing();
-                ImGui::TextDisabled("%s", trc("config.search_no_results"));
+                if (g_config.basicModeEnabled && HasVisibleConfigTopTabs(false)) {
+                    ImGui::AlignTextToFramePadding();
+                    ImGui::TextUnformatted(trc("config.search_found_in_advanced"));
+                    ImGui::SameLine();
+                    if (ImGui::Button(trc("config.search_open_advanced"))) {
+                        g_config.basicModeEnabled = false;
+                        g_configIsDirty = true;
+                    }
+                    RecordConfigSearchSectionInteractionRect("config.search_open_advanced");
+                } else {
+                    ImGui::TextDisabled("%s", trc("config.search_no_results"));
+                }
             }
 
             if (g_config.basicModeEnabled && HasVisibleConfigTopTabs(true)) {
@@ -3975,6 +5148,7 @@ void RenderSettingsGUI() {
                     ImGui::EndTabBar();
                 }
             }
+            UpdateSearchSectionFallback();
         }
 
         if (g_overlayEditorMode.load(std::memory_order_relaxed)) {

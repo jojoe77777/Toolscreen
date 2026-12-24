@@ -1,7 +1,8 @@
 if (BeginSelectableSettingsNestedTabItem(trc("tabs.window_overlays"))) {
     g_currentlyEditingMirror = "";
 
-    std::string scrollToWindowOverlayThisFrame;
+    static std::string newWindowOverlayToOpen;
+    std::string scrollToWindowOverlayThisFrame = std::exchange(newWindowOverlayToOpen, {});
     if (!g_scrollToWindowOverlayName.empty()) {
         g_selectedWindowOverlayName = g_scrollToWindowOverlayName;
         scrollToWindowOverlayThisFrame = g_scrollToWindowOverlayName;
@@ -9,9 +10,13 @@ if (BeginSelectableSettingsNestedTabItem(trc("tabs.window_overlays"))) {
     }
 
     SliderCtrlClickTip();
-    const std::string g_currentModeId = GetPublishedCurrentModeId();
+    RenderOverlaysHiddenWarning(g_windowOverlaysVisible);
+    RenderOverlayDragHint();
+    ImGui::Separator();
 
+    static std::unordered_map<std::string, WindowOverlayStatus> s_windowOverlayStatuses;
     int windowOverlay_to_remove = -1;
+    int windowOverlayToDuplicate = -1;
     for (size_t i = 0; i < g_config.windowOverlays.size(); ++i) {
         auto& overlay = g_config.windowOverlays[i];
         ImGui::PushID((int)i);
@@ -25,6 +30,7 @@ if (BeginSelectableSettingsNestedTabItem(trc("tabs.window_overlays"))) {
         std::string overlay_popup_id = (tr("window.overlays_delete") + "##" + std::to_string(i));
         if (ImGui::BeginPopupModal(overlay_popup_id.c_str(), NULL, ImGuiWindowFlags_AlwaysAutoResize)) {
             ImGui::TextWrapped("%s", trc("window.tooltip_delete", overlay.name));
+            RenderOverlayDeleteDetails(ModeSourceType::WindowOverlay, overlay.name);
             ImGui::Separator();
             if (ImGui::Button(trc("button.ok"), ImVec2(120, 0))) {
                 windowOverlay_to_remove = (int)i;
@@ -39,44 +45,29 @@ if (BeginSelectableSettingsNestedTabItem(trc("tabs.window_overlays"))) {
 
         ImGui::SameLine();
 
-        std::string oldOverlayName = overlay.name;
-
         const bool isScrollTarget = (!scrollToWindowOverlayThisFrame.empty() && overlay.name == scrollToWindowOverlayThisFrame);
         if (isScrollTarget) { ImGui::SetNextItemOpen(true, ImGuiCond_Always); }
         bool node_open = ImGui::TreeNodeEx("##overlay_node", ImGuiTreeNodeFlags_SpanAvailWidth, "%s", overlay.name.c_str());
         if (isScrollTarget) { ImGui::SetScrollHereY(0.2f); }
+        RenderOverlayUnusedNote(ModeSourceType::WindowOverlay, overlay.name);
+
+        // Collapsing the section hides the name field before it can report the end of the edit.
+        if (!node_open && s_overlayNameEdits[(int)ModeSourceType::WindowOverlay].index == (int)i) {
+            FinishOverlayNameEdit(ModeSourceType::WindowOverlay);
+        }
 
         if (node_open) {
-
-            bool hasDuplicate = HasDuplicateWindowOverlayName(overlay.name, i);
+            std::string overlayName = GetOverlayNameEditText(ModeSourceType::WindowOverlay, (int)i, overlay.name);
+            bool hasDuplicate = HasDuplicateWindowOverlayName(overlayName, i);
             if (hasDuplicate) {
                 ImGui::PushStyleColor(ImGuiCol_FrameBg, ImVec4(0.6f, 0.2f, 0.2f, 1.0f));
                 ImGui::PushStyleColor(ImGuiCol_FrameBgHovered, ImVec4(0.7f, 0.3f, 0.3f, 1.0f));
                 ImGui::PushStyleColor(ImGuiCol_FrameBgActive, ImVec4(0.8f, 0.3f, 0.3f, 1.0f));
             }
 
-            if (ImGui::InputText(trc("window.overlays_name"), &overlay.name)) {
-                if (!HasDuplicateWindowOverlayName(overlay.name, i)) {
-                    g_configIsDirty = true;
-                    if (oldOverlayName != overlay.name) {
-                        for (auto& mode : g_config.modes) {
-                            RenameModeSource(mode, ModeSourceType::WindowOverlay, oldOverlayName, overlay.name);
-                        }
-                        // Render and capture look overlays up by name; re-key the cache entry so it stays visible.
-                        {
-                            std::lock_guard<std::mutex> cacheLock(g_windowOverlayCacheMutex);
-                            auto it = g_windowOverlayCache.find(oldOverlayName);
-                            if (it != g_windowOverlayCache.end() && g_windowOverlayCache.find(overlay.name) == g_windowOverlayCache.end()) {
-                                auto node = g_windowOverlayCache.extract(it);
-                                node.key() = overlay.name;
-                                g_windowOverlayCache.insert(std::move(node));
-                            }
-                        }
-                    }
-                } else {
-                    overlay.name = oldOverlayName;
-                }
-            }
+            ImGui::InputText(trc("window.overlays_name"), &overlayName);
+            RecordConfigSearchSectionInteractionRect("window_overlay.name");
+            UpdateOverlayNameEdit(ModeSourceType::WindowOverlay, (int)i, overlay.name, overlayName);
 
             if (hasDuplicate) { ImGui::PopStyleColor(3); }
 
@@ -84,6 +75,10 @@ if (BeginSelectableSettingsNestedTabItem(trc("tabs.window_overlays"))) {
                 ImGui::SameLine();
                 ImGui::TextColored(ImVec4(1.0f, 0.3f, 0.3f, 1.0f), trc("images.name_duplicate"));
             }
+
+            if (ImGui::Button(trc("button.duplicate"))) { windowOverlayToDuplicate = (int)i; }
+            RecordConfigSearchSectionInteractionRect("window_overlay.duplicate");
+            RenderOverlayModesEditor(ModeSourceType::WindowOverlay, overlay.name);
 
             // Dropdown for selecting from currently open windows
             ImGui::Separator();
@@ -138,6 +133,47 @@ if (BeginSelectableSettingsNestedTabItem(trc("tabs.window_overlays"))) {
                 ImGui::EndCombo();
             }
             ImGui::PopID();
+
+            const bool hasWindow = !overlay.windowTitle.empty() || !overlay.windowClass.empty() || !overlay.executableName.empty();
+            // Nothing is captured or looked up regularly while the overlays are hidden.
+            if (hasWindow && g_windowOverlaysVisible.load(std::memory_order_acquire)) {
+                WindowOverlayStatus& status = s_windowOverlayStatuses[overlay.name];
+                TryGetWindowOverlayStatus(overlay, status); // keeps the last status while the cache is busy
+                const char* statusText = nullptr;
+                ImVec4 statusColor(1.0f, 0.45f, 0.45f, 1.0f);
+                switch (status) {
+                case WindowOverlayStatus::Unknown:
+                    break;
+                case WindowOverlayStatus::Searching:
+                    statusColor = ImVec4(1.0f, 0.8f, 0.35f, 1.0f);
+                    statusText = trc("window.status_searching");
+                    break;
+                case WindowOverlayStatus::Capturing:
+                    statusColor = ImVec4(0.35f, 0.85f, 0.35f, 1.0f);
+                    statusText = trc("window.status_capturing");
+                    break;
+                case WindowOverlayStatus::NotShown:
+                    statusColor = ImVec4(1.0f, 0.8f, 0.35f, 1.0f);
+                    statusText = trc("window.status_not_shown");
+                    break;
+                case WindowOverlayStatus::NotResponding:
+                    statusText = trc("window.status_not_responding");
+                    break;
+                case WindowOverlayStatus::TooLarge:
+                    statusText = trc("window.status_too_large");
+                    break;
+                case WindowOverlayStatus::Failed:
+                    statusText = trc("window.status_failed");
+                    break;
+                }
+                if (statusText) {
+                    ImGui::TextDisabled("%s", trc("label.status"));
+                    ImGui::SameLine();
+                    ImGui::PushStyleColor(ImGuiCol_Text, statusColor);
+                    ImGui::TextWrapped("%s", statusText);
+                    ImGui::PopStyleColor();
+                }
+            }
 
             ImGui::Text(trc("window.overlays_match_priority"));
             ImGui::SameLine();
@@ -332,7 +368,7 @@ if (BeginSelectableSettingsNestedTabItem(trc("tabs.window_overlays"))) {
                 ImGui::PushID(static_cast<int>(k));
                 auto& ck = overlay.colorKeys[k];
 
-                ImGui::Text("Key %zu:", k + 1);
+                ImGui::Text(trc("images.key_format"), k + 1);
                 ImGui::SameLine();
                 ImGui::PushItemWidth(150.0f);
                 if (ImGui::ColorEdit3("##color", &ck.color.r, ImGuiColorEditFlags_NoLabel)) g_configIsDirty = true;
@@ -404,6 +440,15 @@ if (BeginSelectableSettingsNestedTabItem(trc("tabs.window_overlays"))) {
         ImGui::PopID();
     }
 
+    if (windowOverlayToDuplicate >= 0) {
+        WindowOverlayConfig copy = g_config.windowOverlays[windowOverlayToDuplicate];
+        copy.name = MakeCopyItemName(copy.name, g_config.windowOverlays.size(), &HasDuplicateWindowOverlayName);
+        AddOverlayToCurrentMode(ModeSourceType::WindowOverlay, copy.name);
+        newWindowOverlayToOpen = copy.name;
+        g_config.windowOverlays.push_back(std::move(copy));
+        g_configIsDirty = true;
+    }
+
     if (windowOverlay_to_remove >= 0) {
         std::string deletedOverlayName = g_config.windowOverlays[windowOverlay_to_remove].name;
         RemoveWindowOverlayFromCache(deletedOverlayName);
@@ -420,15 +465,7 @@ if (BeginSelectableSettingsNestedTabItem(trc("tabs.window_overlays"))) {
         newOverlay.relativeTo = "centerViewport";
         g_config.windowOverlays.push_back(newOverlay);
         g_configIsDirty = true;
-
-        if (!g_currentModeId.empty()) {
-            for (auto& mode : g_config.modes) {
-                if (mode.id == g_currentModeId) {
-                    AddModeSource(mode, ModeSourceType::WindowOverlay, newOverlay.name);
-                    break;
-                }
-            }
-        }
+        AddOverlayToCurrentMode(ModeSourceType::WindowOverlay, newOverlay.name);
     }
 
     ImGui::SameLine();

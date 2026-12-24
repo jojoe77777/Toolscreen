@@ -6432,6 +6432,7 @@ void DrawImGuiContent(const VulkanRenderer::FinalBlitContext& context, SampledIm
             RenderMirrorGroupSelectionInfoPanel();
             RenderWindowOverlaySelectionInfoPanel();
             RenderImageSelectionInfoPanel();
+            RenderBrowserOverlaySelectionInfoPanel();
             ImGuiInputQueue_PublishCaptureState();
         }
         if (!g_obsCompositionPass) DrawStartupIndicator(context);

@@ -703,6 +703,8 @@ struct KeyRebind {
     DWORD shiftLayerOutputVK = 0;
     DWORD shiftLayerOutputUnicode = 0;
     bool shiftLayerOutputShifted = false;
+
+    bool operator==(const KeyRebind&) const = default;
 };
 struct KeyRebindsConfig {
     bool enabled = false;
@@ -716,6 +718,10 @@ struct KeyRebindsConfig {
     bool allowSystemAltF4 = ConfigDefaults::KEY_REBINDS_ALLOW_SYSTEM_ALT_F4;
     bool suppressCapsLockToggle = ConfigDefaults::KEY_REBINDS_SUPPRESS_CAPS_LOCK_TOGGLE;
     std::vector<DWORD> toggleHotkey = {};
+    // How the Keyboard Layout window is drawn. None of it changes what a key does.
+    float layoutScale = 1.35f;
+    int layoutPhysicalKeys = 0; // 0 = Auto, 1 = ANSI, 2 = ISO
+    int layoutKeyLabels = 0;    // 0 = System, 1 = QWERTY
     std::vector<DWORD> layoutExtraKeys;
     std::vector<KeyRebind> rebinds;
 };
@@ -1164,9 +1170,11 @@ struct ProfilesConfig {
 extern ProfilesConfig g_profilesConfig;
 
 bool IsValidProfileName(const std::string& name);
+// Ignores case, like the file system. exceptName is the profile that is being renamed. GUI thread only.
+bool IsProfileNameTaken(const std::string& name, const std::string& exceptName = std::string());
 void SaveProfile(const std::string& name);
 bool LoadProfile(const std::string& name);
-void SwitchProfile(const std::string& newProfileName);
+bool SwitchProfile(const std::string& newProfileName);
 void ApplyProfileFields(const Config& src, Config& dst);
 void ApplyProfileFields(const Config& src, Config& dst, const ProfileSectionSelection& sections);
 bool LoadProfilesConfig();
@@ -1177,7 +1185,7 @@ void SaveProfilesConfig();
 bool EnsureProfilesConfigReady();
 bool CreateNewProfile(const std::string& name);
 bool DuplicateProfile(const std::string& srcName, const std::string& dstName);
-void DeleteProfile(const std::string& name);
+bool DeleteProfile(const std::string& name);
 bool RenameProfile(const std::string& oldName, const std::string& newName);
 bool UpdateProfileMetadata(const std::string& currentName, const std::string& newName, const float color[3],
                            const ProfileSectionSelection& sections);
@@ -1307,6 +1315,9 @@ extern int g_selectedWindowOverlayScreenX, g_selectedWindowOverlayScreenY;
 extern int g_selectedWindowOverlayScreenW, g_selectedWindowOverlayScreenH;
 extern std::string g_scrollToWindowOverlayName;
 extern bool g_windowOverlayCropMode;
+extern std::string g_selectedBrowserOverlayName;
+extern std::string g_scrollToBrowserOverlayName;
+extern bool g_browserOverlayCropMode;
 extern std::string g_selectedImageName;
 extern int g_selectedImageScreenX, g_selectedImageScreenY;
 extern int g_selectedImageScreenW, g_selectedImageScreenH;
@@ -1350,7 +1361,6 @@ void OnSensitivityHotkeyRemoved(int index);
 extern ModeTransitionAnimation g_modeTransition;
 extern std::mutex g_modeTransitionMutex;
 extern std::atomic<bool> g_skipViewportAnimation;
-extern std::atomic<int> g_wmMouseMoveCount;
 
 struct ViewportTransitionGeometry {
     bool active = false;
@@ -1466,6 +1476,8 @@ void RenderImGuiWithStateProtection(bool useFullProtection);
 void SyncImGuiDisplayMetrics(HWND hwnd);
 float ComputeGuiScaleFactorFromCachedWindowSize();
 void ConfigureImGuiFontsAndStyleForCurrentContext(float scaleFactor);
+// Set while the last save of config.toml or the active profile failed.
+extern std::atomic<bool> g_configSaveFailed;
 void SaveConfig();
 void SaveConfigImmediate();
 // For settings changed by a hotkey. ProcessDeferredConfigSave saves them once the last change is a moment ago and the

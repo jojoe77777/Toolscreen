@@ -483,6 +483,7 @@ bool CheckHotkeyMatch(const std::vector<DWORD>& keys, WPARAM wParam, const std::
                       bool hasIncomingKeyState = false, bool incomingIsKeyDown = false, bool skipExclusionChecks = false,
                       bool isReleaseHotkey = false);
 
+// Translated description of the hotkey that already uses these keys, or an empty string. excludeLabel is one of the fixed names in here.
 std::string FindHotkeyConflict(const std::vector<DWORD>& newKeys, const std::string& excludeLabel);
 
 

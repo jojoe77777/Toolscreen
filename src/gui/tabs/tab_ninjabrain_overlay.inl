@@ -63,6 +63,8 @@ if (BeginSelectableSettingsNestedTabItem(trc("ninjabrain.title"))) {
         }
 
         if (nb.enabled) {
+        RenderOverlaysHiddenWarning(g_ninjabrainOverlayVisible);
+        RenderOverlayDragHint();
         ImGui::Spacing();
 
         const NinjabrainApiStatus apiStatus = GetNinjabrainClientStatus();
@@ -113,6 +115,30 @@ if (BeginSelectableSettingsNestedTabItem(trc("ninjabrain.title"))) {
             ImGui::SameLine();
             ImGui::TextWrapped("%s", trc("ninjabrain.enable_api_hint"));
         }
+        {
+            const char* hiddenReason = nullptr;
+            switch (GetNinjabrainOverlayHiddenReason(GetPublishedCurrentModeId())) {
+            case NinjabrainOverlayHiddenReason::OnlyOnObs:
+                hiddenReason = trc("ninjabrain.hidden_only_on_obs");
+                break;
+            case NinjabrainOverlayHiddenReason::ModeNotAllowed:
+                hiddenReason = trc("ninjabrain.hidden_mode");
+                break;
+            case NinjabrainOverlayHiddenReason::Stale:
+                hiddenReason = trc("ninjabrain.hidden_stale");
+                break;
+            case NinjabrainOverlayHiddenReason::NoResult:
+                hiddenReason = trc("ninjabrain.hidden_no_result");
+                break;
+            default: // the hotkey has its own warning above
+                break;
+            }
+            if (hiddenReason) {
+                ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.6f, 0.2f, 1.0f));
+                ImGui::TextWrapped("%s", trc("ninjabrain.not_visible_now", hiddenReason));
+                ImGui::PopStyleColor();
+            }
+        }
         ImGui::Spacing();
 
         {
@@ -124,23 +150,32 @@ if (BeginSelectableSettingsNestedTabItem(trc("ninjabrain.title"))) {
                 }
                 if (preview.size() > 40) preview = preview.substr(0, 37) + "...";
             }
-            bool modesNodeOpen = ImGui::TreeNodeEx("##nbModesNode", ImGuiTreeNodeFlags_SpanAvailWidth, "Show in modes: %s", preview.c_str());
+            bool modesNodeOpen = ImGui::TreeNodeEx("##nbModesNode", ImGuiTreeNodeFlags_SpanAvailWidth, "%s",
+                                                   trc("ninjabrain.show_in_modes", preview));
             RecordConfigSearchSectionInteractionRect("ninjabrain.allowed_modes");
             if (modesNodeOpen) {
+                const auto allowEveryMode = [&]() {
+                    for (const auto& mode : g_config.modes) { nb.allowedModes.push_back(mode.id); }
+                };
                 bool allModes = nb.allowedModes.empty();
                 if (ImGui::Checkbox((std::string(trc("ninjabrain.all_modes")) + "##nbAllModes").c_str(), &allModes)) {
                     nb.allowedModes.clear(); changed = true;
+                    if (!allModes) { allowEveryMode(); }
                 }
+                RecordConfigSearchSectionInteractionRect("ninjabrain.all_modes");
                 ImGui::Separator();
                 for (auto& mode : g_config.modes) {
-                    bool inList = false;
+                    const bool everyMode = nb.allowedModes.empty(); // an empty list allows all of them
+                    bool inList = everyMode;
                     for (auto& m : nb.allowedModes) if (m == mode.id) { inList = true; break; }
                     std::string cbLabel = mode.id + "##nbMode_" + mode.id;
                     if (ImGui::Checkbox(cbLabel.c_str(), &inList)) {
+                        if (everyMode) { allowEveryMode(); }
                         if (inList) nb.allowedModes.push_back(mode.id);
                         else        nb.allowedModes.erase(std::remove(nb.allowedModes.begin(), nb.allowedModes.end(), mode.id), nb.allowedModes.end());
                         changed = true;
                     }
+                    RecordConfigSearchSectionInteractionRect(("ninjabrain.allowed_mode." + mode.id).c_str());
                 }
                 // Deleted modes stay in the list, because an emptied list would show the overlay everywhere. Let the user untick them.
                 const std::vector<std::string> listedModes = nb.allowedModes;
@@ -237,6 +272,9 @@ if (BeginSelectableSettingsNestedTabItem(trc("ninjabrain.title"))) {
             ImGui::SetTooltip("%s", trc("ninjabrain.tooltip_only_on_obs"));
         if (ImGui::Checkbox((std::string(trc("ninjabrain.hide_if_stale")) + "##nb").c_str(), &nb.hideIfStale)) {
             changed = true;
+        }
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip("%s", trc("ninjabrain.tooltip_hide_if_stale"));
         }
         if (nb.hideIfStale) {
             ImGui::Text("%s", trc("ninjabrain.hide_if_stale_delay"));
@@ -454,10 +492,10 @@ if (BeginSelectableSettingsNestedTabItem(trc("ninjabrain.title"))) {
                     ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_SizingFixedFit))
                 {
                     ImGui::TableSetupColumn("#",      ImGuiTableColumnFlags_WidthFixed,   22.f);
-                    ImGui::TableSetupColumn("Show",   ImGuiTableColumnFlags_WidthFixed,   44.f);
-                    ImGui::TableSetupColumn("Header", ImGuiTableColumnFlags_WidthFixed, 148.f);
+                    ImGui::TableSetupColumn(trc("ninjabrain.column_show"),   ImGuiTableColumnFlags_WidthFixed,   44.f);
+                    ImGui::TableSetupColumn(trc("ninjabrain.column_header"), ImGuiTableColumnFlags_WidthFixed, 148.f);
                     ImGui::TableSetupColumn(trc("label.width"), ImGuiTableColumnFlags_WidthFixed, 112.f);
-                    ImGui::TableSetupColumn("Order",  ImGuiTableColumnFlags_WidthFixed,  128.f);
+                    ImGui::TableSetupColumn(trc("ninjabrain.column_order"), ImGuiTableColumnFlags_WidthFixed,  128.f);
                     ImGui::TableHeadersRow();
 
                     int moveFrom = -1, moveTo = -1;
@@ -479,6 +517,7 @@ if (BeginSelectableSettingsNestedTabItem(trc("ninjabrain.title"))) {
                         if (ImGui::InputText("##hdr", buf, sizeof(buf))) { col.header = buf; changed = true; }
 
                         ImGui::TableSetColumnIndex(3);
+                        ImGui::BeginGroup();
                         ImGui::BeginDisabled(!nb.staticColumnWidths);
                         int staticWidth = col.staticWidth;
                         if (Spinner("##width", &staticWidth, 1, 0, 2000, 40.0f, 1.0f)) {
@@ -486,14 +525,18 @@ if (BeginSelectableSettingsNestedTabItem(trc("ninjabrain.title"))) {
                             changed = true;
                         }
                         ImGui::EndDisabled();
+                        ImGui::EndGroup();
+                        if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+                            ImGui::SetTooltip("%s", trc("ninjabrain.tooltip_column_width"));
+                        }
 
                         ImGui::TableSetColumnIndex(4);
                         if (ci == 0) ImGui::BeginDisabled();
-                        if (ImGui::Button("Up##col", ImVec2(kNinjabrainMoveButtonWidth, 0.0f))) { moveFrom = ci; moveTo = ci - 1; changed = true; }
+                        if (ImGui::Button((tr("ninjabrain.column_up") + "##colUp").c_str(), ImVec2(kNinjabrainMoveButtonWidth, 0.0f))) { moveFrom = ci; moveTo = ci - 1; changed = true; }
                         if (ci == 0) ImGui::EndDisabled();
                         ImGui::SameLine(0.0f, 4.0f);
                         if (ci == (int)nb.columns.size() - 1) ImGui::BeginDisabled();
-                        if (ImGui::Button("Down##col", ImVec2(kNinjabrainMoveButtonWidth, 0.0f))) { moveFrom = ci; moveTo = ci + 1; changed = true; }
+                        if (ImGui::Button((tr("ninjabrain.column_down") + "##colDown").c_str(), ImVec2(kNinjabrainMoveButtonWidth, 0.0f))) { moveFrom = ci; moveTo = ci + 1; changed = true; }
                         if (ci == (int)nb.columns.size() - 1) ImGui::EndDisabled();
 
                         ImGui::PopID();

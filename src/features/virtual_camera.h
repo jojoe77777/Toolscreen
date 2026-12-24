@@ -74,6 +74,7 @@ bool GetPreferredVirtualCameraResolution(uint32_t& outWidth, uint32_t& outHeight
 
 void RequestVirtualCameraRecoveryFrames();
 
+// Why the camera is not running, in the language of the settings. Empty if nothing went wrong.
 std::string GetVirtualCameraError();
 
 extern std::atomic<bool> g_virtualCameraActive;

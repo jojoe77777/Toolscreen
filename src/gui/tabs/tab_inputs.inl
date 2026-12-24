@@ -415,18 +415,25 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
 
                             ImGui::Text(trc("cursor_trail.sprite_path"));
                             ImGui::SetNextItemWidth(sliderW);
-                            if (RenderMaskedPathInput("##cursor_trail_sprite_path", trail.spritePath)) { g_configIsDirty = true; }
+                            if (RenderMaskedPathInput("##cursor_trail_sprite_path", trail.spritePath)) {
+                                ClearImageError("cursor_trail_sprite");
+                                g_configIsDirty = true;
+                            }
                             ImGui::SameLine();
                             if (ImGui::Button((tr("button.browse") + "##cursor_trail_browse").c_str())) {
                                 ImagePickerResult result = OpenImagePickerAndValidate(
                                     g_minecraftHwnd.load(), g_toolscreenPath, g_toolscreenPath);
                                 if (result.completed && result.success) {
                                     trail.spritePath = result.path;
+                                    ClearImageError("cursor_trail_sprite");
                                     g_configIsDirty = true;
+                                } else if (result.completed && !result.error.empty()) {
+                                    SetImageError("cursor_trail_sprite", result.error);
                                 }
                             }
                             ImGui::SameLine();
                             if (ImGui::Button((tr("button.clear") + "##cursor_trail_clear").c_str())) {
+                                ClearImageError("cursor_trail_sprite");
                                 if (!trail.spritePath.empty()) {
                                     trail.spritePath.clear();
                                     g_configIsDirty = true;
@@ -445,6 +452,9 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                             }
                             if (!s_lastValidationError.empty()) {
                                 ImGui::TextColored(ImVec4(1.0f, 0.3f, 0.3f, 1.0f), "%s", s_lastValidationError.c_str());
+                            }
+                            if (const std::string pickerError = GetImageError("cursor_trail_sprite"); !pickerError.empty()) {
+                                ImGui::TextColored(ImVec4(1.0f, 0.3f, 0.3f, 1.0f), "%s", pickerError.c_str());
                             }
                         }
                     }
@@ -476,8 +486,20 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                     trc("inputs.rebind_indicator"),
                     trc("inputs.indicator_position"),
                     trc("inputs.rebind_toggle_hotkey"),
+                    trc("inputs.rebinds"),
+                    trc("inputs.open_keyboard_layout"),
+                    trc("inputs.custom_unicode"),
+                    trc("inputs.disable_key"),
+                    trc("inputs.uppercase_label"),
                     "key rebinding",
                     "rebind",
+                    "keybind",
+                    "typing",
+                    "keyboard layout",
+                    "unicode",
+                    "swap keys",
+                    "disable key",
+                    "caps lock",
                     "toggle hotkey"
                 });
 
@@ -646,6 +668,7 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                 RecordConfigSearchSectionInteractionRect("inputs.indicator_position");
 
                 auto indicatorImageField = [&](const char* label, std::string& path, const char* browseId, const char* resetId) {
+                    const std::string errorKey = std::string("rebind_indicator") + browseId;
                     std::string displayName = path.empty() ? tr("label.default") : FileNameForDisplay(path);
                     float btnW = ImGui::CalcTextSize(displayName.c_str()).x + ImGui::GetStyle().FramePadding.x * 2.0f;
                     btnW = (std::max)(btnW, 80.0f);
@@ -653,9 +676,16 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                     if (ImGui::Button((displayName + browseId).c_str(), ImVec2(btnW, 0))) {
                         ImagePickerResult result = OpenImagePickerAndValidate(g_minecraftHwnd.load(), g_toolscreenPath, g_toolscreenPath);
                         if (result.completed && result.success) {
-                            path = result.path;
-                            g_configIsDirty = true;
-                            InvalidateRebindIndicatorTexture();
+                            if (DetectVisualMediaKindFromPath(result.path) == VisualMediaKind::VideoMpeg1) {
+                                SetImageError(errorKey, trc("inputs.indicator_error.video_unsupported"));
+                            } else {
+                                path = result.path;
+                                ClearImageError(errorKey);
+                                g_configIsDirty = true;
+                                InvalidateRebindIndicatorTexture();
+                            }
+                        } else if (result.completed && !result.error.empty()) {
+                            SetImageError(errorKey, result.error);
                         }
                     }
                     ImGui::PopStyleVar();
@@ -669,9 +699,13 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                         ImGui::SameLine();
                         if (ImGui::SmallButton(resetId)) {
                             path.clear();
+                            ClearImageError(errorKey);
                             g_configIsDirty = true;
                             InvalidateRebindIndicatorTexture();
                         }
+                    }
+                    if (const std::string pickerError = GetImageError(errorKey); !pickerError.empty()) {
+                        ImGui::TextColored(ImVec4(1.0f, 0.3f, 0.3f, 1.0f), "%s", pickerError.c_str());
                     }
                 };
 
@@ -702,7 +736,7 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
             ImGui::SameLine();
             HelpMarker(trc("inputs.tooltip.rebind_toggle_hotkey"));
 
-            if (g_config.keyRebinds.enabled) {
+            {
                 ImGui::Separator();
                 ImGui::Spacing();
 
@@ -762,6 +796,20 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                 static int s_layoutBindIndex = -1;
                 static uint64_t s_layoutBindLastSeq = 0;
                 static int s_layoutAddedRebindIndex = -1; // Added by starting the current edit, so cancelling removes it.
+                static LayoutBindTarget s_layoutRejectedBindTarget = LayoutBindTarget::None; // The last key pressed for it cannot type.
+
+                enum class LayoutKeyMode {
+                    Full,
+                    Split,
+                    Disabled,
+                };
+                struct LayoutKeyModeSnapshot {
+                    std::vector<KeyRebind> rebinds;
+                    int index = -1;
+                };
+                // What each mode looked like before the open menu switched away from it.
+                static std::array<std::optional<LayoutKeyModeSnapshot>, 3> s_layoutKeyModeSnapshots;
+                static std::vector<KeyRebind> s_layoutRebindsAfterModeSwitch;
 
                 enum class LayoutUnicodeEditTarget {
                     None,
@@ -771,6 +819,7 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
 
                 static int s_layoutUnicodeEditIndex = -1;
                 static std::string s_layoutUnicodeEditText;
+                static bool s_layoutUnicodeEditInvalid = false;
                 static LayoutUnicodeEditTarget s_layoutUnicodeEditTarget = LayoutUnicodeEditTarget::None;
 
                 static std::vector<std::string> s_rebindUnicodeTextEdit;
@@ -886,14 +935,13 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                     }
                 };
 
-                constexpr float kDefaultKeyboardLayoutScale = 1.35f;
+                const float kDefaultKeyboardLayoutScale = KeyRebindsConfig{}.layoutScale;
                 constexpr int kKeyboardLayoutCursorStateViewAny = 0;
                 constexpr int kKeyboardLayoutCursorStateViewCursorFree = 1;
                 constexpr int kKeyboardLayoutCursorStateViewCursorGrabbed = 2;
                 static bool s_keyboardLayoutOpen = false;
-                static float s_keyboardLayoutScale = kDefaultKeyboardLayoutScale;
-                static int s_physicalLayout = 0;
-                static int s_keyLabelLayout = 0;
+                static float s_keyboardLayoutScale = kDefaultKeyboardLayoutScale; // The saved scale, made smaller if it does not fit.
+                static float s_keyboardLayoutSavedScale = kDefaultKeyboardLayoutScale;
                 static int s_keyboardLayoutCursorStateView = kKeyboardLayoutCursorStateViewAny;
                 static bool s_layoutAddCustomKeyPending = false;
                 static uint64_t s_layoutAddCustomKeyLastSeq = 0;
@@ -1222,6 +1270,11 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                     const bool keyboardLayoutGuiScaleChanged = s_lastKeyboardLayoutGuiScaleFactor < 0.0f ||
                                                                fabsf(keyboardLayoutGuiScaleFactor - s_lastKeyboardLayoutGuiScaleFactor) > 0.001f;
                     bool keyboardLayoutScaleChanged = false;
+                    if (g_config.keyRebinds.layoutScale != s_keyboardLayoutSavedScale) {
+                        s_keyboardLayoutSavedScale = g_config.keyRebinds.layoutScale;
+                        s_keyboardLayoutScale = std::clamp(s_keyboardLayoutSavedScale, 0.6f, 3.0f);
+                        keyboardLayoutScaleChanged = true;
+                    }
                     const bool escapePressedThisFrame = ImGui::IsKeyPressed(ImGuiKey_Escape);
                     bool layoutEscapeConsumedThisFrame = false;
 
@@ -1241,12 +1294,20 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                     }
 
                     {
+                        if (!g_config.keyRebinds.enabled) {
+                            ImGui::TextColored(ImVec4(1.0f, 0.6f, 0.2f, 1.0f), "%s", trc("inputs.rebinds_not_active"));
+                            RecordConfigSearchSectionInteractionRect("inputs.keyboard_layout.not_active");
+                        }
+
                         float scalePct = s_keyboardLayoutScale * 100.0f;
                         ImGui::TextUnformatted(trc("inputs.keyboard_layout_scale"));
                         ImGui::SameLine();
                         ImGui::SetNextItemWidth(220.0f);
                         if (ImGui::SliderFloat("##keyboardLayoutScalePct", &scalePct, 60.0f, 300.0f, "%.0f%%", ImGuiSliderFlags_AlwaysClamp)) {
                             s_keyboardLayoutScale = scalePct / 100.0f;
+                            s_keyboardLayoutSavedScale = s_keyboardLayoutScale;
+                            g_config.keyRebinds.layoutScale = s_keyboardLayoutScale;
+                            g_configIsDirty = true;
                             keyboardLayoutScaleChanged = true;
                         }
                         ImGui::SameLine();
@@ -1258,7 +1319,10 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                         ImGui::SetNextItemWidth(100.0f);
                         {
                             const char* physicalLayoutItems[] = { trc("label.auto"), "ANSI", "ISO" };
-                            ImGui::Combo("##physicalLayout", &s_physicalLayout, physicalLayoutItems, IM_ARRAYSIZE(physicalLayoutItems));
+                            if (ImGui::Combo("##physicalLayout", &g_config.keyRebinds.layoutPhysicalKeys, physicalLayoutItems,
+                                             IM_ARRAYSIZE(physicalLayoutItems))) {
+                                g_configIsDirty = true;
+                            }
                         }
                         ImGui::SameLine();
                         HelpMarker(trc("inputs.tooltip.physical_layout"));
@@ -1269,7 +1333,10 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                         ImGui::SetNextItemWidth(120.0f);
                         {
                             const char* keyLabelItems[] = { trc("label.system"), "QWERTY" };
-                            ImGui::Combo("##keyLabelLayout", &s_keyLabelLayout, keyLabelItems, IM_ARRAYSIZE(keyLabelItems));
+                            if (ImGui::Combo("##keyLabelLayout", &g_config.keyRebinds.layoutKeyLabels, keyLabelItems,
+                                             IM_ARRAYSIZE(keyLabelItems))) {
+                                g_configIsDirty = true;
+                            }
                         }
                         ImGui::SameLine();
                         HelpMarker(trc("inputs.tooltip.key_labels"));
@@ -1327,22 +1394,22 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
 
                     HKL currentHkl = GetKeyboardLayout(0);
                     const bool layoutChanged = currentHkl != s_cachedHkl ||
-                                               s_physicalLayout != s_cachedPhysicalLayout ||
-                                               s_keyLabelLayout != s_cachedKeyLabelLayout;
+                                               g_config.keyRebinds.layoutPhysicalKeys != s_cachedPhysicalLayout ||
+                                               g_config.keyRebinds.layoutKeyLabels != s_cachedKeyLabelLayout;
                     if (layoutChanged) {
                         s_cachedHkl = currentHkl;
-                        s_cachedPhysicalLayout = s_physicalLayout;
-                        s_cachedKeyLabelLayout = s_keyLabelLayout;
+                        s_cachedPhysicalLayout = g_config.keyRebinds.layoutPhysicalKeys;
+                        s_cachedKeyLabelLayout = g_config.keyRebinds.layoutKeyLabels;
 
-                        if (s_physicalLayout == 1) s_cachedUseISO = false;
-                        else if (s_physicalLayout == 2) s_cachedUseISO = true;
+                        if (g_config.keyRebinds.layoutPhysicalKeys == 1) s_cachedUseISO = false;
+                        else if (g_config.keyRebinds.layoutPhysicalKeys == 2) s_cachedUseISO = true;
                         else {
                             WORD langId = LOWORD((DWORD_PTR)currentHkl) & 0xFF;
                             s_cachedUseISO = langId != LANG_ENGLISH;
                         }
 
                         s_cachedVkSwap.clear();
-                        if (s_keyLabelLayout != 1) {
+                        if (g_config.keyRebinds.layoutKeyLabels != 1) {
                             static const UINT remappableScans[] = {
                                 0x10,0x11,0x12,0x13,0x14,0x15,0x16,0x17,0x18,0x19,
                                 0x1E,0x1F,0x20,0x21,0x22,0x23,0x24,0x25,0x26,
@@ -1369,7 +1436,7 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                     static std::unordered_map<DWORD, std::string> s_cachedOemLabels;
                     if (layoutChanged) {
                         s_cachedOemLabels.clear();
-                        if (s_keyLabelLayout != 1) {
+                        if (g_config.keyRebinds.layoutKeyLabels != 1) {
                             static const DWORD oemVks[] = {
                                 VK_OEM_1, VK_OEM_2, VK_OEM_3, VK_OEM_4, VK_OEM_5, VK_OEM_6, VK_OEM_7,
                                 VK_OEM_PLUS, VK_OEM_MINUS, VK_OEM_COMMA, VK_OEM_PERIOD, VK_OEM_102,
@@ -1691,7 +1758,18 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                         s_layoutContextVk = vk;
                         s_layoutContextPreferredIndex = -1;
                         s_layoutContextOpenedFromCustomKey = openedFromCustomKey;
+                        for (auto& snapshot : s_layoutKeyModeSnapshots) { snapshot.reset(); }
                         ImGui::OpenPopup(rebindPopupId);
+                    };
+
+                    // Whether the key drawn last was clicked with either button.
+                    auto wasLayoutKeyClicked = []() -> bool {
+                        if (ImGui::IsItemClicked(ImGuiMouseButton_Left)) {
+                            // The right button is captured as a new custom key itself, the left one is not.
+                            s_layoutAddCustomKeyPending = false;
+                            return true;
+                        }
+                        return ImGui::IsItemClicked(ImGuiMouseButton_Right);
                     };
 
                     auto normalizeMouseButtonLabel = [](std::string s) -> std::string {
@@ -1864,6 +1942,7 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
 
                         s_layoutContextOpenedFromCustomKey = true;
                         s_layoutAddedRebindIndex = -1;
+                        for (auto& snapshot : s_layoutKeyModeSnapshots) { snapshot.reset(); }
                         syncUnicodeEditBuffers();
                         g_configIsDirty = true;
                         if (movedRebindCount > 0) {
@@ -2014,10 +2093,59 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                         return rb->enabled && isNoOpRebindForKey(*rb, originalVk) && overridesDefaultLayout(*rb);
                     };
 
+                    // The rebind of the default layout that the key uses in a cursor-state layout without an entry of its own.
+                    auto findInheritedRebindForKey = [&](DWORD vk) -> const KeyRebind* {
+                        if (s_keyboardLayoutCursorStateView == kKeyboardLayoutCursorStateViewAny || findRebindForKey(vk)) return nullptr;
+                        for (const auto& r : g_config.keyRebinds.rebinds) {
+                            if (!r.enabled || r.cursorState != kKeyRebindCursorStateAny ||
+                                !MatchesConfiguredInputKeyEvent(vk, vk, r.fromKey)) {
+                                continue;
+                            }
+                            return isConfiguredLayoutRebind(&r, r.fromKey) ? &r : nullptr;
+                        }
+                        return nullptr;
+                    };
+
+                    auto findShownRebindForKey = [&](DWORD vk, bool& inherited) -> const KeyRebind* {
+                        const KeyRebind* own = findRebindForKey(vk);
+                        const KeyRebind* fromDefault = own ? nullptr : findInheritedRebindForKey(vk);
+                        inherited = fromDefault != nullptr;
+                        return own ? own : fromDefault;
+                    };
+
+                    const ImVec4 inheritedTextColor(0.50f, 0.72f, 1.00f, 1.00f);
+                    constexpr ImU32 kInheritedOutline = IM_COL32(100, 150, 225, 200);
+
+                    auto renderLayoutKeyTooltip = [&](DWORD vk, const std::string& keyName, const KeyRebind* rb, bool inherited,
+                                                      const char* hint) {
+                        ImGui::BeginTooltip();
+                        ImGui::Text("%s (%u)", keyName.c_str(), static_cast<unsigned>(vk));
+                        if (isConfiguredLayoutRebind(rb, vk)) {
+                            if (isConsumeOnlyLayoutRebind(rb)) {
+                                ImGui::TextUnformatted(trc("label.disabled"));
+                            } else {
+                                const DWORD triggerVk = resolveTriggerVkFor(rb, vk);
+                                const std::string triggers =
+                                    (triggerVk == 0) ? std::string(layoutNoneLabel)
+                                                     : normalizeMouseButtonLabel(scanCodeToDisplayName(resolveTriggerScanFor(rb, vk), triggerVk));
+                                ImGui::TextUnformatted(tr("inputs.types_format", typesValueForDisplay(rb, vk)).c_str());
+                                if (hasShiftLayerOverride(rb, vk)) {
+                                    ImGui::TextUnformatted(tr("inputs.types_shift_format", typesShiftValueForDisplay(rb, vk)).c_str());
+                                }
+                                ImGui::TextUnformatted(tr("inputs.triggers_format", triggers).c_str());
+                            }
+                            if (!rb->enabled) { ImGui::TextDisabled("%s", trc("inputs.rebind_is_off")); }
+                        }
+                        if (inherited) { ImGui::TextColored(inheritedTextColor, "%s", trc("inputs.inherited_from_default")); }
+                        ImGui::TextUnformatted(hint);
+                        ImGui::EndTooltip();
+                    };
+
                     extern std::atomic<bool> g_isGameFocused;
                     const bool keyboardLayoutGameFocused = g_isGameFocused.load(std::memory_order_acquire);
 
-                    auto drawKeyCell = [&](DWORD vk, const char* label, const ImVec2& pMin, const ImVec2& pMax, const KeyRebind* rb) {
+                    auto drawKeyCell = [&](DWORD vk, const char* label, const ImVec2& pMin, const ImVec2& pMax, const KeyRebind* rb,
+                                           bool inherited) {
                         const bool hovered = ImGui::IsItemHovered();
                         const bool physDown = keyboardLayoutGameFocused && !isScrollWheelVk(vk) && (GetLogicalAsyncKeyState(vk) & 0x8000) != 0;
                         const bool active = ImGui::IsItemActive() || physDown;
@@ -2112,9 +2240,13 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                         if (hasConfigured) {
                             const bool warningState = disabledOutput || isTriggerOutputDisabled(rb) ||
                                                       isBaseTypesOutputDisabled(rb) || isShiftTypesOutputDisabled(rb) || !rb->enabled;
-                            const ImU32 outline = warningState ? IM_COL32(255, 170, 0, 255) : IM_COL32(0, 220, 110, 255);
-                            dl->AddRect(kMin, kMax, outline, rounding, 0, 3.0f);
-                            const ImU32 tint = warningState ? IM_COL32(255, 165, 0, 35) : IM_COL32(0, 190, 95, 30);
+                            const ImU32 outline = inherited      ? kInheritedOutline
+                                                  : warningState ? IM_COL32(255, 170, 0, 255)
+                                                                 : IM_COL32(0, 220, 110, 255);
+                            dl->AddRect(kMin, kMax, outline, rounding, 0, inherited ? 1.5f : 3.0f);
+                            const ImU32 tint = inherited      ? IM_COL32(100, 150, 225, 20)
+                                               : warningState ? IM_COL32(255, 165, 0, 35)
+                                                              : IM_COL32(0, 190, 95, 30);
                             dl->AddRectFilled(kMin, kMax, tint, rounding);
                         }
 
@@ -2434,7 +2566,7 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                             dl->AddText(fSecondary, secondaryFs, ImVec2(x2, y2), infoCol, secondaryText.c_str());
                         }
 
-                        if (ImGui::IsItemClicked(ImGuiMouseButton_Right)) {
+                        if (wasLayoutKeyClicked()) {
                             openRebindContextFor(vk, false);
                         }
                     };
@@ -2513,7 +2645,8 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                             }
                             const char* displayLabel = (displayVk != kc.vk) ? nullptr : kc.labelOverride;
 
-                            const KeyRebind* rb = findRebindForKey(displayVk);
+                            bool inherited = false;
+                            const KeyRebind* rb = findShownRebindForKey(displayVk, inherited);
                             auto oemIt = oemLabels.find(kc.vk);
                             const char* oemLabel = oemIt != oemLabels.end() ? oemIt->second.c_str() : nullptr;
                             std::string keyName = oemLabel ? std::string(oemLabel) :
@@ -2522,35 +2655,11 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                             ImVec2 capMax = ImVec2(pMax.x - keyPadX, pMax.y - keyPadY);
                             if (capMax.x <= capMin.x + 2.0f) { capMin.x = pMin.x; capMax.x = pMax.x; }
                             if (capMax.y <= capMin.y + 2.0f) { capMin.y = pMin.y; capMax.y = pMax.y; }
-                            drawKeyCell(displayVk, keyName.c_str(), capMin, capMax, rb);
+                            drawKeyCell(displayVk, keyName.c_str(), capMin, capMax, rb, inherited);
 
                             if (ImGui::IsItemHovered()) {
-                                ImGui::BeginTooltip();
-                                if (isConfiguredLayoutRebind(rb, displayVk)) {
-                                    if (isConsumeOnlyLayoutRebind(rb)) {
-                                        ImGui::TextUnformatted(layoutNoneLabel);
-                                    } else {
-                                    DWORD triggerVkTip = resolveTriggerVkFor(rb, displayVk);
-                                    DWORD triggerScanTip = resolveTriggerScanFor(rb, displayVk);
-                                    const std::string typesTip = typesValueForDisplay(rb, displayVk);
-                                    const std::string triggersTip = (triggerVkTip == 0)
-                                                                        ? std::string(layoutNoneLabel)
-                                                                        : normalizeMouseButtonLabel(scanCodeToDisplayName(triggerScanTip, triggerVkTip));
-                                    const std::string typesText = tr("inputs.types_format", typesTip.c_str());
-                                    ImGui::TextUnformatted(typesText.c_str());
-                                    if (hasShiftLayerOverride(rb, displayVk)) {
-                                        const std::string typesShiftTip = typesShiftValueForDisplay(rb, displayVk);
-                                        const std::string typesShiftText = tr("inputs.types_shift_format", typesShiftTip.c_str());
-                                        ImGui::TextUnformatted(typesShiftText.c_str());
-                                    }
-                                    const std::string triggersText = tr("inputs.triggers_format", triggersTip.c_str());
-                                    ImGui::TextUnformatted(triggersText.c_str());
-                                    }
-                                } else {
-                                    ImGui::Text("%s (%u)", (oemLabel ? oemLabel : VkToString(displayVk).c_str()), (unsigned)displayVk);
-                                    ImGui::TextUnformatted(trc("inputs.tooltip.right_click_to_configure"));
-                                }
-                                ImGui::EndTooltip();
+                                renderLayoutKeyTooltip(displayVk, oemLabel ? std::string(oemLabel) : VkToString(displayVk), rb, inherited,
+                                                       trc("inputs.tooltip.right_click_to_configure"));
                             }
 
                             ImGui::PopID();
@@ -2574,44 +2683,16 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                         RecordGuiTestKeyboardLayoutKeyRect(vk, pMin, pMax);
 #endif
 
-                        const KeyRebind* rb = findRebindForKey(vk);
+                        bool inherited = false;
+                        const KeyRebind* rb = findShownRebindForKey(vk, inherited);
                         ImVec2 capMin = ImVec2(pMin.x + keyPadX, pMin.y + keyPadY);
                         ImVec2 capMax = ImVec2(pMax.x - keyPadX, pMax.y - keyPadY);
                         if (capMax.x <= capMin.x + 2.0f) { capMin.x = pMin.x; capMax.x = pMax.x; }
                         if (capMax.y <= capMin.y + 2.0f) { capMin.y = pMin.y; capMax.y = pMax.y; }
-                        drawKeyCell(vk, label, capMin, capMax, rb);
+                        drawKeyCell(vk, label, capMin, capMax, rb, inherited);
 
                         if (ImGui::IsItemHovered()) {
-                            ImGui::BeginTooltip();
-                            if (isConfiguredLayoutRebind(rb, vk)) {
-                                if (isConsumeOnlyLayoutRebind(rb)) {
-                                    ImGui::TextUnformatted(layoutNoneLabel);
-                                } else {
-                                DWORD triggerVkTip = resolveTriggerVkFor(rb, vk);
-                                DWORD triggerScanTip = resolveTriggerScanFor(rb, vk);
-                                const std::string typesTip = typesValueForDisplay(rb, vk);
-                                const std::string triggersTip = (triggerVkTip == 0)
-                                                                    ? std::string(layoutNoneLabel)
-                                                                    : normalizeMouseButtonLabel(scanCodeToDisplayName(triggerScanTip, triggerVkTip));
-                                const std::string typesText = tr("inputs.types_format", typesTip.c_str());
-                                ImGui::TextUnformatted(typesText.c_str());
-                                if (hasShiftLayerOverride(rb, vk)) {
-                                    const std::string typesShiftTip = typesShiftValueForDisplay(rb, vk);
-                                    const std::string typesShiftText = tr("inputs.types_shift_format", typesShiftTip.c_str());
-                                    ImGui::TextUnformatted(typesShiftText.c_str());
-                                }
-                                const std::string triggersText = tr("inputs.triggers_format", triggersTip.c_str());
-                                ImGui::TextUnformatted(triggersText.c_str());
-                                }
-                            } else {
-                                ImGui::Text("%s (%u)", VkToString(vk).c_str(), (unsigned)vk);
-                                ImGui::TextUnformatted(trc("inputs.tooltip.right_click_to_configure"));
-                            }
-                            ImGui::EndTooltip();
-                        }
-
-                        if (ImGui::IsItemClicked(ImGuiMouseButton_Right)) {
-                            openRebindContextFor(vk, false);
+                            renderLayoutKeyTooltip(vk, VkToString(vk), rb, inherited, trc("inputs.tooltip.right_click_to_configure"));
                         }
 
                         ImGui::PopID();
@@ -2697,45 +2778,64 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                             dl->AddRectFilled(segMin, segMid, theme.top, segR, topFlags);
                             dl->AddRect(segMin, segMax, theme.border, segR, segFlags, 1.0f);
 
-                            const KeyRebind* rb = findRebindForKey(vk);
+                            bool inherited = false;
+                            const KeyRebind* rb = findShownRebindForKey(vk, inherited);
+                            const bool configured = isConfiguredLayoutRebind(rb, vk);
+                            std::string outputLabel;
+                            if (configured && !isScrollWheelVk(vk)) { // The scroll buttons are too small for a second line.
+                                const DWORD triggerVk = resolveTriggerVkFor(rb, vk);
+                                if (isConsumeOnlyLayoutRebind(rb)) {
+                                    outputLabel = layoutNoneLabel;
+                                } else if (triggerVk == 0) {
+                                    outputLabel = keyboardLayoutIndicatorText(typesValueForDisplay(rb, vk));
+                                } else {
+                                    outputLabel = normalizeMouseButtonLabel(scanCodeToDisplayName(resolveTriggerScanFor(rb, vk), triggerVk));
+                                }
+                                if (outputLabel == label) { outputLabel.clear(); }
+                            }
 #ifdef TOOLSCREEN_GUI_INTEGRATION_TESTS
-                            RecordGuiTestKeyboardLayoutKeyLabels(vk, label, std::string(), std::string());
+                            RecordGuiTestKeyboardLayoutKeyLabels(vk, label, outputLabel, std::string());
 #endif
-                            if (isConfiguredLayoutRebind(rb, vk)) {
+                            if (configured) {
                                 const bool warningState = isConsumeOnlyLayoutRebind(rb) || isTriggerOutputDisabled(rb) ||
                                                           isBaseTypesOutputDisabled(rb) || isShiftTypesOutputDisabled(rb) || !rb->enabled;
-                                const ImU32 outline = warningState ? IM_COL32(255, 170, 0, 255) : IM_COL32(0, 220, 110, 255);
-                                dl->AddRect(segMin, segMax, outline, segR, segFlags, 3.0f);
+                                const ImU32 outline = inherited      ? kInheritedOutline
+                                                      : warningState ? IM_COL32(255, 170, 0, 255)
+                                                                     : IM_COL32(0, 220, 110, 255);
+                                dl->AddRect(segMin, segMax, outline, segR, segFlags, inherited ? 1.5f : 3.0f);
                             }
 
                             ImFont* f = ImGui::GetFont();
+                            const float segW = segMax.x - segMin.x;
+                            const float segH = segMax.y - segMin.y;
                             const float fs = ImGui::GetFontSize() * 0.85f;
-                            const ImVec2 tsz = f->CalcTextSizeA(fs, FLT_MAX, 0.0f, label);
-                            const ImVec2 tpos = ImVec2(segMin.x + (segMax.x - segMin.x - tsz.x) * 0.5f, segMin.y + (segMax.y - segMin.y - tsz.y) * 0.5f);
-                            dl->AddText(f, fs, tpos, theme.text, label);
+                            if (outputLabel.empty()) {
+                                const ImVec2 tsz = f->CalcTextSizeA(fs, FLT_MAX, 0.0f, label);
+                                const ImVec2 tpos = ImVec2(segMin.x + (segW - tsz.x) * 0.5f, segMin.y + (segH - tsz.y) * 0.5f);
+                                dl->AddText(f, fs, tpos, theme.text, label);
+                            } else {
+                                const float lineH = (std::max)(6.0f, (std::min)(fs, (segH - 4.0f) * 0.5f));
+                                const float firstLineY = segMin.y + (segH - lineH * 2.0f) * 0.5f;
+                                auto drawLine = [&](const char* text, float y) {
+                                    float lineFs = lineH;
+                                    ImVec2 lineSize = f->CalcTextSizeA(lineFs, FLT_MAX, 0.0f, text);
+                                    const float availW = segW - 6.0f;
+                                    if (availW > 0.0f && lineSize.x > availW) {
+                                        lineFs = (std::max)(6.0f, lineFs * availW / lineSize.x);
+                                        lineSize = f->CalcTextSizeA(lineFs, FLT_MAX, 0.0f, text);
+                                    }
+                                    dl->AddText(f, lineFs, ImVec2(segMin.x + (segW - lineSize.x) * 0.5f, y + (lineH - lineSize.y) * 0.5f),
+                                                theme.text, text);
+                                };
+                                drawLine(label, firstLineY);
+                                drawLine(outputLabel.c_str(), firstLineY + lineH);
+                            }
 
                             if (ImGui::IsItemHovered()) {
-                                ImGui::BeginTooltip();
-                                if (isConfiguredLayoutRebind(rb, vk)) {
-                                    if (isConsumeOnlyLayoutRebind(rb)) {
-                                        ImGui::TextUnformatted(layoutNoneLabel);
-                                    } else {
-                                    DWORD triggerVkTip = resolveTriggerVkFor(rb, vk);
-                                    DWORD triggerScanTip = resolveTriggerScanFor(rb, vk);
-                                    const std::string typesTip = typesValueForDisplay(rb, vk);
-                                    const std::string triggersTip = (triggerVkTip == 0)
-                                                                        ? std::string(layoutNoneLabel)
-                                                                        : normalizeMouseButtonLabel(scanCodeToDisplayName(triggerScanTip, triggerVkTip));
-                                    ImGui::Text("Types: %s", typesTip.c_str());
-                                    ImGui::Text("Triggers: %s", triggersTip.c_str());
-                                    }
-                                } else {
-                                    ImGui::Text("Input: %s (%u)", VkToString(vk).c_str(), (unsigned)vk);
-                                    ImGui::TextUnformatted("Right-click to configure rebinds.");
-                                }
-                                ImGui::EndTooltip();
+                                renderLayoutKeyTooltip(vk, getLayoutSourceButtonLabel(vk), rb, inherited,
+                                                       trc("inputs.tooltip.right_click_to_configure"));
                             }
-                            if (ImGui::IsItemClicked(ImGuiMouseButton_Right)) {
+                            if (wasLayoutKeyClicked()) {
                                 openRebindContextFor(vk, false);
                             }
                         };
@@ -2848,23 +2948,7 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                         std::lock_guard<std::mutex> hotkeyLock(g_hotkeyMainKeysMutex);
                         RebuildHotkeyMainKeys_Internal();
 
-                        auto decIfAfter = [&](int& v) {
-                            if (v == -1) return;
-                            if (v == eraseIdx) {
-                                v = -1;
-                            } else if (v > eraseIdx) {
-                                v -= 1;
-                            }
-                        };
-                        decIfAfter(s_rebindFromKeyToBind);
-                        decIfAfter(s_rebindOutputVKToBind);
-                        decIfAfter(s_rebindTextOverrideVKToBind);
-                        decIfAfter(s_rebindOutputScanToBind);
-                        decIfAfter(s_layoutBindIndex);
-                        decIfAfter(s_layoutAddedRebindIndex);
-                        decIfAfter(s_layoutContextPreferredIndex);
-                        decIfAfter(s_layoutUnicodeEditIndex);
-
+                        adjustTrackedRebindIndicesAfterErase(eraseIdx);
                         syncUnicodeEditBuffers();
                     };
 
@@ -2875,6 +2959,8 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                         s_layoutUnicodeEditIndex = -1;
                         s_layoutUnicodeEditTarget = LayoutUnicodeEditTarget::None;
                         s_layoutUnicodeEditText.clear();
+                        s_layoutUnicodeEditInvalid = false;
+                        s_layoutRejectedBindTarget = LayoutBindTarget::None;
                         const int addedIdx = s_layoutAddedRebindIndex;
                         s_layoutAddedRebindIndex = -1;
                         // It was added last. Anything else means that the list has been replaced since, by a profile switch for example.
@@ -2960,6 +3046,10 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                         auto createRebindForKeyIfMissing = [&](DWORD fromVk) -> int {
                             s_layoutAddedRebindIndex = -1;
                             const char* cursorStateId = getKeyboardLayoutCursorStateViewId();
+                            // An old config can hold several for one key. Edit the one that the menu shows.
+                            if (idx >= 0 && idx < (int)g_config.keyRebinds.rebinds.size() && g_config.keyRebinds.rebinds[idx].fromKey == fromVk) {
+                                return idx;
+                            }
                             int e = findBestRebindIndexForCursorState(fromVk, cursorStateId);
                             if (e >= 0) return e;
 
@@ -2967,8 +3057,10 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                             if (strcmp(cursorStateId, kKeyRebindCursorStateAny) != 0) {
                                 const int anyIdx = findBestRebindIndexForCursorState(fromVk, kKeyRebindCursorStateAny);
                                 // One that is turned off does nothing here, so its outputs must not come back with the copy.
-                                if (anyIdx >= 0 && anyIdx < (int)g_config.keyRebinds.rebinds.size() &&
-                                    g_config.keyRebinds.rebinds[anyIdx].enabled) {
+                                if (const KeyRebind* inherited = findInheritedRebindForKey(fromVk)) {
+                                    r = *inherited; // Its source can be Shift, Ctrl or Alt without a side.
+                                } else if (anyIdx >= 0 && anyIdx < (int)g_config.keyRebinds.rebinds.size() &&
+                                           g_config.keyRebinds.rebinds[anyIdx].enabled) {
                                     r = g_config.keyRebinds.rebinds[anyIdx];
                                 }
                             }
@@ -2989,6 +3081,7 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
 
                         // For edits that can still be cancelled. They must not change the rebind before they are applied.
                         auto createRebindForPendingEdit = [&](DWORD fromVk) -> int {
+                            s_layoutCustomInputCapturePending = false; // One key press must not answer both.
                             const int addedIdx = s_layoutAddedRebindIndex;
                             const size_t oldCount = g_config.keyRebinds.rebinds.size();
                             const int editIdx = createRebindForKeyIfMissing(fromVk);
@@ -3424,6 +3517,7 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                                         g_configIsDirty = true;
                                     }
 
+                                    s_layoutRejectedBindTarget = captureAccepted ? LayoutBindTarget::None : s_layoutBindTarget;
                                     if (captureAccepted) {
                                         s_layoutAddedRebindIndex = -1;
                                         enableLayoutRebind(r);
@@ -3456,8 +3550,15 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                             ImGui::TextDisabled(trc("inputs.tooltip.unicode_examples"));
                             ImGui::Separator();
                             ImGui::SetNextItemWidth(260.0f * popupUiScale);
-                            ImGui::InputTextWithHint("##unicode", trc("inputs.tooltip.unicode_hint"), &s_layoutUnicodeEditText);
+                            if (ImGui::InputTextWithHint("##unicode", trc("inputs.tooltip.unicode_hint"), &s_layoutUnicodeEditText)) {
+                                s_layoutUnicodeEditInvalid = false;
+                            }
                             RecordConfigSearchSectionInteractionRect("inputs.keyboard_layout.popup.unicode_text");
+                            ImGui::TextDisabled("%s", trc("inputs.unicode_one_character"));
+                            if (s_layoutUnicodeEditInvalid) {
+                                ImGui::TextColored(ImVec4(1.0f, 0.3f, 0.3f, 1.0f), "%s", trc("inputs.unicode_invalid"));
+                                RecordConfigSearchSectionInteractionRect("inputs.keyboard_layout.popup.unicode_invalid");
+                            }
                             ImGui::Spacing();
 
                             const bool applyUnicode = ImGui::Button(trc("button.apply"), ImVec2(120.0f * popupUiScale, 0));
@@ -3492,8 +3593,12 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                                     removeEmptyLayoutRebind(s_layoutUnicodeEditIndex);
                                 }
 
-                                endLayoutEdit();
-                                ImGui::CloseCurrentPopup();
+                                if (validText) {
+                                    endLayoutEdit();
+                                    ImGui::CloseCurrentPopup();
+                                } else {
+                                    s_layoutUnicodeEditInvalid = true;
+                                }
                             }
                             ImGui::SameLine();
                             const bool cancelUnicode = ImGui::Button(trc("label.cancel"), ImVec2(120.0f * popupUiScale, 0));
@@ -3505,13 +3610,83 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                             ImGui::EndPopup();
                         }
 
+                        idx = s_layoutContextPreferredIndex; // The edits above may have removed the entry.
                         KeyRebind* rbPtr = (idx >= 0 && idx < (int)g_config.keyRebinds.rebinds.size()) ? &g_config.keyRebinds.rebinds[idx] : nullptr;
+                        // What the key does in this layout. Only for display, edits go to an entry of this layout.
+                        auto shownRebind = [&]() -> const KeyRebind* {
+                            return rbPtr ? rbPtr : findInheritedRebindForKey(s_layoutContextVk);
+                        };
                         if (ImGui::IsWindowAppearing()) {
-                            s_layoutContextSplitMode = isSplitRebindUiMode(rbPtr, s_layoutContextVk);
+                            s_layoutContextSplitMode = isSplitRebindUiMode(shownRebind(), s_layoutContextVk);
                         }
 
+                        auto cancelLayoutCapture = [&]() {
+                            s_layoutCustomInputCapturePending = false;
+                            endLayoutEdit();
+                            idx = s_layoutContextPreferredIndex;
+                            rbPtr = (idx >= 0 && idx < (int)g_config.keyRebinds.rebinds.size()) ? &g_config.keyRebinds.rebinds[idx] : nullptr;
+                        };
+
+                        // The Toolscreen hotkeys that use a key, for information only.
+                        auto listHotkeysUsingKey = [&](DWORD vk, bool mainKeyOnly) -> std::string {
+                            std::string names;
+                            const auto isKey = [&](DWORD key) { return MatchesConfiguredInputKeyEvent(vk, vk, key); };
+                            const auto check = [&](const std::vector<DWORD>& keys) {
+                                if (keys.empty()) return;
+                                if (mainKeyOnly ? !isKey(keys.back()) : std::none_of(keys.begin(), keys.end(), isKey)) return;
+                                const std::string label = FindHotkeyConflict(keys, "");
+                                if (label.empty()) return;
+                                const std::string entry = label + " (" + GetKeyComboString(keys) + ")";
+                                if (names.find(entry) != std::string::npos) return;
+                                names += (names.empty() ? "" : ", ") + entry;
+                            };
+                            check(g_config.guiHotkey);
+                            check(g_config.borderlessHotkey);
+                            check(g_config.imageOverlaysHotkey);
+                            check(g_config.windowOverlaysHotkey);
+                            check(g_config.ninjabrainOverlayHotkey);
+                            check(g_config.keyRebinds.toggleHotkey);
+                            for (const auto& hotkey : g_config.hotkeys) {
+                                check(hotkey.keys);
+                                for (const auto& alt : hotkey.altSecondaryModes) { check(alt.keys); }
+                            }
+                            for (const auto& hotkey : g_config.sensitivityHotkeys) { check(hotkey.keys); }
+                            return names;
+                        };
+
+                        ImGui::TextUnformatted(tr("inputs.rebind_key_format", getLayoutSourceButtonLabel(s_layoutContextVk)).c_str());
                         ImGui::TextDisabled("%s %s", trc("inputs.rebind_applies_when"),
                                             getKeyboardLayoutCursorStateViewLabel(getKeyboardLayoutCursorStateViewId()));
+                        ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + 500.0f * popupUiScale);
+                        if (const KeyRebind* shown = shownRebind(); !rbPtr && shown) {
+                            ImGui::TextColored(inheritedTextColor, "%s", trc("inputs.inherited_from_default_popup"));
+                            RecordConfigSearchSectionInteractionRect("inputs.keyboard_layout.popup.inherited");
+                        } else if (rbPtr && !rbPtr->enabled) {
+                            ImGui::TextDisabled("%s", trc("inputs.rebind_is_off"));
+                        }
+                        {
+                            const KeyRebind* shown = shownRebind();
+                            // An old rebind can hide its held modifier key from key combos.
+                            const bool sourceIsMainKeyOnly =
+                                g_config.keyRebinds.enabled && shown && shown->enabled && !shown->sourceCountsForHotkeys;
+                            if (const std::string names = listHotkeysUsingKey(s_layoutContextVk, sourceIsMainKeyOnly); !names.empty()) {
+                                ImGui::TextUnformatted(
+                                    tr("inputs.key_used_by_hotkeys", getLayoutSourceButtonLabel(s_layoutContextVk), names).c_str());
+                                RecordConfigSearchSectionInteractionRect("inputs.keyboard_layout.popup.source_hotkeys");
+                            }
+                            if (g_config.keyRebinds.resolveRebindTargetsForHotkeys && shown && shown->enabled &&
+                                !isConsumeOnlyLayoutRebind(shown)) {
+                                const DWORD targetVk = resolveTriggerVkFor(shown, s_layoutContextVk);
+                                if (targetVk != 0 && targetVk != s_layoutContextVk) {
+                                    if (const std::string names = listHotkeysUsingKey(targetVk, true); !names.empty()) {
+                                        ImGui::TextUnformatted(
+                                            tr("inputs.triggered_key_used_by_hotkeys", getLayoutSourceButtonLabel(targetVk), names).c_str());
+                                        RecordConfigSearchSectionInteractionRect("inputs.keyboard_layout.popup.target_hotkeys");
+                                    }
+                                }
+                            }
+                        }
+                        ImGui::PopTextWrapPos();
                         ImGui::Separator();
 
                         const float bindButtonW = 132.0f * popupUiScale;
@@ -3520,10 +3695,10 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                         const float popupInlineGap = 6.0f * popupUiScale;
                         bool openTriggersCustomPopup = false;
                         ImVec2 triggersCustomPopupAnchor = ImVec2(0.0f, 0.0f);
-                        const std::string typesValue = typesValueFor(rbPtr, s_layoutContextVk);
-                        const std::string typesShiftValue = typesShiftValueFor(rbPtr, s_layoutContextVk);
-                        const std::string triggersValue = triggersValueFor(rbPtr, s_layoutContextVk);
-                        const bool disableTypeControls = cannotTypeFor(rbPtr, s_layoutContextVk);
+                        const std::string typesValue = typesValueFor(shownRebind(), s_layoutContextVk);
+                        const std::string typesShiftValue = typesShiftValueFor(shownRebind(), s_layoutContextVk);
+                        const std::string triggersValue = triggersValueFor(shownRebind(), s_layoutContextVk);
+                        const bool disableTypeControls = cannotTypeFor(shownRebind(), s_layoutContextVk);
                         const bool layoutContextIsScrollWheel = isScrollWheelVk(s_layoutContextVk);
                         const bool layoutContextKeyIsCustom = containsLayoutSourceKey(g_config.keyRebinds.layoutExtraKeys, s_layoutContextVk) ||
                                                               (!containsLayoutSourceKey(builtInLayoutKeys, s_layoutContextVk) &&
@@ -3532,6 +3707,7 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                         bool openCustomInputPickerPopup = false;
                         ImVec2 customInputPickerPopupAnchor = ImVec2(0.0f, 0.0f);
                         auto beginCustomInputCapture = [&]() {
+                            cancelLayoutCapture();
                             s_layoutCustomInputCapturePending = true;
                             s_layoutCustomInputCaptureLastSeq = GetLatestBindingInputSequence();
                             MarkRebindBindingActive();
@@ -3566,7 +3742,8 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                                 return;
                             }
 
-                            if (!disabled && (idx < 0 || idx >= (int)g_config.keyRebinds.rebinds.size())) {
+                            if (!disabled && (idx < 0 || idx >= (int)g_config.keyRebinds.rebinds.size()) &&
+                                !findInheritedRebindForKey(s_layoutContextVk)) {
                                 rbPtr = nullptr;
                                 return;
                             }
@@ -3626,6 +3803,103 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                             }
 
                             rbPtr = (idx >= 0 && idx < (int)g_config.keyRebinds.rebinds.size()) ? &g_config.keyRebinds.rebinds[idx] : nullptr;
+                        };
+
+                        // Switching back brings back exactly what the switch replaced, unless a rebind was edited in between.
+                        auto switchLayoutKeyMode = [&](LayoutKeyMode target) {
+                            cancelLayoutCapture();
+                            auto& rebinds = g_config.keyRebinds.rebinds;
+                            const bool wasDisabled = isConsumeOnlyLayoutRebind(shownRebind());
+                            const LayoutKeyMode current = wasDisabled                ? LayoutKeyMode::Disabled
+                                                          : s_layoutContextSplitMode ? LayoutKeyMode::Split
+                                                                                     : LayoutKeyMode::Full;
+                            if (target == current) return;
+
+                            if (rebinds != s_layoutRebindsAfterModeSwitch) {
+                                for (auto& snapshot : s_layoutKeyModeSnapshots) { snapshot.reset(); }
+                            }
+                            s_layoutKeyModeSnapshots[static_cast<size_t>(current)] = LayoutKeyModeSnapshot{ rebinds, idx };
+                            if (target != LayoutKeyMode::Disabled) { s_layoutContextSplitMode = target == LayoutKeyMode::Split; }
+
+                            if (const auto& saved = s_layoutKeyModeSnapshots[static_cast<size_t>(target)]; saved.has_value()) {
+                                if (rebinds != saved->rebinds) {
+                                    rebinds = saved->rebinds;
+                                    syncUnicodeEditBuffers();
+                                    g_configIsDirty = true;
+                                    std::lock_guard<std::mutex> hotkeyLock(g_hotkeyMainKeysMutex);
+                                    RebuildHotkeyMainKeys_Internal();
+                                }
+                                idx = saved->index;
+                                s_layoutContextPreferredIndex = idx;
+                            } else if (target == LayoutKeyMode::Disabled) {
+                                setLayoutDisabledState(LayoutDisableTarget::All, true);
+                            } else if (idx < 0 || idx >= (int)rebinds.size()) {
+                                // The default layout disables the key, so it needs an entry of its own to work again.
+                                if (wasDisabled) { setLayoutDisabledState(LayoutDisableTarget::All, false); }
+                            } else {
+                                if (target == LayoutKeyMode::Full) {
+                                    setFullRebindState(rebinds[idx], rebinds[idx].fromKey);
+                                    g_configIsDirty = true;
+                                } else if (wasDisabled) {
+                                    resetLayoutRebindToDefault(rebinds[idx], true);
+                                    g_configIsDirty = true;
+                                }
+                                if ((target == LayoutKeyMode::Full || wasDisabled) && removeEmptyLayoutRebind(idx)) {
+                                    s_layoutContextPreferredIndex = -1;
+                                    idx = -1;
+                                }
+                            }
+                            rbPtr = (idx >= 0 && idx < (int)rebinds.size()) ? &rebinds[idx] : nullptr;
+                            s_layoutRebindsAfterModeSwitch = rebinds;
+                        };
+
+                        // The key that the output replaces, when it could take over the source key. 0 when there is nothing to offer.
+                        auto findSwapVk = [&]() -> DWORD {
+                            if (!rbPtr || !rbPtr->enabled || s_layoutBindTarget != LayoutBindTarget::None || isConsumeOnlyLayoutRebind(rbPtr)) return 0;
+                            // Nothing here may be set to press left click.
+                            if (s_layoutContextVk == VK_LBUTTON) return 0;
+                            const DWORD outputVk = resolveTriggerVkFor(rbPtr, s_layoutContextVk);
+                            if (outputVk == 0 || outputVk > 0xFF || outputVk == s_layoutContextVk) return 0;
+                            if (rbPtr->customOutputScanCode != 0 && rbPtr->customOutputScanCode != getScanCodeWithExtendedFlag(outputVk)) return 0;
+                            // A modifier without a side is not a key of its own.
+                            if (outputVk == VK_SHIFT || outputVk == VK_CONTROL || outputVk == VK_MENU) return 0;
+                            if (findInheritedRebindForKey(outputVk)) return 0;
+                            const bool hasRebind = std::any_of(
+                                g_config.keyRebinds.rebinds.begin(), g_config.keyRebinds.rebinds.end(), [&](const KeyRebind& other) {
+                                    return other.cursorState == currentCursorStateId && MatchesConfiguredInputKeyEvent(outputVk, outputVk, other.fromKey);
+                                });
+                            return hasRebind ? 0 : outputVk;
+                        };
+
+                        // The original key counts as an own choice where the default layout changes the key.
+                        auto restoreOriginalOutputKey = [&]() {
+                            if (idx < 0 && !defaultLayoutChangesKey(s_layoutContextVk)) return;
+                            idx = createRebindForKeyIfMissing(s_layoutContextVk);
+                            s_layoutContextPreferredIndex = idx;
+                            auto& rebind = g_config.keyRebinds.rebinds[idx];
+                            enableLayoutRebind(rebind);
+                            rebind.toKey = rebind.fromKey;
+                            rebind.triggerOutputDisabled = false;
+                            rebind.customOutputScanCode = 0;
+                            rebind.OnOutputKeyEdited();
+                            if (s_layoutContextSplitMode) {
+                                syncCustomOutputState(rebind);
+                            } else {
+                                setFullRebindState(rebind, rebind.fromKey);
+                            }
+                            g_configIsDirty = true;
+                            if (removeEmptyLayoutRebind(idx)) {
+                                s_layoutContextPreferredIndex = -1;
+                                idx = -1;
+                            }
+                            rbPtr = (idx >= 0) ? &g_config.keyRebinds.rebinds[idx] : nullptr;
+                        };
+
+                        auto containsFilterText = [](const std::string& text, const std::string& filter) -> bool {
+                            const auto lower = [](char c) { return (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c; };
+                            return filter.empty() || std::search(text.begin(), text.end(), filter.begin(), filter.end(), [&](char a, char b) {
+                                                         return lower(a) == lower(b);
+                                                     }) != text.end();
                         };
 
                         if (allowCustomLayoutInputPicker && s_layoutCustomInputCapturePending) {
@@ -3794,7 +4068,7 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
 #endif
 
                         if (layoutContextIsScrollWheel) {
-                            const bool scrollWheelDisabled = isConsumeOnlyLayoutRebind(rbPtr);
+                            const bool scrollWheelDisabled = isConsumeOnlyLayoutRebind(shownRebind());
                             const std::string scrollWheelLabel = getScrollWheelPopupLabel(s_layoutContextVk);
                             const ImVec2 scrollEnabledRectMin = ImGui::GetCursorScreenPos();
                             if (ImGui::RadioButton(scrollWheelLabel.c_str(), !scrollWheelDisabled)) {
@@ -3812,22 +4086,12 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                             recordPopupInteractionRect("inputs.keyboard_layout.popup.scroll_disabled", scrollDisabledRectMin,
                                                        popupToggleFallbackMax(disableKeyLabel, scrollDisabledRectMin));
 #endif
+                            ImGui::TextDisabled("%s", trc("inputs.scroll_only_disable"));
                         } else {
-                            const bool outputDisabled = isConsumeOnlyLayoutRebind(rbPtr);
+                            const bool outputDisabled = isConsumeOnlyLayoutRebind(shownRebind());
                             const ImVec2 fullRebindRectMin = ImGui::GetCursorScreenPos();
                             if (ImGui::RadioButton(trc("inputs.full_rebind_label"), !s_layoutContextSplitMode && !outputDisabled)) {
-                                s_layoutContextSplitMode = false;
-                                if (idx >= 0 && idx < (int)g_config.keyRebinds.rebinds.size()) {
-                                    auto& r = g_config.keyRebinds.rebinds[idx];
-                                    s_layoutAddedRebindIndex = -1;
-                                    setFullRebindState(r, r.fromKey);
-                                    g_configIsDirty = true;
-
-                                    if (removeEmptyLayoutRebind(idx)) {
-                                        s_layoutContextPreferredIndex = -1;
-                                        idx = -1;
-                                    }
-                                }
+                                switchLayoutKeyMode(LayoutKeyMode::Full);
                             }
 #ifdef TOOLSCREEN_GUI_INTEGRATION_TESTS
                             recordPopupInteractionRect("inputs.keyboard_layout.popup.full_rebind", fullRebindRectMin,
@@ -3835,16 +4099,7 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
 #endif
                             const ImVec2 splitRebindRectMin = ImGui::GetCursorScreenPos();
                             if (ImGui::RadioButton(trc("inputs.split_rebind_label"), s_layoutContextSplitMode && !outputDisabled)) {
-                                s_layoutContextSplitMode = true;
-                                if (outputDisabled && idx >= 0 && idx < (int)g_config.keyRebinds.rebinds.size()) {
-                                    s_layoutAddedRebindIndex = -1;
-                                    resetLayoutRebindToDefault(g_config.keyRebinds.rebinds[idx], true);
-                                    g_configIsDirty = true;
-                                    if (removeEmptyLayoutRebind(idx)) {
-                                        s_layoutContextPreferredIndex = -1;
-                                        idx = -1;
-                                    }
-                                }
+                                switchLayoutKeyMode(LayoutKeyMode::Split);
                             }
 #ifdef TOOLSCREEN_GUI_INTEGRATION_TESTS
                             recordPopupInteractionRect("inputs.keyboard_layout.popup.split_rebind", splitRebindRectMin,
@@ -3852,7 +4107,7 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
 #endif
                             const ImVec2 disabledOutputRectMin = ImGui::GetCursorScreenPos();
                             if (ImGui::RadioButton(disableKeyLabel, outputDisabled)) {
-                                setLayoutDisabledState(LayoutDisableTarget::All, true);
+                                switchLayoutKeyMode(LayoutKeyMode::Disabled);
                             }
 #ifdef TOOLSCREEN_GUI_INTEGRATION_TESTS
                             recordPopupInteractionRect("inputs.keyboard_layout.popup.output_disabled", disabledOutputRectMin,
@@ -3903,7 +4158,7 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                                     ImGui::SameLine(0.0f, popupInlineGap);
                                     const ImVec2 customInputPickRectMin = ImGui::GetCursorScreenPos();
                                     if (ImGui::Button((tr("label.pick") + "##custom_input_pick").c_str(), ImVec2(auxButtonW, 0))) {
-                                        s_layoutCustomInputCapturePending = false;
+                                        cancelLayoutCapture();
                                         openCustomInputPickerPopup = true;
                                         customInputPickerPopupAnchor =
                                             ImVec2(ImGui::GetItemRectMin().x, ImGui::GetItemRectMax().y + 4.0f * popupUiScale);
@@ -3946,15 +4201,50 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
 #endif
                                     ImGui::SameLine(0.0f, popupInlineGap);
                                     if (ImGui::Button((tr("label.pick") + "##output_scan_pick").c_str(), ImVec2(auxButtonW, 0))) {
+                                        cancelLayoutCapture();
                                         openTriggersCustomPopup = true;
                                         triggersCustomPopupAnchor =
                                             ImVec2(ImGui::GetItemRectMin().x, ImGui::GetItemRectMax().y + 4.0f * popupUiScale);
                                     }
+                                    RecordConfigSearchSectionInteractionRect("inputs.keyboard_layout.popup.output_pick");
+                                }
+
+                                if (const DWORD swapVk = findSwapVk(); swapVk != 0) {
+                                    ImGui::TableNextRow();
+                                    ImGui::TableSetColumnIndex(1);
+                                    const std::string swapLabel = tr("inputs.swap_also_set_format", getLayoutSourceButtonLabel(swapVk),
+                                                                     getLayoutSourceButtonLabel(s_layoutContextVk));
+                                    const bool swapPressed = ImGui::SmallButton((swapLabel + "##swap").c_str());
+                                    RecordConfigSearchSectionInteractionRect("inputs.keyboard_layout.popup.swap");
+                                    if (ImGui::IsItemHovered()) { ImGui::SetTooltip("%s", trc("inputs.tooltip.swap_also_set")); }
+                                    if (swapPressed) {
+                                        KeyRebind swapped;
+                                        swapped.fromKey = swapVk;
+                                        swapped.toKey = s_layoutContextVk;
+                                        swapped.cursorState = currentCursorStateId;
+                                        setFullRebindState(swapped, swapped.fromKey);
+                                        g_config.keyRebinds.rebinds.push_back(swapped);
+                                        rbPtr = &g_config.keyRebinds.rebinds[idx];
+                                        syncUnicodeEditBuffers();
+                                        g_configIsDirty = true;
+                                        std::lock_guard<std::mutex> hotkeyLock(g_hotkeyMainKeysMutex);
+                                        RebuildHotkeyMainKeys_Internal();
+                                    }
                                 }
                             } else {
-                                const bool typesDisabled = isBaseTypesOutputDisabled(rbPtr);
-                                const bool shiftTypesDisabled = isShiftTypesOutputDisabled(rbPtr);
-                                const bool triggersDisabled = isTriggerOutputDisabled(rbPtr);
+                                const bool typesDisabled = isBaseTypesOutputDisabled(shownRebind());
+                                const bool shiftTypesDisabled = isShiftTypesOutputDisabled(shownRebind());
+                                const bool triggersDisabled = isTriggerOutputDisabled(shownRebind());
+                                const auto renderRejectedKeyNote = [&](LayoutBindTarget target) {
+                                    if (s_layoutBindTarget != target || s_layoutRejectedBindTarget != target) return;
+                                    ImGui::TextColored(ImVec4(1.0f, 0.6f, 0.2f, 1.0f), "%s", trc("inputs.key_cannot_type"));
+                                    RecordConfigSearchSectionInteractionRect("inputs.keyboard_layout.popup.key_cannot_type");
+                                };
+                                const auto renderUppercaseTooltip = []() {
+                                    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+                                        ImGui::SetTooltip("%s", trc("inputs.tooltip.uppercase"));
+                                    }
+                                };
 
                                 ImGui::TableNextRow();
                                 ImGui::TableSetColumnIndex(0);
@@ -3998,7 +4288,7 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                                     ImGui::SameLine(0.0f, popupInlineGap);
                                     ImGui::BeginDisabled(typesDisabled);
                                     ImGui::AlignTextToFramePadding();
-                                    bool baseOutputShifted = rbPtr ? rbPtr->baseOutputShifted : false;
+                                    bool baseOutputShifted = shownRebind() ? shownRebind()->baseOutputShifted : false;
                                     const ImVec2 typesUppercaseRectMin = ImGui::GetCursorScreenPos();
                                     if (ImGui::Checkbox((std::string(trc("inputs.uppercase_label")) + "##types_uppercase").c_str(), &baseOutputShifted)) {
                                         idx = createRebindForKeyIfMissing(s_layoutContextVk);
@@ -4021,6 +4311,7 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                                     recordPopupInteractionRect("inputs.keyboard_layout.popup.types_uppercase", typesUppercaseRectMin,
                                                                popupToggleFallbackMax(trc("inputs.uppercase_label"), typesUppercaseRectMin));
 #endif
+                                    renderUppercaseTooltip();
                                     ImGui::SameLine(0.0f, popupInlineGap);
                                     ImGui::AlignTextToFramePadding();
                                     bool typesDisabledToggle = typesDisabled;
@@ -4033,6 +4324,7 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                                                                popupToggleFallbackMax(disableKeyLabel, typesDisabledRectMin));
 #endif
                                     ImGui::EndDisabled();
+                                    renderRejectedKeyNote(LayoutBindTarget::TypesVk);
                                 }
 
                                 rbPtr = (idx >= 0 && idx < (int)g_config.keyRebinds.rebinds.size()) ? &g_config.keyRebinds.rebinds[idx] : nullptr;
@@ -4081,7 +4373,7 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                                     ImGui::SameLine(0.0f, popupInlineGap);
                                     ImGui::BeginDisabled(shiftTypesDisabled);
                                     ImGui::AlignTextToFramePadding();
-                                    bool shiftLayerOutputShifted = rbPtr ? rbPtr->shiftLayerOutputShifted : false;
+                                    bool shiftLayerOutputShifted = shownRebind() ? shownRebind()->shiftLayerOutputShifted : false;
                                     const ImVec2 typesShiftUppercaseRectMin = ImGui::GetCursorScreenPos();
                                     if (ImGui::Checkbox((std::string(trc("inputs.uppercase_label")) + "##types_shift_uppercase").c_str(),
                                                         &shiftLayerOutputShifted)) {
@@ -4109,6 +4401,7 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                                     recordPopupInteractionRect("inputs.keyboard_layout.popup.types_shift_uppercase", typesShiftUppercaseRectMin,
                                                                popupToggleFallbackMax(trc("inputs.uppercase_label"), typesShiftUppercaseRectMin));
 #endif
+                                    renderUppercaseTooltip();
                                     ImGui::SameLine(0.0f, popupInlineGap);
                                     ImGui::AlignTextToFramePadding();
                                     bool shiftTypesDisabledToggle = shiftTypesDisabled;
@@ -4122,6 +4415,7 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                                                                popupToggleFallbackMax(disableKeyLabel, typesShiftDisabledRectMin));
 #endif
                                     ImGui::EndDisabled();
+                                    renderRejectedKeyNote(LayoutBindTarget::TypesVkShift);
                                 }
 
                                 rbPtr = (idx >= 0 && idx < (int)g_config.keyRebinds.rebinds.size()) ? &g_config.keyRebinds.rebinds[idx] : nullptr;
@@ -4132,7 +4426,7 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                                 ImGui::TableSetColumnIndex(1);
                                 {
                                     ImGui::BeginDisabled(disableTypeControls);
-                                    bool shiftLayerUsesCapsLock = rbPtr ? rbPtr->shiftLayerUsesCapsLock : false;
+                                    bool shiftLayerUsesCapsLock = shownRebind() ? shownRebind()->shiftLayerUsesCapsLock : false;
                                     const ImVec2 shiftCapsLockRectMin = ImGui::GetCursorScreenPos();
                                     if (ImGui::Checkbox(trc("inputs.shift_layer_caps_lock_label"), &shiftLayerUsesCapsLock)) {
                                         idx = createRebindForKeyIfMissing(s_layoutContextVk);
@@ -4185,6 +4479,7 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
 #endif
                                     ImGui::SameLine(0.0f, popupInlineGap);
                                     if (ImGui::Button((tr("label.pick") + "##triggers_scan_pick").c_str(), ImVec2(auxButtonW, 0))) {
+                                        cancelLayoutCapture();
                                         openTriggersCustomPopup = true;
                                         triggersCustomPopupAnchor =
                                             ImVec2(ImGui::GetItemRectMin().x, ImGui::GetItemRectMax().y + 4.0f * popupUiScale);
@@ -4230,7 +4525,14 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                                 ImGui::Separator();
 
                                 static int s_customInputFilterGroup = -1;
-                                if (ImGui::IsWindowAppearing()) s_customInputFilterGroup = -1;
+                                static std::string s_customInputFilterText;
+                                if (ImGui::IsWindowAppearing()) {
+                                    s_customInputFilterGroup = -1;
+                                    s_customInputFilterText.clear();
+                                    ImGui::SetKeyboardFocusHere();
+                                }
+                                ImGui::SetNextItemWidth(-FLT_MIN);
+                                ImGui::InputTextWithHint("##custom_input_filter", trc("inputs.key_list_filter_hint"), &s_customInputFilterText);
 
                                 const char* groupLabels[SG_COUNT + 1] = {
                                     trc("inputs.scan_group_all"), trc("inputs.scan_group_alpha"), trc("inputs.scan_group_digit"),
@@ -4266,6 +4568,7 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                                 auto appendCustomInputOption = [&](DWORD optionVk, const std::string& optionLabel, int optionGroup) {
                                     if (optionVk == 0) return;
                                     if (s_customInputFilterGroup >= 0 && optionGroup != s_customInputFilterGroup) return;
+                                    if (!containsFilterText(optionLabel, s_customInputFilterText)) return;
                                     if (!shownCustomInputVks.insert(optionVk).second) return;
                                     if (optionVk != s_layoutContextVk && !canMoveCustomLayoutSourceKey(s_layoutContextVk, optionVk)) return;
 
@@ -4314,9 +4617,10 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                                     ImGui::CloseCurrentPopup();
                                 }
 
-                                DWORD curTriggerVk = r ? r->toKey : s_layoutContextVk;
+                                const KeyRebind* shown = r ? r : findInheritedRebindForKey(s_layoutContextVk);
+                                DWORD curTriggerVk = shown ? shown->toKey : s_layoutContextVk;
                                 if (curTriggerVk == 0) curTriggerVk = s_layoutContextVk;
-                                DWORD curScan = (r && r->useCustomOutput && r->customOutputScanCode != 0) ? r->customOutputScanCode
+                                DWORD curScan = (shown && shown->useCustomOutput && shown->customOutputScanCode != 0) ? shown->customOutputScanCode
                                                                                                           : getScanCodeWithExtendedFlag(curTriggerVk);
                                 std::string preview = scanCodeToDisplayName(curScan, curTriggerVk);
                                 const DWORD defaultScan = getScanCodeWithExtendedFlag(curTriggerVk);
@@ -4327,7 +4631,15 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                                 ImGui::Separator();
 
                                 static int s_scanFilterGroup = -1; // -1 = All
-                                if (ImGui::IsWindowAppearing()) s_scanFilterGroup = -1;
+                                static std::string s_scanFilterText;
+                                if (ImGui::IsWindowAppearing()) {
+                                    s_scanFilterGroup = -1;
+                                    s_scanFilterText.clear();
+                                    ImGui::SetKeyboardFocusHere();
+                                }
+                                ImGui::SetNextItemWidth(-FLT_MIN);
+                                ImGui::InputTextWithHint("##scan_filter", trc("inputs.key_list_filter_hint"), &s_scanFilterText);
+                                RecordConfigSearchSectionInteractionRect("inputs.keyboard_layout.popup.scan_filter");
 #ifdef TOOLSCREEN_GUI_INTEGRATION_TESTS
                                 if (const int requestedScanFilterGroup = ConsumeGuiTestKeyboardLayoutScanFilterRequest();
                                     requestedScanFilterGroup >= -1 && requestedScanFilterGroup < SG_Raw) {
@@ -4379,9 +4691,20 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                                     return true;
                                 };
 
-                                const bool isDefaultScan = !(r && r->useCustomOutput && r->customOutputScanCode != 0);
-                                if (ImGui::Selectable(tr("inputs.scan_reset_default_format", defaultPreview.c_str()).c_str(), isDefaultScan)) {
-                                    clearTriggerCustomScan();
+                                const bool isOriginalKey = !shown || (curScan == defaultScan && !isConsumeOnlyLayoutRebind(shown) &&
+                                                                      resolveTriggerVkFor(shown, s_layoutContextVk) == s_layoutContextVk);
+                                const bool restoreOriginalKey = ImGui::Selectable(
+                                    tr("inputs.pick_original_key_format", getLayoutSourceButtonLabel(s_layoutContextVk)).c_str(), isOriginalKey);
+                                RecordConfigSearchSectionInteractionRect("inputs.keyboard_layout.popup.pick_original");
+                                if (restoreOriginalKey) {
+                                    restoreOriginalOutputKey();
+                                    r = rbPtr;
+                                }
+                                if (r && r->useCustomOutput && r->customOutputScanCode != 0 && curScan != defaultScan) {
+                                    if (ImGui::Selectable(tr("inputs.scan_reset_default_format", defaultPreview.c_str()).c_str())) {
+                                        clearTriggerCustomScan();
+                                    }
+                                    if (ImGui::IsItemHovered()) { ImGui::SetTooltip("%s", trc("inputs.tooltip.scan_reset_default")); }
                                 }
 #ifdef TOOLSCREEN_GUI_INTEGRATION_TESTS
                                 if (ConsumeGuiTestKeyboardLayoutResetScanToDefaultRequest()) {
@@ -4419,11 +4742,13 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                                     if (s_scanFilterGroup >= 0 && it.group != s_scanFilterGroup) continue;
                                     const DWORD scan = it.scan;
                                     const std::string& name = it.name;
-                                    const std::string itemLabel = name + "  (" + formatScanHex(scan) + ")##scan_" + std::to_string((unsigned)scan);
+                                    const std::string itemText = name + "  (" + formatScanHex(scan) + ")";
+                                    if (!containsFilterText(itemText, s_scanFilterText)) continue;
+                                    const std::string itemLabel = itemText + "##scan_" + std::to_string((unsigned)scan);
 
                                     const bool selected = (r && r->useCustomOutput && r->customOutputScanCode == scan);
-                                    if (ImGui::Selectable(itemLabel.c_str(), selected)) {
-                                        (void)tryApplyTriggerCustomScan(scan);
+                                    if (ImGui::Selectable(itemLabel.c_str(), selected) && tryApplyTriggerCustomScan(scan)) {
+                                        ImGui::CloseCurrentPopup();
                                     }
                                 }
                                 ImGui::EndChild();
@@ -4431,7 +4756,8 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                                 ImGui::EndPopup();
                         }
 
-                        if (!layoutContextIsScrollWheel && cannotTypeFor(rbPtr, s_layoutContextVk)) {
+                        rbPtr = (idx >= 0 && idx < (int)g_config.keyRebinds.rebinds.size()) ? &g_config.keyRebinds.rebinds[idx] : nullptr;
+                        if (!layoutContextIsScrollWheel && cannotTypeFor(shownRebind(), s_layoutContextVk)) {
                             ImGui::TextDisabled(trc("inputs.cannot_type"));
                         }
 
@@ -4460,8 +4786,8 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                             }
                         }
 
-                        if (!layoutContextIsScrollWheel && layoutContextKeyIsCustom) {
-                            ImGui::SameLine();
+                        if (layoutContextKeyIsCustom) {
+                            if (!layoutContextIsScrollWheel) { ImGui::SameLine(); }
                             ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.36f, 0.14f, 0.14f, 0.90f));
                             ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.50f, 0.16f, 0.16f, 0.95f));
                             ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.28f, 0.10f, 0.10f, 1.00f));
@@ -4470,6 +4796,7 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                                 queueCustomLayoutKeyRemoval(s_layoutContextVk);
                                 ImGui::CloseCurrentPopup();
                             }
+                            RecordConfigSearchSectionInteractionRect("inputs.keyboard_layout.popup.remove_custom_key");
                             if (ImGui::IsItemHovered()) {
                                 ImGui::SetTooltip("%s", trc("inputs.tooltip.remove_custom_bind"));
                             }
@@ -4508,14 +4835,17 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                             const DWORD sourceVk = cancelled ? 0 : normalizeCapturedLayoutSourceVk(capturedVk, capturedLParam);
                             const bool existingCustomSourceKey = hasCustomLayoutSourceKey(sourceVk);
 
+                            // A key of the picture needs no second button below it.
+                            const bool shownInPicture = !existingCustomSourceKey && containsLayoutSourceKey(builtInLayoutKeys, sourceVk);
+
                             s_layoutAddCustomKeyPending = false;
-                            if (sourceVk != 0 && !existingCustomSourceKey) {
+                            if (sourceVk != 0 && !existingCustomSourceKey && !shownInPicture) {
                                 g_config.keyRebinds.layoutExtraKeys.push_back(sourceVk);
                                 g_configIsDirty = true;
                             }
 
                             if (sourceVk != 0) {
-                                openRebindContextFor(sourceVk, true);
+                                openRebindContextFor(sourceVk, !shownInPicture);
                             }
                         }
                     }
@@ -4588,7 +4918,8 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                                                          pMin, pMax);
 #endif
 
-                            const KeyRebind* rb = findRebindForKey(vk);
+                            bool inherited = false;
+                            const KeyRebind* rb = findShownRebindForKey(vk, inherited);
                             ImVec2 capMin = ImVec2(pMin.x + keyPadX, pMin.y + keyPadY);
                             ImVec2 capMax = ImVec2(pMax.x - keyPadX, pMax.y - keyPadY);
                             if (capMax.x <= capMin.x + 2.0f) {
@@ -4599,34 +4930,13 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                                 capMin.y = pMin.y;
                                 capMax.y = pMax.y;
                             }
-                            drawKeyCell(vk, keyLabel.c_str(), capMin, capMax, rb);
+                            drawKeyCell(vk, keyLabel.c_str(), capMin, capMax, rb, inherited);
 
                             if (ImGui::IsItemHovered()) {
-                                ImGui::BeginTooltip();
-                                if (isConfiguredLayoutRebind(rb, vk)) {
-                                    DWORD triggerVkTip = resolveTriggerVkFor(rb, vk);
-                                    DWORD triggerScanTip = resolveTriggerScanFor(rb, vk);
-                                    const std::string typesTip = typesValueForDisplay(rb, vk);
-                                    const std::string triggersTip = (triggerVkTip == 0)
-                                                                        ? std::string(trc("label.disabled"))
-                                                                        : normalizeMouseButtonLabel(scanCodeToDisplayName(triggerScanTip, triggerVkTip));
-                                    const std::string typesText = tr("inputs.types_format", typesTip.c_str());
-                                    ImGui::TextUnformatted(typesText.c_str());
-                                    if (hasShiftLayerOverride(rb, vk)) {
-                                        const std::string typesShiftTip = typesShiftValueForDisplay(rb, vk);
-                                        const std::string typesShiftText = tr("inputs.types_shift_format", typesShiftTip.c_str());
-                                        ImGui::TextUnformatted(typesShiftText.c_str());
-                                    }
-                                    const std::string triggersText = tr("inputs.triggers_format", triggersTip.c_str());
-                                    ImGui::TextUnformatted(triggersText.c_str());
-                                } else {
-                                    ImGui::Text("%s (%u)", keyLabel.c_str(), static_cast<unsigned>(vk));
-                                    ImGui::TextUnformatted(trc("inputs.tooltip.custom_layout_key"));
-                                }
-                                ImGui::EndTooltip();
+                                renderLayoutKeyTooltip(vk, getLayoutSourceButtonLabel(vk), rb, inherited, trc("inputs.tooltip.custom_layout_key"));
                             }
 
-                            if (ImGui::IsItemClicked(ImGuiMouseButton_Right)) {
+                            if (wasLayoutKeyClicked()) {
                                 openRebindContextFor(vk, true);
                             }
 
@@ -4724,28 +5034,29 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                             if (hasShiftLayerOverride(&r, r.fromKey)) return false;
                             return !r.enabled || !overridesDefaultLayout(r);
                         };
-                        auto renderRebindSummaryLine = [&](const KeyRebind& r) {
-                            std::string fromStr = VkToString(r.fromKey);
-                            if (isConsumeOnlySummaryRebind(r)) {
-                                ImGui::Text("%s -> %s", fromStr.c_str(), layoutNoneLabel);
-                                return;
-                            }
+                        auto rebindSummaryText = [&](const KeyRebind& r) -> std::string {
+                            const std::string fromStr = getLayoutSourceButtonLabel(r.fromKey);
+                            if (isConsumeOnlySummaryRebind(r)) return tr("inputs.rebind_row_disabled_format", fromStr);
 
-                            std::string typesStr = typesValueForDisplay(&r, r.fromKey);
+                            const DWORD triggerVk = resolveTriggerVkFor(&r, r.fromKey);
+                            const std::string triggersStr =
+                                (triggerVk == 0) ? std::string(layoutNoneLabel)
+                                                 : normalizeMouseButtonLabel(scanCodeToDisplayName(resolveTriggerScanFor(&r, r.fromKey), triggerVk));
+                            if (cannotTypeFor(&r, r.fromKey)) return tr("inputs.rebind_row_triggers_format", fromStr, triggersStr);
+
+                            const std::string typesStr = typesValueForDisplay(&r, r.fromKey);
                             if (hasShiftLayerOverride(&r, r.fromKey)) {
-                                const std::string shiftTypesStr = typesShiftValueForDisplay(&r, r.fromKey);
-                                typesStr += "/" + shiftTypesStr;
+                                return tr("inputs.rebind_row_shift_format", fromStr, typesStr, typesShiftValueForDisplay(&r, r.fromKey), triggersStr);
                             }
-
-                            DWORD triggerVk = resolveTriggerVkFor(&r, r.fromKey);
-                            std::string triggersStr = (triggerVk == 0) ? std::string(layoutNoneLabel)
-                                                                        : scanCodeToDisplayName(resolveTriggerScanFor(&r, r.fromKey), triggerVk);
-                            ImGui::Text("%s -> %s & %s", fromStr.c_str(), typesStr.c_str(), triggersStr.c_str());
+                            return tr("inputs.rebind_row_format", fromStr, typesStr, triggersStr);
                         };
 
+                        int rebindToOpen = -1;
+                        int rebindToRemove = -1;
                         auto renderRebindSummarySection = [&](const char* cursorStateId, const char* label) -> bool {
                             bool sectionShown = false;
-                            for (const auto& r : g_config.keyRebinds.rebinds) {
+                            for (int i = 0; i < (int)g_config.keyRebinds.rebinds.size(); ++i) {
+                                const KeyRebind& r = g_config.keyRebinds.rebinds[i];
                                 if (r.fromKey == 0) continue;
                                 if (r.toKey == 0 && !isConsumeOnlySummaryRebind(r)) continue;
                                 if (isNoOp(r)) continue;
@@ -4757,7 +5068,27 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                                     sectionShown = true;
                                 }
 
-                                renderRebindSummaryLine(r);
+                                ImGui::PushID(i);
+                                if (ImGui::SmallButton("X")) { rebindToRemove = i; }
+                                RecordConfigSearchSectionInteractionRect(("inputs.keyboard_layout.rebind_remove." + std::to_string(i)).c_str());
+                                if (ImGui::IsItemHovered()) { ImGui::SetTooltip("%s", trc("inputs.tooltip.remove_rebind")); }
+                                ImGui::SameLine();
+
+                                std::string rowText = rebindSummaryText(r);
+                                if (!r.enabled) {
+                                    rowText += std::string(" (") + trc("label.off") + ")";
+                                    ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
+                                }
+                                // The text can hold a typed "#", so it is not the label.
+                                const ImVec2 rowTextPos = ImGui::GetCursorScreenPos();
+                                if (ImGui::Selectable("##rebind_row")) { rebindToOpen = i; }
+                                RecordConfigSearchSectionInteractionRect(("inputs.keyboard_layout.rebind_row." + std::to_string(i)).c_str());
+                                if (ImGui::IsItemHovered()) {
+                                    ImGui::SetTooltip("%s", r.enabled ? trc("inputs.tooltip.rebind_row") : trc("inputs.rebind_is_off"));
+                                }
+                                ImGui::GetWindowDrawList()->AddText(rowTextPos, ImGui::GetColorU32(ImGuiCol_Text), rowText.c_str());
+                                if (!r.enabled) { ImGui::PopStyleColor(); }
+                                ImGui::PopID();
                             }
 
                             if (sectionShown) {
@@ -4771,23 +5102,80 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                         const struct {
                             const char* cursorStateId;
                             const char* label;
+                            int view;
                         } summarySections[] = {
-                            { kKeyRebindCursorStateAny, trc("label.default") },
-                            { kKeyRebindCursorStateCursorGrabbed, trc("inputs.rebind_layout_cursor_grabbed") },
-                            { kKeyRebindCursorStateCursorFree, trc("inputs.rebind_layout_cursor_free") },
+                            { kKeyRebindCursorStateAny, trc("label.default"), kKeyboardLayoutCursorStateViewAny },
+                            { kKeyRebindCursorStateCursorGrabbed, trc("inputs.rebind_layout_cursor_grabbed"),
+                              kKeyboardLayoutCursorStateViewCursorGrabbed },
+                            { kKeyRebindCursorStateCursorFree, trc("inputs.rebind_layout_cursor_free"), kKeyboardLayoutCursorStateViewCursorFree },
                         };
 
                         for (const auto& section : summarySections) {
+                            const bool openPending = rebindToOpen >= 0;
                             if (!renderRebindSummarySection(section.cursorStateId, section.label)) {
                                 continue;
                             }
 
+                            if (!openPending && rebindToOpen >= 0) { s_keyboardLayoutCursorStateView = section.view; }
                             anyShown = true;
                             ImGui::Spacing();
                         }
 
                         if (!anyShown) {
                             ImGui::TextDisabled(trc("inputs.no_active_rebinds"));
+                        } else {
+                            ImGui::PushTextWrapPos(0.0f);
+                            ImGui::TextDisabled("%s", trc("inputs.rebind_list_note"));
+                            ImGui::PopTextWrapPos();
+                            const bool removeAllPressed = ImGui::Button(trc("inputs.remove_all_rebinds"));
+                            RecordConfigSearchSectionInteractionRect("inputs.keyboard_layout.remove_all_rebinds");
+                            if (removeAllPressed) { ImGui::OpenPopup(trc("inputs.remove_all_rebinds_confirm")); }
+                        }
+
+                        if (rebindToOpen >= 0) {
+                            const DWORD fromVk = g_config.keyRebinds.rebinds[rebindToOpen].fromKey;
+                            s_layoutAddCustomKeyPending = false;
+                            openRebindContextFor(fromVk, !containsLayoutSourceKey(builtInLayoutKeys, fromVk));
+                            s_layoutContextPreferredIndex = rebindToOpen;
+                        } else if (rebindToRemove >= 0) {
+                            endLayoutEdit();
+                            eraseRebindIndex(rebindToRemove);
+                        }
+
+                        if (ImGui::BeginPopupModal(trc("inputs.remove_all_rebinds_confirm"), NULL,
+                                                   ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoTitleBar)) {
+                            MarkRebindBindingActive();
+                            if (ImGui::IsKeyPressed(ImGuiKey_Escape)) {
+                                s_layoutEscapeRequiresRelease = true;
+                                layoutEscapeConsumedThisFrame = true;
+                                ImGui::CloseCurrentPopup();
+                            }
+                            ImGui::TextColored(ImVec4(1.0f, 0.72f, 0.20f, 1.0f), "%s", trc("label.warning"));
+                            ImGui::TextUnformatted(trc("inputs.remove_all_rebinds_description"));
+                            ImGui::TextUnformatted(trc("label.action_cannot_be_undone"));
+                            ImGui::Separator();
+                            const bool removeAllConfirmed = ImGui::Button(trc("inputs.remove_all_rebinds"));
+                            RecordConfigSearchSectionInteractionRect("inputs.keyboard_layout.remove_all_rebinds_confirm");
+                            if (removeAllConfirmed) {
+                                endLayoutEdit();
+                                g_config.keyRebinds.rebinds.clear();
+                                s_rebindFromKeyToBind = -1;
+                                s_rebindOutputVKToBind = -1;
+                                s_rebindTextOverrideVKToBind = -1;
+                                s_rebindOutputScanToBind = -1;
+                                s_layoutContextPreferredIndex = -1;
+                                syncUnicodeEditBuffers();
+                                g_configIsDirty = true;
+                                {
+                                    std::lock_guard<std::mutex> hotkeyLock(g_hotkeyMainKeysMutex);
+                                    RebuildHotkeyMainKeys_Internal();
+                                }
+                                ImGui::CloseCurrentPopup();
+                            }
+                            ImGui::SameLine();
+                            if (ImGui::Button(trc("label.cancel"), ImVec2(120.0f * popupUiScale, 0.0f))) { ImGui::CloseCurrentPopup(); }
+                            RecordConfigSearchSectionInteractionRect("inputs.keyboard_layout.remove_all_rebinds_cancel");
+                            ImGui::EndPopup();
                         }
                     }
 
@@ -4803,7 +5191,8 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                                                             ImGui::IsPopupOpen(trc("inputs.rebind_config")) || ImGui::IsPopupOpen(trc("inputs.triggers_custom")) ||
                                                             ImGui::IsPopupOpen(trc("inputs.custom_key_input_picker")) ||
                                                             ImGui::IsPopupOpen(trc("inputs.custom_unicode")) ||
-                                                            ImGui::IsPopupOpen(trc("inputs.remove_custom_bind_confirm"));
+                                                            ImGui::IsPopupOpen(trc("inputs.remove_custom_bind_confirm")) ||
+                                                            ImGui::IsPopupOpen(trc("inputs.remove_all_rebinds_confirm"));
                     if (!blockLayoutEscapeThisFrame && !layoutEscapeConsumedThisFrame && escapePressedThisFrame && !anyRebindBindUiActiveAfter) {
                         s_keyboardLayoutOpen = false;
                     }

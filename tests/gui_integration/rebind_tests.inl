@@ -2827,11 +2827,13 @@ void RunKeyRebindGuiKeyboardLayoutCursorStateOwnOutputTest(TestRunMode runMode =
             RenderKeyboardInputsFrame(window);
             SubmitKeyboardBindingEvent(kBuiltInLayoutSourceVk);
             RenderKeyboardInputsFrame(window);
+            Expect(g_config.keyRebinds.layoutExtraKeys.empty(),
+                "Expected Add Custom Bind not to add a second button for a key that the keyboard already shows.");
 
-            Expect(g_config.keyRebinds.layoutExtraKeys.size() == 1,
-                "Expected adding a built-in key through Add Custom Bind to store one explicit custom layout key.");
-            Expect(g_config.keyRebinds.layoutExtraKeys.front() == kBuiltInLayoutSourceVk,
-                "Expected Add Custom Bind to store F1 as an explicit custom layout key.");
+            // Older versions saved such keys.
+            g_config.keyRebinds.layoutExtraKeys = { kBuiltInLayoutSourceVk };
+            RenderKeyboardInputsFrame(window);
+            RenderKeyboardInputsFrame(window);
 
             const std::string customKeyRectId =
              std::string("inputs.keyboard_layout.custom_key.") + std::to_string(static_cast<unsigned>(kBuiltInLayoutSourceVk));
@@ -3325,6 +3327,7 @@ void RunKeyRebindGuiKeyboardLayoutCancelKeepsRebindTest(TestRunMode runMode = Te
     };
     typeCharacter("U+zz");
     expectUnchanged("Applying text that is not a character");
+    ClickKeyboardLayoutRect(window, popup + "unicode_cancel"); // The window stays open and shows why.
     typeCharacter("\\u00E9");
     Expect(rebinds.size() == 1 && rebinds.front().customOutputUnicode == 0xE9, "Expected \\u00E9 to be read as a character code.");
     Expect(!rebinds.front().baseOutputDisabled, "Expected a new character to turn typing back on.");

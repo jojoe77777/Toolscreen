@@ -19,38 +19,6 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.general"))) {
         HelpMarker(trc("general.tooltip.go_borderless"));
     }
 
-    auto RenderInlineHotkeyBinding = [&](const std::string& targetModeId, const char* label) {
-        int hotkeyIdx = -1;
-        for (size_t i = 0; i < g_config.hotkeys.size(); ++i) {
-            if (EqualsIgnoreCase(g_config.hotkeys[i].mainMode, "Fullscreen") &&
-                EqualsIgnoreCase(g_config.hotkeys[i].secondaryMode, targetModeId)) {
-                hotkeyIdx = static_cast<int>(i);
-                break;
-            }
-        }
-
-        ImGui::SameLine();
-        ImGui::Text(trc("label.hotkey"));
-        ImGui::SameLine();
-
-        if (hotkeyIdx != -1) {
-            std::string keyStr = GetKeyComboString(g_config.hotkeys[hotkeyIdx].keys);
-            bool isBinding = (s_mainHotkeyToBind == hotkeyIdx);
-            const char* buttonLabel = isBinding ? "[Press Keys...]" : (keyStr.empty() ? "[Click to Bind]" : keyStr.c_str());
-
-            ImGui::PushID(label);
-            if (ImGui::Button(buttonLabel, ImVec2(120, 0))) {
-                s_mainHotkeyToBind = hotkeyIdx;
-                s_altHotkeyToBind = { -1, -1 };
-                s_exclusionToBind = { -1, -1 };
-                MarkHotkeyBindingActive();
-            }
-            ImGui::PopID();
-        } else {
-            ImGui::TextDisabled("[No hotkey]");
-        }
-    };
-
     auto EnsureModeExists = [&](const std::string& modeId, int width, int height) {
         for (const auto& mode : g_config.modes) {
             if (EqualsIgnoreCase(mode.id, modeId)) return;
@@ -147,7 +115,7 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.general"))) {
 
         std::string keyStr = GetKeyComboString(g_config.hotkeys[hotkeyIdx].keys);
         bool isBinding = (s_mainHotkeyToBind == hotkeyIdx);
-        const char* buttonLabel = isBinding ? "[Press Keys...]" : (keyStr.empty() ? "[Click to Bind]" : keyStr.c_str());
+        const char* buttonLabel = isBinding ? trc("hotkeys.press_keys") : (keyStr.empty() ? trc("hotkeys.click_to_bind") : keyStr.c_str());
 
         ImGui::PushID(label);
         const ImGuiStyle& hotkeyStyle = ImGui::GetStyle();
@@ -437,39 +405,44 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.general"))) {
     ImGui::SameLine();
     HelpMarker(trc("general.sens.tooltip.global_sensitivity"));
 
-    {
-        ModeConfig* eyezoomMode = GetModeConfig("EyeZoom");
-        if (eyezoomMode) {
-            RawInputSensitivityNote();
-            ImGui::Text(trc("general.eyezoom_sensitivity"));
-            ImGui::SameLine();
-            ImGui::SetNextItemWidth(200);
-            if (ImGui::SliderFloat("##eyezoomSensBasic", &eyezoomMode->modeSensitivity, 0.001f, 10.0f, "%.3fx")) {
-                if (eyezoomMode->modeSensitivity < 0.001f) eyezoomMode->modeSensitivity = 0.001f;
-                eyezoomMode->sensitivityOverrideEnabled = true;
-                g_configIsDirty = true;
-            }
-            ImGui::SameLine();
-            HelpMarker(trc("general.sens.tooltip.eyezoom_sensitivity"));
-        }
-    }
+    const auto RenderModeSensitivity = [&](const char* modeId, const char* label, const char* sliderId, const char* tooltip, const char* useGlobalId) {
+        ModeConfig* mode = GetModeConfig(modeId);
+        if (!mode) { return; }
 
-    {
-        ModeConfig* preemptiveMode = GetModeConfig("Preemptive");
-        if (preemptiveMode) {
-            RawInputSensitivityNote();
-            ImGui::Text(trc("general.preemptive_sensitivity"));
-            ImGui::SameLine();
-            ImGui::SetNextItemWidth(200);
-            if (ImGui::SliderFloat("##preemptiveSensBasic", &preemptiveMode->modeSensitivity, 0.001f, 10.0f, "%.3fx")) {
-                if (preemptiveMode->modeSensitivity < 0.001f) preemptiveMode->modeSensitivity = 0.001f;
-                preemptiveMode->sensitivityOverrideEnabled = true;
+        RawInputSensitivityNote();
+        ImGui::Text("%s", label);
+        ImGui::SameLine();
+        ImGui::SetNextItemWidth(200);
+        // With separate X and Y values this one is not used.
+        const bool separateXY = mode->separateXYSensitivity;
+        if (separateXY) { ImGui::BeginDisabled(); }
+        if (ImGui::SliderFloat(sliderId, &mode->modeSensitivity, 0.001f, 10.0f, "%.3fx")) {
+            if (mode->modeSensitivity < 0.001f) mode->modeSensitivity = 0.001f;
+            mode->sensitivityOverrideEnabled = true;
+            g_configIsDirty = true;
+        }
+        if (separateXY) { ImGui::EndDisabled(); }
+        ImGui::SameLine();
+        HelpMarker(tooltip);
+
+        ImGui::SameLine();
+        if (mode->sensitivityOverrideEnabled) {
+            if (ImGui::Button((tr("general.use_global_sensitivity") + "##" + modeId).c_str())) {
+                mode->sensitivityOverrideEnabled = false;
                 g_configIsDirty = true;
             }
-            ImGui::SameLine();
-            HelpMarker(trc("general.sens.tooltip.preemptive_sensitivity"));
+            RecordConfigSearchSectionInteractionRect(useGlobalId);
+            if (ImGui::IsItemHovered()) { ImGui::SetTooltip("%s", trc("general.tooltip.use_global_sensitivity")); }
+        } else {
+            ImGui::TextDisabled("%s", trc("general.global_sensitivity_applies"));
         }
-    }
+        if (separateXY) { ImGui::TextDisabled("%s", trc("general.separate_xy_sensitivity_note")); }
+    };
+
+    RenderModeSensitivity("EyeZoom", trc("general.eyezoom_sensitivity"), "##eyezoomSensBasic",
+                          trc("general.sens.tooltip.eyezoom_sensitivity"), "general.eyezoom_use_global");
+    RenderModeSensitivity("Preemptive", trc("general.preemptive_sensitivity"), "##preemptiveSensBasic",
+                          trc("general.sens.tooltip.preemptive_sensitivity"), "general.preemptive_use_global");
 
     ImGui::Separator();
     ImGui::SeparatorText(trc("label.overlays"));

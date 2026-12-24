@@ -63,6 +63,12 @@ bool CheckAsyncImagePicker(const std::string& pickerId, std::string& outPath, st
 
 // Drops everything but the site name from browser overlay URLs, and their CSS, before a public upload.
 void RedactBrowserOverlaySecrets(Config& config);
+// Hides the url and customCss values in the text of a config.toml that may not parse.
+std::string RedactBrowserOverlayLines(const std::string& toml);
+#ifdef TOOLSCREEN_GUI_INTEGRATION_TESTS
+// Forgets the size and position that the settings window got from the user.
+void ResetSettingsWindowPlacementForTest();
+#endif
 // The upload answer without the token that lets anyone delete the paste.
 std::string RedactMclogsResponse(const std::string& responseBody);
 // Cuts whole lines from the middle of a log that is too long. Most of the room goes to the newest lines.

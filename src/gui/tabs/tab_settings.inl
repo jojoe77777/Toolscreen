@@ -29,8 +29,11 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.other"))) {
         trc("settings.hide_animations_in_game"),
         trc("settings.enable_virtual_camera"),
         trc("settings.capture_fake_cursor_overlay"),
+        "hide animations",
         "capture",
         "streaming",
+        "discord",
+        "obs",
         "virtual camera",
         "cursor"
     });
@@ -53,14 +56,32 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.other"))) {
     });
     const bool showStartupIndicatorSection = ShouldRenderConfigSearchSection(
         showAllSettingsSections,
-        {"startup", "indicator", "toast", "reminder", "hotkey", "welcome", "launch", "preview", "scale"});
+        {
+            trc("startup_indicator.section"),
+            trc("startup_indicator.none"),
+            trc("startup_indicator.shortcut_reminder"),
+            trc("startup_indicator.custom"),
+            trc("startup_indicator.image_path"),
+            trc("startup_indicator.scale"),
+            trc("startup_indicator.preview"),
+            "startup",
+            "indicator",
+            "toast",
+            "reminder",
+            "hotkey",
+            "welcome",
+            "launch",
+            "preview",
+            "scale"
+        });
     const bool showFontSection = ShouldRenderConfigSearchSection(showAllSettingsSections, {
         trc("label.font"),
         trc("label.font_path"),
         trc("label.scale"),
         "font",
         "font path",
-        "gui scale"
+        "gui scale",
+        "text size"
     });
     const bool showAllDebugSections = showAllSettingsSections ||
                                       (IsConfigGuiSearchActive() && DoesActiveConfigSearchMatch({
@@ -73,6 +94,8 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.other"))) {
     const bool showDebugOptionsSection = ShouldRenderConfigSearchSection(showAllDebugSections, {
         trc("settings.debug_options"),
         trc("settings.mirrors_match_colorspace"),
+        trc("settings.mirrors_assume_srgb"),
+        trc("settings.mirrors_assume_linear"),
         trc("settings.limit_capture_framerate"),
         trc("settings.delay_rendering_until_finished"),
         trc("settings.show_performance_overlay"),
@@ -81,6 +104,8 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.other"))) {
         trc("settings.show_hotkey_debug"),
         trc("settings.fake_cursor_overlay"),
         trc("settings.show_texture_grid"),
+        trc("settings.disable_hook_chaining"),
+        "gamma",
         "profiler",
         "debug"
     });
@@ -101,6 +126,8 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.other"))) {
         trc("settings.log_hotkey"),
         trc("settings.log_obs"),
         trc("settings.log_window_overlay"),
+        trc("settings.log_browser_overlay"),
+        trc("settings.log_ninjabrain"),
         trc("settings.log_file_monitor"),
         trc("settings.log_image_monitor"),
         trc("settings.log_performance"),
@@ -122,8 +149,8 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.other"))) {
 
         bool driverInstalled = IsVirtualCameraDriverInstalled();
         bool inUseByOBS = driverInstalled && IsVirtualCameraInUseByOBS();
-        ImGui::BeginDisabled(!driverInstalled || inUseByOBS);
         bool vcEnabled = g_config.debug.virtualCameraEnabled;
+        ImGui::BeginDisabled(!vcEnabled && (!driverInstalled || inUseByOBS));
         if (ImGui::Checkbox(trc("settings.enable_virtual_camera"), &vcEnabled)) {
             g_config.debug.virtualCameraEnabled = vcEnabled;
             g_configIsDirty = true;
@@ -137,6 +164,7 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.other"))) {
                 StopVirtualCamera();
             }
         }
+        RecordConfigSearchSectionInteractionRect("settings.virtual_camera");
 
         ImGui::EndDisabled();
         ImGui::SameLine();
@@ -146,6 +174,23 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.other"))) {
             ImGui::TextDisabled(trc("settings.virtual.camera_in_use"));
         } else {
             HelpMarker(trc("settings.tooltip.virtual_camera"));
+        }
+        if (vcEnabled && driverInstalled && !inUseByOBS) {
+            uint32_t runningWidth = 0;
+            uint32_t runningHeight = 0;
+            const bool running = GetVirtualCameraResolution(runningWidth, runningHeight);
+            const std::string problem = running ? std::string() : GetVirtualCameraError();
+            ImGui::Indent();
+            if (running) {
+                ImGui::TextDisabled("%s", trc("settings.virtual.running", runningWidth, runningHeight));
+            } else if (!problem.empty()) {
+                ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.6f, 0.2f, 1.0f));
+                ImGui::TextWrapped("%s", problem.c_str());
+                ImGui::PopStyleColor();
+            } else {
+                ImGui::TextDisabled("%s", trc("settings.virtual.starting"));
+            }
+            ImGui::Unindent();
         }
 
         if (ImGui::Checkbox(trc("settings.capture_fake_cursor_overlay"), &g_config.captureFakeCursor)) {
@@ -299,7 +344,7 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.other"))) {
         if (usingCustomMainGuiFont) {
             ImGui::Text(trc("label.font_path"));
             RenderCustomFontPathEditor("##AdvancedFontPath", "##AdvancedMainGuiFont", 300.0f, mainGuiFontOptions,
-                                       g_config.fontPath, s_mainGuiFontPickerState, "Select Main GUI Font",
+                                       g_config.fontPath, s_mainGuiFontPickerState, trc("label.select_main_gui_font"),
                                        applyMainGuiFontChange);
         }
 
@@ -488,6 +533,12 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.other"))) {
             if (ImGui::Checkbox(trc("settings.show_texture_grid"), &g_config.debug.showTextureGrid)) { g_configIsDirty = true; }
             ImGui::SameLine();
             HelpMarker(trc("settings.tooltip.show_texture_grid"));
+            ImGui::BeginDisabled(GetRenderBackend() == RenderBackend::Vulkan);
+            if (ImGui::Checkbox(trc("settings.disable_hook_chaining"), &g_config.disableHookChaining)) { g_configIsDirty = true; }
+            RecordConfigSearchSectionInteractionRect("settings.disable_hook_chaining");
+            ImGui::EndDisabled();
+            ImGui::SameLine();
+            HelpMarker(trc("settings.tooltip.disable_hook_chaining"));
         }
 
         if (showDebugVideoMemorySection) {

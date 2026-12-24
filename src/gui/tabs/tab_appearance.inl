@@ -11,18 +11,31 @@
                     trc("appearance.dracula"),
                     trc("appearance.nord"),
                     trc("appearance.solarized"),
+                    trc("appearance.monokai"),
+                    trc("appearance.catppuccin"),
+                    trc("appearance.one_dark"),
+                    trc("appearance.gruvbox"),
+                    trc("appearance.tokyo_night"),
+                    trc("appearance.purple"),
+                    trc("appearance.pink"),
+                    trc("appearance.blue"),
+                    trc("appearance.teal"),
                     trc("appearance.red"),
                     trc("appearance.green"),
+                    trc("appearance.custom"),
                     trc("appearance.reset_to_default_dark"),
                     "theme",
                     "themes",
+                    "preset",
+                    "reset",
                     "color scheme"
                 });
                 const bool showAllAppearanceColorSections = showAllAppearanceSections ||
                                                             (IsConfigGuiSearchActive() &&
                                                              DoesActiveConfigSearchMatch({
                                                                  trc("appearance.custom_colors"),
-                                                                 "custom colors"
+                                                                 "custom colors",
+                                                                 "colors"
                                                              }));
                 const bool showAppearanceWindowSection = ShouldRenderConfigSearchSection(showAllAppearanceColorSections, {
                     trc("appearance.window"),
@@ -119,25 +132,34 @@
                     ImGui::SameLine();
                     HelpMarker(trc("appearance.tooltip.reset_themes"));
 
-                if (ImGui::Button(trc("appearance.dark"))) {
+                const auto themeButton = [](const char* label, const char* themeName) {
+                    const bool active = g_config.appearance.theme == themeName;
+                    if (active) { ImGui::PushStyleColor(ImGuiCol_Button, ImGui::GetStyleColorVec4(ImGuiCol_ButtonActive)); }
+                    const bool clicked = ImGui::Button(label);
+                    if (active) { ImGui::PopStyleColor(); }
+                    RecordConfigSearchSectionInteractionRect((std::string("appearance.theme.") + themeName).c_str());
+                    return clicked;
+                };
+
+                if (themeButton(trc("appearance.dark"), "Dark")) {
                     ImGui::StyleColorsDark();
                     g_config.appearance.theme = "Dark";
                     SaveTheme();
                 }
                 ImGui::SameLine();
-                if (ImGui::Button(trc("appearance.light"))) {
+                if (themeButton(trc("appearance.light"), "Light")) {
                     ImGui::StyleColorsLight();
                     g_config.appearance.theme = "Light";
                     SaveTheme();
                 }
                 ImGui::SameLine();
-                if (ImGui::Button(trc("appearance.classic"))) {
+                if (themeButton(trc("appearance.classic"), "Classic")) {
                     ImGui::StyleColorsClassic();
                     g_config.appearance.theme = "Classic";
                     SaveTheme();
                 }
                 ImGui::SameLine();
-                if (ImGui::Button(trc("appearance.dracula"))) {
+                if (themeButton(trc("appearance.dracula"), "Dracula")) {
                     ImGuiStyle& style = ImGui::GetStyle();
                     ImGui::StyleColorsDark();
                     style.Colors[ImGuiCol_WindowBg] = ImVec4(0.16f, 0.16f, 0.21f, 1.00f);
@@ -169,7 +191,7 @@
                     SaveTheme();
                 }
 
-                if (ImGui::Button(trc("appearance.nord"))) {
+                if (themeButton(trc("appearance.nord"), "Nord")) {
                     ImGuiStyle& style = ImGui::GetStyle();
                     ImGui::StyleColorsDark();
                     style.Colors[ImGuiCol_WindowBg] = ImVec4(0.18f, 0.20f, 0.25f, 1.00f);
@@ -201,7 +223,7 @@
                     SaveTheme();
                 }
                 ImGui::SameLine();
-                if (ImGui::Button(trc("appearance.solarized"))) {
+                if (themeButton(trc("appearance.solarized"), "Solarized")) {
                     ImGuiStyle& style = ImGui::GetStyle();
                     ImGui::StyleColorsDark();
                     style.Colors[ImGuiCol_WindowBg] = ImVec4(0.00f, 0.17f, 0.21f, 1.00f);
@@ -233,7 +255,7 @@
                     SaveTheme();
                 }
                 ImGui::SameLine();
-                if (ImGui::Button(trc("appearance.monokai"))) {
+                if (themeButton(trc("appearance.monokai"), "Monokai")) {
                     ImGuiStyle& style = ImGui::GetStyle();
                     ImGui::StyleColorsDark();
                     style.Colors[ImGuiCol_WindowBg] = ImVec4(0.15f, 0.15f, 0.13f, 1.00f);
@@ -265,7 +287,7 @@
                     SaveTheme();
                 }
                 ImGui::SameLine();
-                if (ImGui::Button(trc("appearance.catppuccin"))) {
+                if (themeButton(trc("appearance.catppuccin"), "Catppuccin")) {
                     ImGuiStyle& style = ImGui::GetStyle();
                     ImGui::StyleColorsDark();
                     style.Colors[ImGuiCol_WindowBg] = ImVec4(0.12f, 0.12f, 0.18f, 1.00f);
@@ -297,7 +319,7 @@
                     SaveTheme();
                 }
 
-                if (ImGui::Button(trc("appearance.one_dark"))) {
+                if (themeButton(trc("appearance.one_dark"), "One Dark")) {
                     ImGuiStyle& style = ImGui::GetStyle();
                     ImGui::StyleColorsDark();
                     style.Colors[ImGuiCol_WindowBg] = ImVec4(0.16f, 0.18f, 0.21f, 1.00f);
@@ -329,7 +351,7 @@
                     SaveTheme();
                 }
                 ImGui::SameLine();
-                if (ImGui::Button(trc("appearance.gruvbox"))) {
+                if (themeButton(trc("appearance.gruvbox"), "Gruvbox")) {
                     ImGuiStyle& style = ImGui::GetStyle();
                     ImGui::StyleColorsDark();
                     style.Colors[ImGuiCol_WindowBg] = ImVec4(0.16f, 0.15f, 0.13f, 1.00f);
@@ -361,7 +383,7 @@
                     SaveTheme();
                 }
                 ImGui::SameLine();
-                if (ImGui::Button(trc("appearance.tokyo_night"))) {
+                if (themeButton(trc("appearance.tokyo_night"), "Tokyo Night")) {
                     ImGuiStyle& style = ImGui::GetStyle();
                     ImGui::StyleColorsDark();
                     style.Colors[ImGuiCol_WindowBg] = ImVec4(0.10f, 0.11f, 0.17f, 1.00f);
@@ -393,7 +415,7 @@
                     SaveTheme();
                 }
 
-                if (ImGui::Button(trc("appearance.purple"))) {
+                if (themeButton(trc("appearance.purple"), "Purple")) {
                     ImGuiStyle& style = ImGui::GetStyle();
                     ImGui::StyleColorsDark();
                     style.Colors[ImGuiCol_WindowBg] = ImVec4(0.10f, 0.08f, 0.14f, 1.00f);
@@ -421,7 +443,7 @@
                     SaveTheme();
                 }
                 ImGui::SameLine();
-                if (ImGui::Button(trc("appearance.pink"))) {
+                if (themeButton(trc("appearance.pink"), "Pink")) {
                     ImGuiStyle& style = ImGui::GetStyle();
                     ImGui::StyleColorsDark();
                     style.Colors[ImGuiCol_WindowBg] = ImVec4(0.12f, 0.08f, 0.10f, 1.00f);
@@ -449,7 +471,7 @@
                     SaveTheme();
                 }
                 ImGui::SameLine();
-                if (ImGui::Button(trc("appearance.blue"))) {
+                if (themeButton(trc("appearance.blue"), "Blue")) {
                     ImGuiStyle& style = ImGui::GetStyle();
                     ImGui::StyleColorsDark();
                     style.Colors[ImGuiCol_WindowBg] = ImVec4(0.08f, 0.10f, 0.14f, 1.00f);
@@ -477,7 +499,7 @@
                     SaveTheme();
                 }
                 ImGui::SameLine();
-                if (ImGui::Button(trc("appearance.teal"))) {
+                if (themeButton(trc("appearance.teal"), "Teal")) {
                     ImGuiStyle& style = ImGui::GetStyle();
                     ImGui::StyleColorsDark();
                     style.Colors[ImGuiCol_WindowBg] = ImVec4(0.08f, 0.12f, 0.12f, 1.00f);
@@ -505,7 +527,7 @@
                     SaveTheme();
                 }
                 ImGui::SameLine();
-                if (ImGui::Button(trc("appearance.red"))) {
+                if (themeButton(trc("appearance.red"), "Red")) {
                     ImGuiStyle& style = ImGui::GetStyle();
                     ImGui::StyleColorsDark();
                     style.Colors[ImGuiCol_WindowBg] = ImVec4(0.12f, 0.08f, 0.08f, 1.00f);
@@ -533,7 +555,7 @@
                     SaveTheme();
                 }
                 ImGui::SameLine();
-                if (ImGui::Button(trc("appearance.green"))) {
+                if (themeButton(trc("appearance.green"), "Green")) {
                     ImGuiStyle& style = ImGui::GetStyle();
                     ImGui::StyleColorsDark();
                     style.Colors[ImGuiCol_WindowBg] = ImVec4(0.08f, 0.12f, 0.08f, 1.00f);
@@ -559,6 +581,18 @@
                     style.Colors[ImGuiCol_CheckMark] = ImVec4(0.50f, 1.00f, 0.50f, 1.00f);
                     g_config.appearance.theme = "Green";
                     SaveTheme();
+                }
+
+                // Presets keep the custom colors, so this can bring them back. Editing a color of a preset replaces them.
+                ImGui::BeginDisabled(g_config.appearance.customColors.empty());
+                if (themeButton(trc("appearance.custom"), "Custom")) {
+                    g_config.appearance.theme = "Custom";
+                    ApplyAppearanceConfig();
+                    SaveTheme();
+                }
+                ImGui::EndDisabled();
+                if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+                    ImGui::SetTooltip("%s", trc("appearance.tooltip.custom"));
                 }
 
                     ImGui::Spacing();
@@ -927,15 +961,30 @@
                 ImGui::Spacing();
 
                 if (showColorSchemeSection) {
-                    if (ImGui::Button(trc("appearance.reset_to_default_dark"))) {
-                        ImGui::StyleColorsDark();
-                        g_config.appearance.theme = "Dark";
-                        g_config.appearance.customColors.clear();
-                        g_configIsDirty = true;
-                        SaveTheme();
-                    }
+                    if (ImGui::Button(trc("appearance.reset_to_default_dark"))) { ImGui::OpenPopup(trc("appearance.reset_popup")); }
+                    RecordConfigSearchSectionInteractionRect("appearance.reset");
                     ImGui::SameLine();
                     HelpMarker(trc("appearance.tooltip.reset_to_default_dark"));
+
+                    if (ImGui::BeginPopupModal(trc("appearance.reset_popup"), NULL, ImGuiWindowFlags_AlwaysAutoResize)) {
+                        ImGui::TextColored(ImVec4(1.0f, 0.7f, 0.0f, 1.0f), "%s", trc("label.warning"));
+                        ImGui::TextUnformatted(trc("appearance.reset_warning"));
+                        ImGui::TextUnformatted(trc("label.action_cannot_be_undone"));
+                        ImGui::Separator();
+                        if (ImGui::Button(trc("button.confirm_reset"), ImVec2(120, 0))) {
+                            ImGui::StyleColorsDark();
+                            g_config.appearance.theme = "Dark";
+                            g_config.appearance.customColors.clear();
+                            g_configIsDirty = true;
+                            SaveTheme();
+                            ImGui::CloseCurrentPopup();
+                        }
+                        RecordConfigSearchSectionInteractionRect("appearance.reset_confirm");
+                        ImGui::SetItemDefaultFocus();
+                        ImGui::SameLine();
+                        if (ImGui::Button(trc("button.cancel"), ImVec2(120, 0))) { ImGui::CloseCurrentPopup(); }
+                        ImGui::EndPopup();
+                    }
                 }
 
                 ImGui::EndTabItem();

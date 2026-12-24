@@ -2,19 +2,20 @@ if (BeginSelectableSettingsNestedTabItem(trc("tabs.images"))) {
     g_currentlyEditingMirror = "";
 
     static std::string scrollToThisFrame = "";
+    static std::string newImageToOpen;
+    if (!newImageToOpen.empty()) { scrollToThisFrame = std::exchange(newImageToOpen, {}); }
     if (!g_scrollToImageName.empty()) {
         scrollToThisFrame = g_scrollToImageName;
         g_scrollToImageName.clear();
     }
 
     SliderCtrlClickTip();
-    const std::string g_currentModeId = GetPublishedCurrentModeId();
-
-    ImGui::TextColored(ImVec4(0.7f, 0.9f, 0.7f, 1.0f),
-                       trc("images.tooltip"));
+    RenderOverlaysHiddenWarning(g_imageOverlaysVisible);
+    RenderOverlayDragHint();
     ImGui::Separator();
 
     int image_to_remove = -1;
+    int imageToDuplicate = -1;
     for (size_t i = 0; i < g_config.images.size(); ++i) {
         auto& img = g_config.images[i];
         ImGui::PushID(static_cast<int>(i));
@@ -30,6 +31,7 @@ if (BeginSelectableSettingsNestedTabItem(trc("tabs.images"))) {
         if (ImGui::BeginPopupModal(img_popup_id.c_str(), NULL, ImGuiWindowFlags_AlwaysAutoResize)) {
             const std::string deleteImageConfirm = tr("images.delete_images_confirm", img.name.c_str());
             ImGui::TextWrapped("%s", deleteImageConfirm.c_str());
+            RenderOverlayDeleteDetails(ModeSourceType::Image, img.name);
             ImGui::Separator();
             if (ImGui::Button(trc("button.ok"), ImVec2(120, 0))) {
                 image_to_remove = (int)i;
@@ -43,8 +45,6 @@ if (BeginSelectableSettingsNestedTabItem(trc("tabs.images"))) {
 
         ImGui::SameLine();
 
-        std::string oldImageName = img.name;
-
         if (scrollToThisFrame == img.name) {
             ImGui::SetNextItemOpen(true, ImGuiCond_Always);
         }
@@ -55,6 +55,10 @@ if (BeginSelectableSettingsNestedTabItem(trc("tabs.images"))) {
             ImGui::SetScrollHereY(0.3f);
             scrollToThisFrame = "";
         }
+        RenderOverlayUnusedNote(ModeSourceType::Image, img.name);
+
+        // Collapsing the section hides the name field before it can report the end of the edit.
+        if (!node_open && s_overlayNameEdits[(int)ModeSourceType::Image].index == (int)i) { FinishOverlayNameEdit(ModeSourceType::Image); }
 
         if (node_open) {
             if (img.relativeTo == "topLeft") {
@@ -74,35 +78,17 @@ if (BeginSelectableSettingsNestedTabItem(trc("tabs.images"))) {
                 g_configIsDirty = true;
             }
 
-            bool hasDuplicate = HasDuplicateImageName(img.name, i);
+            std::string imageName = GetOverlayNameEditText(ModeSourceType::Image, (int)i, img.name);
+            bool hasDuplicate = HasDuplicateImageName(imageName, i);
             if (hasDuplicate) {
                 ImGui::PushStyleColor(ImGuiCol_FrameBg, ImVec4(0.6f, 0.2f, 0.2f, 1.0f));
                 ImGui::PushStyleColor(ImGuiCol_FrameBgHovered, ImVec4(0.7f, 0.3f, 0.3f, 1.0f));
                 ImGui::PushStyleColor(ImGuiCol_FrameBgActive, ImVec4(0.8f, 0.3f, 0.3f, 1.0f));
             }
 
-            if (ImGui::InputText(trc("images.name"), &img.name)) {
-                if (!HasDuplicateImageName(img.name, i)) {
-                    g_configIsDirty = true;
-                    if (oldImageName != img.name) {
-                        for (auto& mode : g_config.modes) {
-                            RenameModeSource(mode, ModeSourceType::Image, oldImageName, img.name);
-                        }
-                        // Render looks images up by name; re-key the loaded texture so it stays visible.
-                        {
-                            std::lock_guard<std::mutex> imageLock(g_userImagesMutex);
-                            auto it = g_userImages.find(oldImageName);
-                            if (it != g_userImages.end() && g_userImages.find(img.name) == g_userImages.end()) {
-                                auto node = g_userImages.extract(it);
-                                node.key() = img.name;
-                                g_userImages.insert(std::move(node));
-                            }
-                        }
-                    }
-                } else {
-                    img.name = oldImageName;
-                }
-            }
+            ImGui::InputText(trc("images.name"), &imageName);
+            RecordConfigSearchSectionInteractionRect("images.name");
+            UpdateOverlayNameEdit(ModeSourceType::Image, (int)i, img.name, imageName);
 
             if (hasDuplicate) { ImGui::PopStyleColor(3); }
 
@@ -111,9 +97,20 @@ if (BeginSelectableSettingsNestedTabItem(trc("tabs.images"))) {
                 ImGui::TextColored(ImVec4(1.0f, 0.3f, 0.3f, 1.0f), trc("images.name_duplicate"));
             }
 
+            if (ImGui::Button(trc("button.duplicate"))) { imageToDuplicate = (int)i; }
+            RecordConfigSearchSectionInteractionRect("images.duplicate");
+            RenderOverlayModesEditor(ModeSourceType::Image, img.name);
+
             std::string imgErrorKey = "img_" + img.name;
+            const std::string oldPath = img.path;
             if (RenderMaskedPathInput(trc("images.path"), img.path)) {
-                ClearImageError(imgErrorKey);
+                const std::string error = ValidateImageFile(img.path, g_toolscreenPath);
+                if (!error.empty()) {
+                    SetImageError(imgErrorKey, error);
+                } else {
+                    ClearImageError(imgErrorKey);
+                    if (img.path != oldPath) { LoadImageAsync(DecodedImageData::UserImage, img.name, img.path, g_toolscreenPath); }
+                }
                 g_configIsDirty = true;
             }
             ImGui::SameLine();
@@ -368,6 +365,15 @@ if (BeginSelectableSettingsNestedTabItem(trc("tabs.images"))) {
         }
         ImGui::PopID();
     }
+    if (imageToDuplicate != -1) {
+        ImageConfig copy = g_config.images[imageToDuplicate];
+        copy.name = MakeCopyItemName(copy.name, g_config.images.size(), &HasDuplicateImageName);
+        AddOverlayToCurrentMode(ModeSourceType::Image, copy.name);
+        if (!copy.path.empty()) { LoadImageAsync(DecodedImageData::UserImage, copy.name, copy.path, g_toolscreenPath); }
+        newImageToOpen = copy.name;
+        g_config.images.push_back(std::move(copy));
+        g_configIsDirty = true;
+    }
     if (image_to_remove != -1) {
         std::string deletedImageName = g_config.images[image_to_remove].name;
         g_config.images.erase(g_config.images.begin() + image_to_remove);
@@ -386,15 +392,7 @@ if (BeginSelectableSettingsNestedTabItem(trc("tabs.images"))) {
         newImg.relativeTo = "centerViewport";
         g_config.images.push_back(newImg);
         g_configIsDirty = true;
-
-        if (!g_currentModeId.empty()) {
-            for (auto& mode : g_config.modes) {
-                if (mode.id == g_currentModeId) {
-                    AddModeSource(mode, ModeSourceType::Image, newImg.name);
-                    break;
-                }
-            }
-        }
+        AddOverlayToCurrentMode(ModeSourceType::Image, newImg.name);
     }
 
     ImGui::SameLine();

@@ -6,10 +6,16 @@ if (BeginSelectableSettingsNestedTabItem(trc("tabs.browser_overlays"))) {
 
     g_currentlyEditingMirror = "";
 
+    static std::string newBrowserOverlayToOpen;
+    std::string scrollToBrowserOverlayThisFrame = std::exchange(newBrowserOverlayToOpen, {});
+    if (!g_scrollToBrowserOverlayName.empty()) { scrollToBrowserOverlayThisFrame = std::exchange(g_scrollToBrowserOverlayName, {}); }
+
     SliderCtrlClickTip();
-    const std::string g_currentModeId = GetPublishedCurrentModeId();
+    RenderOverlayDragHint();
+    ImGui::Separator();
 
     int browserOverlayToRemove = -1;
+    int browserOverlayToDuplicate = -1;
     for (size_t i = 0; i < g_config.browserOverlays.size(); ++i) {
         auto& overlay = g_config.browserOverlays[i];
         ImGui::PushID((int)i);
@@ -23,6 +29,7 @@ if (BeginSelectableSettingsNestedTabItem(trc("tabs.browser_overlays"))) {
         std::string popupId = (tr("browser.overlays_delete") + "##" + std::to_string(i));
         if (ImGui::BeginPopupModal(popupId.c_str(), NULL, ImGuiWindowFlags_AlwaysAutoResize)) {
             ImGui::TextWrapped("%s", trc("browser.tooltip_delete", overlay.name));
+            RenderOverlayDeleteDetails(ModeSourceType::BrowserOverlay, overlay.name);
             ImGui::Separator();
             if (ImGui::Button(trc("button.ok"), ImVec2(120, 0))) {
                 browserOverlayToRemove = (int)i;
@@ -37,7 +44,11 @@ if (BeginSelectableSettingsNestedTabItem(trc("tabs.browser_overlays"))) {
 
         ImGui::SameLine();
 
+        const bool isScrollTarget = !scrollToBrowserOverlayThisFrame.empty() && overlay.name == scrollToBrowserOverlayThisFrame;
+        if (isScrollTarget) { ImGui::SetNextItemOpen(true, ImGuiCond_Always); }
         bool nodeOpen = ImGui::TreeNodeEx("##browser_overlay_node", ImGuiTreeNodeFlags_SpanAvailWidth, "%s", overlay.name.c_str());
+        if (isScrollTarget) { ImGui::SetScrollHereY(0.2f); }
+        RenderOverlayUnusedNote(ModeSourceType::BrowserOverlay, overlay.name);
 
         const PendingNameEdit& nameEdit = s_browserOverlayNameEdit;
         // Collapsing the section hides the field before it can report the end of the edit.
@@ -61,6 +72,10 @@ if (BeginSelectableSettingsNestedTabItem(trc("tabs.browser_overlays"))) {
                 ImGui::SameLine();
                 ImGui::TextColored(ImVec4(1.0f, 0.3f, 0.3f, 1.0f), trc("images.name_duplicate"));
             }
+
+            if (ImGui::Button(trc("button.duplicate"))) { browserOverlayToDuplicate = (int)i; }
+            RecordConfigSearchSectionInteractionRect("browser_overlay.duplicate");
+            RenderOverlayModesEditor(ModeSourceType::BrowserOverlay, overlay.name);
 
             ImGui::SeparatorText(trc("browser.overlays_source"));
             std::string& pendingUrl = s_browserOverlayUrlDrafts[(int)i];
@@ -88,6 +103,62 @@ if (BeginSelectableSettingsNestedTabItem(trc("tabs.browser_overlays"))) {
             }
             if (ImGui::IsItemHovered()) {
                 ImGui::SetTooltip(trc("browser.tooltip.refresh"));
+            }
+
+            {
+                const BrowserOverlayStatusInfo pageStatus = GetBrowserOverlayStatus(overlay.name);
+                const char* statusText = nullptr;
+                ImVec4 statusColor(1.0f, 0.45f, 0.45f, 1.0f);
+                switch (pageStatus.status) {
+                case BrowserOverlayStatus::Unknown:
+                    break;
+                case BrowserOverlayStatus::Starting:
+                    statusColor = ImVec4(1.0f, 0.8f, 0.35f, 1.0f);
+                    statusText = trc("browser.status_starting");
+                    break;
+                case BrowserOverlayStatus::Loading:
+                    statusColor = ImVec4(1.0f, 0.8f, 0.35f, 1.0f);
+                    statusText = trc("browser.status_loading");
+                    break;
+                case BrowserOverlayStatus::Loaded:
+                    statusColor = ImVec4(0.35f, 0.85f, 0.35f, 1.0f);
+                    statusText = trc("browser.status_loaded");
+                    break;
+                case BrowserOverlayStatus::InvalidAddress:
+                    statusText = trc("browser.status_invalid_address");
+                    break;
+                case BrowserOverlayStatus::AddressNotFound:
+                    statusText = trc("browser.status_address_not_found");
+                    break;
+                case BrowserOverlayStatus::CannotConnect:
+                    statusText = trc("browser.status_cannot_connect");
+                    break;
+                case BrowserOverlayStatus::TimedOut:
+                    statusText = trc("browser.status_timed_out");
+                    break;
+                case BrowserOverlayStatus::BadCertificate:
+                    statusText = trc("browser.status_bad_certificate");
+                    break;
+                case BrowserOverlayStatus::HttpError:
+                    statusText = trc("browser.status_http_error", pageStatus.code);
+                    break;
+                case BrowserOverlayStatus::LoadFailed:
+                    statusText = trc("browser.status_load_failed", pageStatus.code);
+                    break;
+                case BrowserOverlayStatus::WebViewFailed:
+                    statusText = trc("browser.status_webview_failed", std::format("0x{:08X}", static_cast<unsigned int>(pageStatus.code)));
+                    break;
+                case BrowserOverlayStatus::BrowserExited:
+                    statusText = trc("browser.status_browser_exited");
+                    break;
+                }
+                if (statusText) {
+                    ImGui::TextDisabled("%s", trc("label.status"));
+                    ImGui::SameLine();
+                    ImGui::PushStyleColor(ImGuiCol_Text, statusColor);
+                    ImGui::TextWrapped("%s", statusText);
+                    ImGui::PopStyleColor();
+                }
             }
 
             if (ImGui::Button((tr("browser.overlays_edit_custom_css") + "##browser_overlay_css_" + std::to_string(i)).c_str())) {
@@ -234,6 +305,9 @@ if (BeginSelectableSettingsNestedTabItem(trc("tabs.browser_overlays"))) {
             }
 
             if (ImGui::Checkbox(trc("browser.overlays_reload_on_update"), &overlay.reloadOnUpdate)) g_configIsDirty = true;
+            if (ImGui::IsItemHovered()) {
+                ImGui::SetTooltip("%s", trc("browser.tooltip.reload_on_update"));
+            }
             if (ImGui::Checkbox(trc("browser.overlays_mute_audio"), &overlay.muteAudio)) g_configIsDirty = true;
             if (ImGui::Checkbox(trc("browser.overlays_hardware_acceleration"), &overlay.hardwareAcceleration)) g_configIsDirty = true;
             if (ImGui::IsItemHovered()) {
@@ -260,7 +334,7 @@ if (BeginSelectableSettingsNestedTabItem(trc("tabs.browser_overlays"))) {
                 ImGui::PushID(static_cast<int>(k));
                 auto& ck = overlay.colorKeys[k];
 
-                ImGui::Text("Key %zu:", k + 1);
+                ImGui::Text(trc("images.key_format"), k + 1);
                 ImGui::SameLine();
                 ImGui::PushItemWidth(150.0f);
                 if (ImGui::ColorEdit3("##browser_color", &ck.color.r, ImGuiColorEditFlags_NoLabel)) {
@@ -337,6 +411,15 @@ if (BeginSelectableSettingsNestedTabItem(trc("tabs.browser_overlays"))) {
         ImGui::PopID();
     }
 
+    if (browserOverlayToDuplicate >= 0) {
+        BrowserOverlayConfig copy = g_config.browserOverlays[browserOverlayToDuplicate];
+        copy.name = MakeCopyItemName(copy.name, g_config.browserOverlays.size(), &HasDuplicateBrowserOverlayName);
+        AddOverlayToCurrentMode(ModeSourceType::BrowserOverlay, copy.name);
+        newBrowserOverlayToOpen = copy.name;
+        g_config.browserOverlays.push_back(std::move(copy));
+        g_configIsDirty = true;
+    }
+
     if (browserOverlayToRemove >= 0) {
         std::string deletedOverlayName = g_config.browserOverlays[browserOverlayToRemove].name;
         RemoveBrowserOverlayFromCache(deletedOverlayName);
@@ -354,15 +437,7 @@ if (BeginSelectableSettingsNestedTabItem(trc("tabs.browser_overlays"))) {
         newOverlay.relativeTo = "centerViewport";
         g_config.browserOverlays.push_back(newOverlay);
         g_configIsDirty = true;
-
-        if (!g_currentModeId.empty()) {
-            for (auto& mode : g_config.modes) {
-                if (mode.id == g_currentModeId) {
-                    AddModeSource(mode, ModeSourceType::BrowserOverlay, newOverlay.name);
-                    break;
-                }
-            }
-        }
+        AddOverlayToCurrentMode(ModeSourceType::BrowserOverlay, newOverlay.name);
     }
 
     ImGui::SameLine();

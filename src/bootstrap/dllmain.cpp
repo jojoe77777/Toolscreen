@@ -290,7 +290,6 @@ std::atomic<bool> g_isShuttingDown{ false };
 std::atomic<bool> g_allImagesLoaded{ false };
 std::atomic<bool> g_isTransitioningMode{ false };
 std::atomic<bool> g_skipViewportAnimation{ false };
-std::atomic<int> g_wmMouseMoveCount{ 0 };
 
 ModeTransitionAnimation g_modeTransition;
 std::mutex g_modeTransitionMutex;
@@ -3759,8 +3758,6 @@ static UINT GetRawInputDataHook_Impl(GETRAWINPUTDATAPROC next, HRAWINPUT hRawInp
     if (!next) return static_cast<UINT>(-1);
 
     UINT result = next(hRawInput, uiCommand, pData, pcbSize, cbSizeHeader);
-
-    g_wmMouseMoveCount.store(0);
 
     if (result == static_cast<UINT>(-1) || pData == nullptr || uiCommand != RID_INPUT) { return result; }
 

@@ -43,6 +43,7 @@ struct BrowserOverlayEnvironmentState {
     std::atomic<bool> requested{ false };
     std::atomic<bool> ready{ false };
     std::atomic<bool> failed{ false };
+    std::atomic<HRESULT> failure{ S_OK };
 };
 
 struct BrowserOverlayRenderData {
@@ -95,6 +96,7 @@ struct BrowserOverlayCacheEntry {
     uint64_t latestQueuedDecodeSequence = 0;
     std::chrono::steady_clock::time_point lastCaptureTime{};
     std::chrono::steady_clock::time_point lastReloadTime{};
+    std::atomic<BrowserOverlayStatusInfo> status{ BrowserOverlayStatusInfo{ BrowserOverlayStatus::Starting, 0 } }; // For the settings
 
     std::unique_ptr<BrowserOverlayRenderData> writeBuffer = std::make_unique<BrowserOverlayRenderData>();
     std::unique_ptr<BrowserOverlayRenderData> readyBuffer = std::make_unique<BrowserOverlayRenderData>();
@@ -167,7 +169,43 @@ std::condition_variable g_browserOverlayDecodeCv;
 
 std::atomic<bool> g_browserOverlayHostClassRegistered{ false };
 
+std::atomic<HRESULT> g_browserOverlayThreadFailure{ S_OK };
+
 void LogBrowserOverlayMessage(const std::string& message);
+
+void SetBrowserOverlayStatus(BrowserOverlayCacheEntry& entry, BrowserOverlayStatus status, int code = 0) {
+    entry.status.store(BrowserOverlayStatusInfo{ status, code }, std::memory_order_relaxed);
+}
+
+// With an invalid address the browser keeps the page it had before, whose loads say nothing about the address.
+void SetBrowserOverlayLoadStatus(BrowserOverlayCacheEntry& entry, BrowserOverlayStatusInfo info) {
+    if (entry.status.load(std::memory_order_relaxed).status != BrowserOverlayStatus::InvalidAddress) {
+        entry.status.store(info, std::memory_order_relaxed);
+    }
+}
+
+BrowserOverlayStatusInfo GetBrowserOverlayLoadFailure(COREWEBVIEW2_WEB_ERROR_STATUS error, int httpStatus) {
+    if (httpStatus >= 400) { return { BrowserOverlayStatus::HttpError, httpStatus }; }
+
+    const int code = static_cast<int>(error);
+    switch (error) {
+    case COREWEBVIEW2_WEB_ERROR_STATUS_HOST_NAME_NOT_RESOLVED:
+        return { BrowserOverlayStatus::AddressNotFound, code };
+    case COREWEBVIEW2_WEB_ERROR_STATUS_SERVER_UNREACHABLE:
+    case COREWEBVIEW2_WEB_ERROR_STATUS_CANNOT_CONNECT:
+    case COREWEBVIEW2_WEB_ERROR_STATUS_DISCONNECTED:
+        return { BrowserOverlayStatus::CannotConnect, code };
+    case COREWEBVIEW2_WEB_ERROR_STATUS_TIMEOUT:
+        return { BrowserOverlayStatus::TimedOut, code };
+    case COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_COMMON_NAME_IS_INCORRECT:
+    case COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_EXPIRED:
+    case COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_REVOKED:
+    case COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_IS_INVALID:
+        return { BrowserOverlayStatus::BadCertificate, code };
+    default:
+        return { BrowserOverlayStatus::LoadFailed, code };
+    }
+}
 
 LRESULT CALLBACK BrowserOverlayHostWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     switch (msg) {
@@ -406,6 +444,7 @@ bool EnsureBrowserOverlayEnvironment(bool allowSystemMediaKeys, bool hardwareAcc
     HANDLE completionEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     if (!completionEvent) {
         LogBrowserOverlayMessage("[BrowserOverlay] Failed to create WebView2 environment wait event.");
+        environmentState.failure.store(E_FAIL, std::memory_order_relaxed);
         environmentState.failed.store(true, std::memory_order_release);
         return false;
     }
@@ -419,6 +458,7 @@ bool EnsureBrowserOverlayEnvironment(bool allowSystemMediaKeys, bool hardwareAcc
         LogBrowserOverlayMessage("[BrowserOverlay] Failed to create WebView2 environment options for " +
                                  GetBrowserOverlayEnvironmentModeLabel(allowSystemMediaKeys, hardwareAcceleration));
         CloseHandle(completionEvent);
+        environmentState.failure.store(E_OUTOFMEMORY, std::memory_order_relaxed);
         environmentState.failed.store(true, std::memory_order_release);
         return false;
     }
@@ -439,6 +479,7 @@ bool EnsureBrowserOverlayEnvironment(bool allowSystemMediaKeys, bool hardwareAcc
     if (FAILED(hr)) {
         LogBrowserOverlayMessage("[BrowserOverlay] CreateCoreWebView2EnvironmentWithOptions failed: " + FormatHexResult(hr));
         CloseHandle(completionEvent);
+        environmentState.failure.store(hr, std::memory_order_relaxed);
         environmentState.failed.store(true, std::memory_order_release);
         return false;
     }
@@ -460,6 +501,7 @@ bool EnsureBrowserOverlayEnvironment(bool allowSystemMediaKeys, bool hardwareAcc
 
     if (FAILED(createResult) || !createdEnvironment) {
         LogBrowserOverlayMessage("[BrowserOverlay] WebView2 environment creation failed: " + FormatHexResult(createResult));
+        environmentState.failure.store(FAILED(createResult) ? createResult : E_FAIL, std::memory_order_relaxed);
         environmentState.failed.store(true, std::memory_order_release);
         return false;
     }
@@ -787,9 +829,11 @@ void NavigateBrowserOverlay(BrowserOverlayCacheEntry& entry) {
     if (FAILED(hr)) {
         // The address itself is left out because it can hold tokens.
         LogBrowserOverlayMessage("[BrowserOverlay] Could not open the address of '" + entry.name + "': " + FormatHexResult(hr));
+        SetBrowserOverlayStatus(entry, hr == E_INVALIDARG ? BrowserOverlayStatus::InvalidAddress : BrowserOverlayStatus::LoadFailed, hr);
         return;
     }
     entry.hasSeenContentLoading = false;
+    SetBrowserOverlayStatus(entry, BrowserOverlayStatus::Loading);
 }
 
 void UpdateBrowserOverlayBounds(BrowserOverlayCacheEntry& entry) {
@@ -876,6 +920,7 @@ void ResetBrowserOverlayController(BrowserOverlayCacheEntry& entry) {
     entry.hasSeenContentLoading = false;
     entry.pendingReload = false;
     entry.needsRecreate = false;
+    SetBrowserOverlayStatus(entry, BrowserOverlayStatus::Starting);
     entry.lastCaptureTime = std::chrono::steady_clock::time_point{};
     entry.lastReloadTime = std::chrono::steady_clock::time_point{};
 }
@@ -887,7 +932,11 @@ void RequestBrowserOverlayReload(BrowserOverlayCacheEntry& entry) {
 
     entry.pendingReload = false;
     entry.hasSeenContentLoading = false;
-    entry.webview->Reload();
+    // A page that keeps working stays "loaded" during a timed refresh.
+    if (SUCCEEDED(entry.webview->Reload()) &&
+        entry.status.load(std::memory_order_relaxed).status != BrowserOverlayStatus::Loaded) {
+        SetBrowserOverlayLoadStatus(entry, { BrowserOverlayStatus::Loading });
+    }
     entry.lastReloadTime = std::chrono::steady_clock::now();
 }
 
@@ -898,8 +947,9 @@ void ConfigureBrowserOverlayController(const std::string& overlayId, BrowserOver
 
     UpdateBrowserOverlayBounds(entry);
 
-    entry.controller->get_CoreWebView2(entry.webview.ReleaseAndGetAddressOf());
+    const HRESULT webviewResult = entry.controller->get_CoreWebView2(entry.webview.ReleaseAndGetAddressOf());
     if (!entry.webview) {
+        SetBrowserOverlayStatus(entry, BrowserOverlayStatus::WebViewFailed, webviewResult);
         return;
     }
 
@@ -935,9 +985,14 @@ void ConfigureBrowserOverlayController(const std::string& overlayId, BrowserOver
             [overlayId](ICoreWebView2*, ICoreWebView2NavigationCompletedEventArgs* args) -> HRESULT {
                 BOOL success = FALSE;
                 COREWEBVIEW2_WEB_ERROR_STATUS errorStatus = COREWEBVIEW2_WEB_ERROR_STATUS_UNKNOWN;
+                int httpStatus = 0;
                 if (args) {
                     args->get_IsSuccess(&success);
                     args->get_WebErrorStatus(&errorStatus);
+                    ComPtr<ICoreWebView2NavigationCompletedEventArgs2> args2;
+                    if (SUCCEEDED(args->QueryInterface(IID_PPV_ARGS(&args2))) && args2) {
+                        args2->get_HttpStatusCode(&httpStatus);
+                    }
                 }
 
                 std::lock_guard<std::mutex> lock(g_browserOverlayCacheMutex);
@@ -950,7 +1005,12 @@ void ConfigureBrowserOverlayController(const std::string& overlayId, BrowserOver
                 if (!success) {
                     LogBrowserOverlayMessage("[BrowserOverlay] Navigation failed for '" + overlayId + "' with status " +
                                              std::to_string(static_cast<int>(errorStatus)));
+                    // A canceled load has been replaced by another one, which reports its own result.
+                    if (errorStatus != COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED) {
+                        SetBrowserOverlayLoadStatus(*it->second, GetBrowserOverlayLoadFailure(errorStatus, httpStatus));
+                    }
                 } else {
+                    SetBrowserOverlayLoadStatus(*it->second, { BrowserOverlayStatus::Loaded });
                     ApplyBrowserOverlayInjectedStyles(*it->second);
                 }
                 return S_OK;
@@ -971,6 +1031,7 @@ void ConfigureBrowserOverlayController(const std::string& overlayId, BrowserOver
                 if (it != g_browserOverlayCache.end() && it->second) {
                     if (kind == COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED) {
                         it->second->needsRecreate = true;
+                        SetBrowserOverlayStatus(*it->second, BrowserOverlayStatus::Starting);
                     } else {
                         it->second->pendingReload = true;
                     }
@@ -989,6 +1050,11 @@ void ConfigureBrowserOverlayController(const std::string& overlayId, BrowserOver
 
 void BeginBrowserOverlayControllerCreation(const std::string& overlayId, BrowserOverlayCacheEntry& entry) {
     ICoreWebView2Environment* environment = GetBrowserOverlayEnvironment(entry.allowSystemMediaKeys, entry.hardwareAcceleration);
+    const BrowserOverlayEnvironmentState& environmentState =
+        g_browserOverlayEnvironments[GetBrowserOverlayEnvironmentIndex(entry.allowSystemMediaKeys, entry.hardwareAcceleration)];
+    if (!environment && environmentState.failed.load(std::memory_order_acquire)) {
+        SetBrowserOverlayStatus(entry, BrowserOverlayStatus::WebViewFailed, environmentState.failure.load(std::memory_order_relaxed));
+    }
     if (!environment || entry.controller || entry.controllerCreationPending || entry.controllerCreationFailed) {
         return;
     }
@@ -1001,12 +1067,14 @@ void BeginBrowserOverlayControllerCreation(const std::string& overlayId, Browser
                                                           entry.browserHeight);
         if (!entry.hostWindow) {
             entry.controllerCreationFailed = true;
+            SetBrowserOverlayStatus(entry, BrowserOverlayStatus::WebViewFailed, E_FAIL);
             LogBrowserOverlayMessage("[BrowserOverlay] Failed to create host window for '" + overlayId + "'");
             return;
         }
     }
 
     entry.controllerCreationPending = true;
+    SetBrowserOverlayStatus(entry, BrowserOverlayStatus::Starting);
     entry.needsRecreate = false;
     entry.environment = environment;
 
@@ -1027,6 +1095,7 @@ void BeginBrowserOverlayControllerCreation(const std::string& overlayId, Browser
                 entry.controllerCreationPending = false;
                 if (FAILED(result) || !controller) {
                     entry.controllerCreationFailed = true;
+                    SetBrowserOverlayStatus(entry, BrowserOverlayStatus::WebViewFailed, FAILED(result) ? result : E_FAIL);
                     entry.needsRecreate = entry.recreateAttempts > 0;
                     LogBrowserOverlayMessage("[BrowserOverlay] Failed to create controller for '" + overlayId + "': " +
                                              FormatHexResult(result));
@@ -1049,6 +1118,7 @@ void BeginBrowserOverlayControllerCreation(const std::string& overlayId, Browser
     if (FAILED(createHr)) {
         entry.controllerCreationPending = false;
         entry.controllerCreationFailed = true;
+        SetBrowserOverlayStatus(entry, BrowserOverlayStatus::WebViewFailed, createHr);
         LogBrowserOverlayMessage("[BrowserOverlay] Could not start creating the controller for '" + overlayId + "': " +
                                  FormatHexResult(createHr));
     }
@@ -1069,6 +1139,7 @@ void RecreateExitedBrowserOverlays() {
             }
             if (entry->recreateAttempts >= kBrowserOverlayMaxRecreateAttempts) {
                 entry->needsRecreate = false;
+                SetBrowserOverlayStatus(*entry, BrowserOverlayStatus::BrowserExited);
                 LogBrowserOverlayMessage("[BrowserOverlay] Giving up on '" + entry->name + "' because its browser keeps exiting");
                 continue;
             }
@@ -1486,6 +1557,7 @@ void BrowserOverlayThreadFunc() {
     const HRESULT initHr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
     if (FAILED(initHr)) {
         LogBrowserOverlayMessage("[BrowserOverlay] CoInitializeEx failed: " + FormatHexResult(initHr));
+        g_browserOverlayThreadFailure.store(initHr, std::memory_order_relaxed);
         return;
     }
 
@@ -1609,6 +1681,16 @@ void RequestBrowserOverlayRefresh(const std::string& overlayId) {
         it->second->pendingReload = true;
         it->second->lastCaptureTime = std::chrono::steady_clock::time_point{};
     }
+}
+
+BrowserOverlayStatusInfo GetBrowserOverlayStatus(const std::string& overlayId) {
+    const HRESULT threadFailure = g_browserOverlayThreadFailure.load(std::memory_order_relaxed);
+    if (FAILED(threadFailure)) { return { BrowserOverlayStatus::WebViewFailed, static_cast<int>(threadFailure) }; }
+
+    std::lock_guard<std::mutex> lock(g_browserOverlayCacheMutex);
+    const auto it = g_browserOverlayCache.find(overlayId);
+    if (it == g_browserOverlayCache.end() || !it->second || it->second->markedForRemoval) { return {}; }
+    return it->second->status.load(std::memory_order_relaxed);
 }
 
 void CleanupBrowserOverlayCache() {

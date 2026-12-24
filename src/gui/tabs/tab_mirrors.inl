@@ -13,12 +13,20 @@ if (BeginSelectableSettingsNestedTabItem(trc("tabs.mirrors"))) {
         g_scrollToMirrorGroupName.clear();
     }
 
-    SliderCtrlClickTip();
+    // Items that were added in the last frame.
+    static std::string newMirrorToOpen;
+    static std::string newGroupToOpen;
+    if (!newMirrorToOpen.empty()) { scrollToMirrorThisFrame = std::exchange(newMirrorToOpen, {}); }
+    if (!newGroupToOpen.empty()) { scrollToMirrorGroupThisFrame = std::exchange(newGroupToOpen, {}); }
 
-    static std::string selectedMirrorName = "";
+    SliderCtrlClickTip();
+    RenderOverlayDragHint();
+    ImGui::Separator();
+
+    std::string& selectedMirrorName = s_mirrorsTabSelectedMirror;
     if (!scrollToMirrorThisFrame.empty()) { selectedMirrorName = scrollToMirrorThisFrame; }
 
-    static std::string selectedGroupName = "";
+    std::string& selectedGroupName = s_mirrorsTabSelectedGroup;
     static std::string activeMirrorColorPickerName = "";
     static int activeMirrorColorPickerIndex = 0;
     static bool openMirrorColorPickerPopup = false;
@@ -112,6 +120,7 @@ if (BeginSelectableSettingsNestedTabItem(trc("tabs.mirrors"))) {
     };
 
     int mirror_to_remove = -1;
+    int mirrorToDuplicate = -1;
     for (size_t i = 0; i < g_config.mirrors.size(); ++i) {
         auto& mirror = g_config.mirrors[i];
         ImGui::PushID((int)i);
@@ -133,6 +142,7 @@ if (BeginSelectableSettingsNestedTabItem(trc("tabs.mirrors"))) {
         if (ImGui::BeginPopupModal(popup_id.c_str(), NULL, ImGuiWindowFlags_AlwaysAutoResize)) {
             const std::string deleteMirrorConfirm = tr("mirrors.delete_mirror_confirm", mirror.name.c_str());
             ImGui::TextWrapped("%s", deleteMirrorConfirm.c_str());
+            RenderOverlayDeleteDetails(ModeSourceType::Mirror, mirror.name);
             ImGui::Separator();
             if (ImGui::Button(trc("button.ok"), ImVec2(120, 0))) {
                 if (selectedMirrorName == mirror.name) selectedMirrorName = "";
@@ -148,8 +158,6 @@ if (BeginSelectableSettingsNestedTabItem(trc("tabs.mirrors"))) {
 
         ImGui::SameLine();
 
-        std::string oldMirrorName = mirror.name;
-
         const bool isScrollTarget = (!scrollToMirrorThisFrame.empty() && mirror.name == scrollToMirrorThisFrame);
         if (isScrollTarget) { ImGui::SetNextItemOpen(true, ImGuiCond_Always); }
 
@@ -157,58 +165,27 @@ if (BeginSelectableSettingsNestedTabItem(trc("tabs.mirrors"))) {
         if (isScrollTarget) { ImGui::SetScrollHereY(0.2f); }
 
         if (ImGui::IsItemClicked(0)) { selectedMirrorName = mirror.name; }
+        RenderOverlayUnusedNote(ModeSourceType::Mirror, mirror.name);
+
+        // Collapsing the section hides the name field before it can report the end of the edit.
+        if (!node_open && s_overlayNameEdits[(int)ModeSourceType::Mirror].index == (int)i) { FinishOverlayNameEdit(ModeSourceType::Mirror); }
 
         if (node_open) {
 
             ImGui::Text(trc("mirrors.name"));
             ImGui::SameLine();
 
-            bool hasDuplicate = HasDuplicateMirrorName(mirror.name, i);
+            std::string mirrorName = GetOverlayNameEditText(ModeSourceType::Mirror, (int)i, mirror.name);
+            bool hasDuplicate = HasDuplicateMirrorName(mirrorName, i);
             if (hasDuplicate) {
                 ImGui::PushStyleColor(ImGuiCol_FrameBg, ImVec4(0.6f, 0.2f, 0.2f, 1.0f));
                 ImGui::PushStyleColor(ImGuiCol_FrameBgHovered, ImVec4(0.7f, 0.3f, 0.3f, 1.0f));
                 ImGui::PushStyleColor(ImGuiCol_FrameBgActive, ImVec4(0.8f, 0.3f, 0.3f, 1.0f));
             }
 
-            if (ImGui::InputText("##Name", &mirror.name)) {
-                if (!HasDuplicateMirrorName(mirror.name, i)) {
-                    g_configIsDirty = true;
-                    if (oldMirrorName != mirror.name) {
-                        for (auto& mode : g_config.modes) {
-                            RenameModeSource(mode, ModeSourceType::Mirror, oldMirrorName, mirror.name);
-                        }
-                        for (auto& group : g_config.mirrorGroups) {
-                            for (auto& item : group.mirrors) {
-                                if (item.mirrorId == oldMirrorName) { item.mirrorId = mirror.name; }
-                            }
-                        }
-                        {
-                            std::unique_lock<std::shared_mutex> lock(g_mirrorInstancesMutex);
-                            auto it = g_mirrorInstances.find(oldMirrorName);
-                            if (it != g_mirrorInstances.end()) {
-                                auto node = g_mirrorInstances.extract(it);
-                                node.key() = mirror.name;
-                                node.mapped().cachedRenderState.isValid = false;
-                                node.mapped().forceUpdateFrames = 3;
-                                g_mirrorInstances.insert(std::move(node));
-                            }
-                        }
-                        // Update g_threadedMirrorConfigs so capture thread uses new name
-                        {
-                            std::lock_guard<std::mutex> lock(g_threadedMirrorConfigMutex);
-                            for (auto& conf : g_threadedMirrorConfigs) {
-                                if (conf.name == oldMirrorName) {
-                                    conf.name = mirror.name;
-                                    break;
-                                }
-                            }
-                        }
-                        if (selectedMirrorName == oldMirrorName) { selectedMirrorName = mirror.name; }
-                    }
-                } else {
-                    mirror.name = oldMirrorName;
-                }
-            }
+            ImGui::InputText("##Name", &mirrorName);
+            RecordConfigSearchSectionInteractionRect("mirrors.name");
+            UpdateOverlayNameEdit(ModeSourceType::Mirror, (int)i, mirror.name, mirrorName);
 
             if (hasDuplicate) { ImGui::PopStyleColor(3); }
 
@@ -216,6 +193,10 @@ if (BeginSelectableSettingsNestedTabItem(trc("tabs.mirrors"))) {
                 ImGui::SameLine();
                 ImGui::TextColored(ImVec4(1.0f, 0.3f, 0.3f, 1.0f), trc("mirrors.name_duplicate"));
             }
+
+            if (ImGui::Button(trc("button.duplicate"))) { mirrorToDuplicate = (int)i; }
+            RecordConfigSearchSectionInteractionRect("mirrors.duplicate");
+            RenderOverlayModesEditor(ModeSourceType::Mirror, mirror.name);
 
             auto syncMirrorCaptureSettings = [&]() {
                 UpdateMirrorCaptureSettings(mirror.name, mirror.captureWidth, mirror.captureHeight, mirror.border, mirror.colors,
@@ -481,6 +462,8 @@ if (BeginSelectableSettingsNestedTabItem(trc("tabs.mirrors"))) {
             }
 
             ImGui::SeparatorText(trc("mirrors.matching"));
+            if (mirror.rawOutput) { ImGui::TextDisabled("%s", trc("mirrors.unused_with_raw_output")); }
+            ImGui::BeginDisabled(mirror.rawOutput);
             if (beginMirrorSettingsTable("mirror_matching_settings")) {
                 mirrorSettingsRowLabel(trc("mirrors.target_color"));
                 if (activeMirrorColorPickerName != mirror.name && !ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId)) {
@@ -595,8 +578,10 @@ if (BeginSelectableSettingsNestedTabItem(trc("tabs.mirrors"))) {
                     g_configIsDirty = true;
                     syncMirrorCaptureSettings();
                 }
+                RecordConfigSearchSectionInteractionRect("mirrors.color_sensitivity");
                 ImGui::EndTable();
             }
+            ImGui::EndDisabled();
 
             ImGui::SeparatorText(trc("mirrors.rendering"));
             if (beginMirrorSettingsTable("mirror_render_settings")) {
@@ -608,7 +593,7 @@ if (BeginSelectableSettingsNestedTabItem(trc("tabs.mirrors"))) {
                     if (it != g_mirrorInstances.end()) it->second.forceUpdateFrames = 3;
                 }
 
-                mirrorSettingsRowLabel(trc("mirrors.raw_output"));
+                mirrorSettingsRowLabel(trc("mirrors.raw_output"), trc("mirrors.tooltip.raw_output"));
                 if (ImGui::Checkbox("##mirror_raw_output", &mirror.rawOutput)) {
                     g_configIsDirty = true;
                     syncMirrorCaptureSettings();
@@ -620,12 +605,15 @@ if (BeginSelectableSettingsNestedTabItem(trc("tabs.mirrors"))) {
                         it->second.hasValidContent = false;
                     }
                 }
+                RecordConfigSearchSectionInteractionRect("mirrors.raw_output");
 
                 mirrorSettingsRowLabel(trc("mirrors.color_passthrough"), trc("mirrors.tooltip.color_passthrough"));
+                ImGui::BeginDisabled(mirror.rawOutput);
                 if (ImGui::Checkbox("##mirror_color_passthrough", &mirror.colorPassthrough)) {
                     g_configIsDirty = true;
                     syncMirrorCaptureSettings();
                 }
+                ImGui::EndDisabled();
 
                 mirrorSettingsRowLabel(trc("mirrors.gradient_output"));
                 if (disableGradientOutput) { ImGui::BeginDisabled(); }
@@ -755,6 +743,7 @@ if (BeginSelectableSettingsNestedTabItem(trc("tabs.mirrors"))) {
                 }
 
                 if (mirror.border.type == MirrorBorderType::Dynamic) {
+                    ImGui::BeginDisabled(mirror.rawOutput);
                     mirrorSettingsRowLabel(trc("mirrors.border_thickness"));
                     if (Spinner("##dynamicThickness", &mirror.border.dynamicThickness, 1, 0)) {
                         mirror.border.vulkanUnpadded = false;
@@ -769,6 +758,7 @@ if (BeginSelectableSettingsNestedTabItem(trc("tabs.mirrors"))) {
                         g_configIsDirty = true;
                         syncMirrorBorder();
                     }
+                    ImGui::EndDisabled();
                 } else {
                     mirrorSettingsRowLabel(trc("mirrors.border_thickness"));
                     if (Spinner("##staticThickness", &mirror.border.staticThickness, 1, 0)) {
@@ -833,7 +823,7 @@ if (BeginSelectableSettingsNestedTabItem(trc("tabs.mirrors"))) {
             }
 
             if (mirror.border.type == MirrorBorderType::Dynamic) {
-                ImGui::TextDisabled(trc("mirrors.border_dynamic_shape_overlay"));
+                ImGui::TextDisabled("%s", trc(mirror.rawOutput ? "mirrors.dynamic_border_unused" : "mirrors.border_dynamic_shape_overlay"));
             } else {
                 ImGui::TextDisabled(trc("mirrors.border_static_shape_overlay"));
             }
@@ -1016,6 +1006,12 @@ if (BeginSelectableSettingsNestedTabItem(trc("tabs.mirrors"))) {
         }
         ImGui::PopID();
     }
+    if (mirrorToDuplicate != -1) {
+        MirrorConfig copy = g_config.mirrors[mirrorToDuplicate];
+        copy.name = MakeCopyItemName(copy.name, g_config.mirrors.size(), &HasDuplicateMirrorName);
+        newMirrorToOpen = copy.name;
+        AddMirrorToCurrentMode(std::move(copy));
+    }
     if (mirror_to_remove != -1) {
         std::string deletedMirrorName = g_config.mirrors[mirror_to_remove].name;
         g_config.mirrors.erase(g_config.mirrors.begin() + mirror_to_remove);
@@ -1033,7 +1029,7 @@ if (BeginSelectableSettingsNestedTabItem(trc("tabs.mirrors"))) {
     ImGui::Separator();
     if (ImGui::Button(trc("mirrors.add_new_mirror"))) {
         MirrorConfig newMirror;
-        newMirror.name = MakeUniqueItemName("New Mirror", g_config.mirrors.size(), &HasDuplicateMirrorName);
+        newMirror.name = MakeUniqueItemName(tr("mirrors.new_mirror"), g_config.mirrors.size(), &HasDuplicateMirrorName);
         newMirror.output.relativeTo = "centerViewport";
         newMirror.rawOutput = true;
         newMirror.border.type = MirrorBorderType::Static;
@@ -1141,6 +1137,7 @@ if (BeginSelectableSettingsNestedTabItem(trc("tabs.mirrors"))) {
     ImGui::SeparatorText(trc("mirrors.mirror_groups"));
 
     int group_to_remove = -1;
+    int groupToDuplicate = -1;
     for (size_t i = 0; i < g_config.mirrorGroups.size(); ++i) {
         auto& group = g_config.mirrorGroups[i];
         ImGui::PushID((int)i + 100000);
@@ -1158,6 +1155,7 @@ if (BeginSelectableSettingsNestedTabItem(trc("tabs.mirrors"))) {
         if (ImGui::BeginPopupModal(popup_id_group.c_str(), NULL, ImGuiWindowFlags_AlwaysAutoResize)) {
             const std::string deleteGroupConfirm = tr("mirrors.delete_group_confirm", group.name.c_str());
             ImGui::TextWrapped("%s", deleteGroupConfirm.c_str());
+            RenderOverlayDeleteDetails(ModeSourceType::MirrorGroup, group.name);
             ImGui::Separator();
             if (ImGui::Button(trc("button.ok"), ImVec2(120, 0))) {
                 if (selectedGroupName == group.name) selectedGroupName = "";
@@ -1177,38 +1175,37 @@ if (BeginSelectableSettingsNestedTabItem(trc("tabs.mirrors"))) {
         bool node_open = ImGui::TreeNodeEx("##mirror_group_node", node_flags, "%s", group.name.c_str());
         if (isGroupScrollTarget) { ImGui::SetScrollHereY(0.2f); }
         if (ImGui::IsItemClicked(0)) { selectedGroupName = group.name; }
+        RenderOverlayUnusedNote(ModeSourceType::MirrorGroup, group.name);
+
+        if (!node_open && s_overlayNameEdits[(int)ModeSourceType::MirrorGroup].index == (int)i) {
+            FinishOverlayNameEdit(ModeSourceType::MirrorGroup);
+        }
 
         if (node_open) {
             ImGui::Text(trc("mirrors.name"));
             ImGui::SameLine();
-            std::string oldGroupName = group.name;
-
-            bool hasDuplicateGroup = HasDuplicateMirrorGroupName(group.name, i);
+            std::string groupName = GetOverlayNameEditText(ModeSourceType::MirrorGroup, (int)i, group.name);
+            bool hasDuplicateGroup = HasDuplicateMirrorGroupName(groupName, i);
             if (hasDuplicateGroup) {
                 ImGui::PushStyleColor(ImGuiCol_FrameBg, ImVec4(0.6f, 0.2f, 0.2f, 1.0f));
                 ImGui::PushStyleColor(ImGuiCol_FrameBgHovered, ImVec4(0.7f, 0.3f, 0.3f, 1.0f));
                 ImGui::PushStyleColor(ImGuiCol_FrameBgActive, ImVec4(0.8f, 0.3f, 0.3f, 1.0f));
             }
 
-            if (ImGui::InputText("##GroupName", &group.name)) {
-                if (!HasDuplicateMirrorGroupName(group.name, i)) {
-                    g_configIsDirty = true;
-                    if (oldGroupName != group.name) {
-                        for (auto& mode : g_config.modes) {
-                            RenameModeSource(mode, ModeSourceType::MirrorGroup, oldGroupName, group.name);
-                        }
-                        if (selectedGroupName == oldGroupName) { selectedGroupName = group.name; }
-                    }
-                } else {
-                    group.name = oldGroupName;
-                }
-            }
+            ImGui::InputText("##GroupName", &groupName);
+            RecordConfigSearchSectionInteractionRect("mirrors.group_name");
+            UpdateOverlayNameEdit(ModeSourceType::MirrorGroup, (int)i, group.name, groupName);
 
             if (hasDuplicateGroup) { ImGui::PopStyleColor(3); }
+
             if (hasDuplicateGroup) {
                 ImGui::SameLine();
                 ImGui::TextColored(ImVec4(1.0f, 0.3f, 0.3f, 1.0f), trc("mirrors.name_duplicate"));
             }
+
+            if (ImGui::Button(trc("button.duplicate"))) { groupToDuplicate = (int)i; }
+            RecordConfigSearchSectionInteractionRect("mirrors.duplicate_group");
+            RenderOverlayModesEditor(ModeSourceType::MirrorGroup, group.name);
 
             auto syncGroupOutputPosition = [&]() {
                 std::vector<std::string> groupMirrorIds;
@@ -1400,6 +1397,17 @@ if (BeginSelectableSettingsNestedTabItem(trc("tabs.mirrors"))) {
 
         ImGui::PopID();
     }
+    const auto addGroup = [&](MirrorGroupConfig&& group) {
+        AddOverlayToCurrentMode(ModeSourceType::MirrorGroup, group.name);
+        newGroupToOpen = group.name;
+        g_config.mirrorGroups.push_back(std::move(group));
+        g_configIsDirty = true;
+    };
+    if (groupToDuplicate != -1) {
+        MirrorGroupConfig copy = g_config.mirrorGroups[groupToDuplicate];
+        copy.name = MakeCopyItemName(copy.name, g_config.mirrorGroups.size(), &HasDuplicateMirrorGroupName);
+        addGroup(std::move(copy));
+    }
     if (group_to_remove != -1) {
         std::string deletedGroupName = g_config.mirrorGroups[group_to_remove].name;
         g_config.mirrorGroups.erase(g_config.mirrorGroups.begin() + group_to_remove);
@@ -1411,11 +1419,11 @@ if (BeginSelectableSettingsNestedTabItem(trc("tabs.mirrors"))) {
 
     if (ImGui::Button(trc("mirrors.add_new_group"))) {
         MirrorGroupConfig newGroup;
-        newGroup.name = MakeUniqueItemName("New Group", g_config.mirrorGroups.size(), &HasDuplicateMirrorGroupName);
+        newGroup.name = MakeUniqueItemName(tr("mirrors.new_group"), g_config.mirrorGroups.size(), &HasDuplicateMirrorGroupName);
         newGroup.output.relativeTo = "centerViewport";
-        g_config.mirrorGroups.push_back(newGroup);
-        g_configIsDirty = true;
+        addGroup(std::move(newGroup));
     }
+    RecordConfigSearchSectionInteractionRect("mirrors.add_group");
 
     ImGui::EndTabItem();
 }

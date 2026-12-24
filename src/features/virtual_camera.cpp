@@ -1,4 +1,5 @@
 #include "virtual_camera.h"
+#include "common/i18n.h"
 #include "common/utils.h"
 #include "render/render.h"
 #include "render/render_backend.h"
@@ -21,7 +22,7 @@ extern Config g_config;
 std::atomic<bool> g_virtualCameraActive{ false };
 
 static std::mutex g_vcMutex;
-static std::string g_vcLastError;
+static std::atomic<const char*> g_vcErrorKey{ nullptr }; // translation key of the last start failure
 static std::atomic<LONGLONG> g_vcLastCaptureTick{ 0 };
 static std::atomic<int> g_vcForcedCaptureFrames{ 0 };
 static ULONGLONG g_vcStopRequestedMs = 0; // guarded by g_vcMutex
@@ -81,6 +82,10 @@ static VirtualCameraState g_vcState;
 static void ForceVirtualCameraCaptureFrames(int frameCount);
 static void FinalizeVirtualCameraStopLocked();
 
+static void SetVirtualCameraError(const char* key, const std::string& logText) {
+    g_vcErrorKey.store(key, std::memory_order_release);
+    Log("Virtual Camera: " + logText);
+}
 
 // Helper to clamp int to byte range (avoids Windows min/max macro conflict)
 static inline uint8_t clampToByte(int32_t val) {
@@ -343,36 +348,30 @@ bool StartVirtualCamera(uint32_t width, uint32_t height) {
     if ((width & 1U) != 0) { width -= 1; }
     if ((height & 1U) != 0) { height -= 1; }
     if (width < 2 || height < 2) {
-        g_vcLastError = "Invalid virtual camera dimensions";
-        Log("Virtual Camera: " + g_vcLastError);
+        SetVirtualCameraError("settings.virtual.error_size", "Invalid virtual camera dimensions");
         return false;
     }
 
     std::lock_guard<std::mutex> lock(g_vcMutex);
 
     if (g_vcState.stopPending) {
-        g_vcLastError =
-            "Previous Vulkan virtual-camera frame is still retiring";
+        // The previous Vulkan frame is still retiring.
+        g_vcErrorKey.store("settings.virtual.restarting", std::memory_order_release);
         return false;
     }
-    if (g_vcState.active) {
-        g_vcLastError = "Virtual camera already active";
-        return true;
-    }
+    if (g_vcState.active) { return true; }
     if (g_vcStopRequestedMs != 0 && GetTickCount64() - g_vcStopRequestedMs < kVirtualCameraRestartDelayMs) {
-        g_vcLastError = "Virtual camera is restarting";
+        g_vcErrorKey.store("settings.virtual.restarting", std::memory_order_release);
         return false;
     }
 
     if (!IsVirtualCameraDriverInstalled()) {
-        g_vcLastError = "OBS Virtual Camera driver not installed";
-        Log("Virtual Camera: " + g_vcLastError);
+        SetVirtualCameraError("settings.virtual.camera_not_installed", "OBS Virtual Camera driver not installed");
         return false;
     }
 
     if (IsVirtualCameraInUseByOBS()) {
-        g_vcLastError = "Virtual camera is currently in use by OBS";
-        Log("Virtual Camera: " + g_vcLastError);
+        SetVirtualCameraError("settings.virtual.camera_in_use", "Virtual camera is currently in use by OBS");
         return false;
     }
 
@@ -390,8 +389,7 @@ bool StartVirtualCamera(uint32_t width, uint32_t height) {
         static_cast<uint64_t>(allocHeight) * 3ull / 2ull;
     constexpr uint32_t kGpuImportAlignment = 64u * 1024u;
     if (rawFrameSize > UINT32_MAX - kGpuImportAlignment) {
-        g_vcLastError = "Virtual camera dimensions exceed shared-memory limits";
-        Log("Virtual Camera: " + g_vcLastError);
+        SetVirtualCameraError("settings.virtual.error_size", "Virtual camera dimensions exceed shared-memory limits");
         return false;
     }
     uint32_t frameSize = static_cast<uint32_t>(rawFrameSize);
@@ -415,8 +413,7 @@ bool StartVirtualCamera(uint32_t width, uint32_t height) {
         totalSize64 += frameSize;
     }
     if (totalSize64 > UINT32_MAX) {
-        g_vcLastError = "Virtual camera shared-memory allocation is too large";
-        Log("Virtual Camera: " + g_vcLastError);
+        SetVirtualCameraError("settings.virtual.error_size", "Virtual camera shared-memory allocation is too large");
         return false;
     }
     const uint32_t totalSize = static_cast<uint32_t>(totalSize64);
@@ -424,8 +421,8 @@ bool StartVirtualCamera(uint32_t width, uint32_t height) {
     g_vcState.handle = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, totalSize, VIDEO_NAME);
 
     if (!g_vcState.handle) {
-        g_vcLastError = "Failed to create shared memory (error " + std::to_string(GetLastError()) + ")";
-        Log("Virtual Camera: " + g_vcLastError);
+        SetVirtualCameraError("settings.virtual.error_memory",
+                              "Failed to create shared memory (error " + std::to_string(GetLastError()) + ")");
         return false;
     }
 
@@ -434,8 +431,7 @@ bool StartVirtualCamera(uint32_t width, uint32_t height) {
     if (!g_vcState.header) {
         CloseHandle(g_vcState.handle);
         g_vcState.handle = nullptr;
-        g_vcLastError = "Failed to map shared memory";
-        Log("Virtual Camera: " + g_vcLastError);
+        SetVirtualCameraError("settings.virtual.error_memory", "Failed to map shared memory");
         return false;
     }
 
@@ -446,8 +442,7 @@ bool StartVirtualCamera(uint32_t width, uint32_t height) {
         g_vcState.header = nullptr;
         CloseHandle(g_vcState.handle);
         g_vcState.handle = nullptr;
-        g_vcLastError = "Existing shared memory is too small for the requested resolution";
-        Log("Virtual Camera: " + g_vcLastError);
+        SetVirtualCameraError("settings.virtual.error_still_open", "Existing shared memory is too small for the requested resolution");
         return false;
     }
 
@@ -479,7 +474,7 @@ bool StartVirtualCamera(uint32_t width, uint32_t height) {
         std::begin(g_vcState.gpuSlotReserved),
         std::end(g_vcState.gpuSlotReserved), false);
     g_virtualCameraActive.store(true, std::memory_order_release);
-    g_vcLastError.clear();
+    g_vcErrorKey.store(nullptr, std::memory_order_release);
     for (int i = 0; i < 3; ++i) {
         if (g_vcState.ts[i]) { *g_vcState.ts[i] = 0; }
         FillVirtualCameraFrameBlack(g_vcState.frame[i], width, height, g_vcState.frameCapacityBytes);
@@ -526,6 +521,7 @@ static void FinalizeVirtualCameraStopLocked() {
 
 void StopVirtualCamera() {
     g_virtualCameraActive.store(false, std::memory_order_release);
+    g_vcErrorKey.store(nullptr, std::memory_order_release);
     std::lock_guard<std::mutex> lock(g_vcMutex);
 
     if (!g_vcState.active && !g_vcState.stopPending) { return; }
@@ -772,8 +768,8 @@ void SetVirtualCameraBeforeUnmapCallback(void (*callback)()) {
 bool IsVirtualCameraActive() { return g_virtualCameraActive.load(std::memory_order_acquire); }
 
 std::string GetVirtualCameraError() {
-    std::lock_guard<std::mutex> lock(g_vcMutex);
-    return g_vcLastError;
+    const char* const key = g_vcErrorKey.load(std::memory_order_acquire);
+    return key ? tr(key) : std::string();
 }
 
 

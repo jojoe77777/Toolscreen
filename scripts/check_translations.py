@@ -38,7 +38,7 @@ TR_ANY_RE = re.compile(r"\btr(?:_ref|c)?\s*\(")
 
 # Picks up literals in comments too. Fine: we only care whether the key
 # appears anywhere as a literal. Does not parse C++ raw strings R"(...)".
-ANY_LITERAL_RE = re.compile(r'"((?:[^"\\]|\\.)*)"')
+ANY_LITERAL_RE = re.compile(r'\'"\'|"((?:[^"\\]|\\.)*)"') # Skips the character '"', which starts no string.
 
 _ESCAPES = {"n": "\n", "t": "\t", "r": "\r", "\\": "\\", '"': '"', "'": "'", "0": "\0"}
 
@@ -92,7 +92,7 @@ def scan_codebase(root: Path):
 
         # Catches keys reached indirectly (struct fields, tables, switches).
         for m in ANY_LITERAL_RE.finditer(text):
-            all_literals.add(unescape_cpp_literal(m.group(1)))
+            all_literals.add(unescape_cpp_literal(m.group(1) or ""))
 
         # Line-by-line for file:line reporting.
         for lineno, line in enumerate(text.splitlines(), start=1):

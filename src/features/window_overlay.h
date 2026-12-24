@@ -57,6 +57,9 @@ struct WindowOverlayRenderData {
     }
 };
 
+// What is known about the window of an overlay. Unknown until the first capture attempt.
+enum class WindowOverlayStatus { Unknown, Searching, Capturing, NotShown, NotResponding, TooLarge, Failed };
+
 struct WindowOverlayPixelFrame {
     std::shared_ptr<const std::vector<unsigned char>> pixels;
     int width = 0;
@@ -70,6 +73,7 @@ struct WindowOverlayCacheEntry {
     std::string executableName;
     std::string windowMatchPriority = "title";
     std::atomic<HWND> targetWindow{ NULL };
+    std::atomic<WindowOverlayStatus> captureStatus{ WindowOverlayStatus::Unknown }; // Result of the last capture attempt
 
     // Cached bitmap data (capture thread only)
     HBITMAP hBitmap = NULL;
@@ -170,6 +174,8 @@ void UpdateWindowOverlaySearchInterval(const std::string& overlayId, int newSear
 void UpdateAllWindowOverlays();
 void ReconcileWindowOverlays(const Config& config);
 bool CaptureWindowContent(WindowOverlayCacheEntry& entry, const WindowOverlayConfig& config);
+// For the settings. Does not wait: returns false without touching outStatus while another thread holds the cache.
+bool TryGetWindowOverlayStatus(const WindowOverlayConfig& config, WindowOverlayStatus& outStatus);
 bool IsWindowCaptureTooLarge(int width, int height);
 // False if the window's program is hung. PrintWindow would then block until it answers again.
 bool IsWindowResponding(HWND hwnd);

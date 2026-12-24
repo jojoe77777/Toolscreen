@@ -20,6 +20,7 @@
 
 static std::atomic<bool> s_isConfigSaving{ false };
 static std::atomic<bool> s_saveAfterGuiClose{ false };
+std::atomic<bool> g_configSaveFailed{ false };
 
 struct ActiveProfileSaveState {
     bool tracked = false;
@@ -344,6 +345,7 @@ static void StartConfigSave(bool publishSnapshot) {
                      profileSnapshot = std::move(profileSnapshot)]() {
             _set_se_translator(SEHTranslator);
             bool saveSucceeded = true;
+            bool profileSkipped = false;
             try {
                 try {
                     if (!SaveConfigToTomlFile(sharedSnapshot, configPath)) {
@@ -358,7 +360,11 @@ static void StartConfigSave(bool publishSnapshot) {
                 if (activeProfileTracked && !SaveProfileSnapshotIfTracked(activeProfileName, profileSnapshot, &stillTracked)) {
                     Log(stillTracked ? "ERROR: Failed to write profile '" + activeProfileName + "'."
                                      : "INFO: Skipped async profile save for removed or renamed profile '" + activeProfileName + "'.");
-                    saveSucceeded = false;
+                    if (stillTracked) {
+                        saveSucceeded = false;
+                    } else {
+                        profileSkipped = true;
+                    }
                 }
             } catch (const SE_Exception& e) {
                 LogException("ConfigSaveThread (SEH)", e.getCode(), e.getInfo());
@@ -370,7 +376,8 @@ static void StartConfigSave(bool publishSnapshot) {
                 Log("EXCEPTION in ConfigSaveThread: Unknown exception");
                 saveSucceeded = false;
             }
-            if (!saveSucceeded) { g_configIsDirty.store(true, std::memory_order_release); }
+            if (!saveSucceeded || profileSkipped) { g_configIsDirty.store(true, std::memory_order_release); }
+            g_configSaveFailed.store(!saveSucceeded, std::memory_order_release);
             s_isConfigSaving.store(false, std::memory_order_release);
         }).detach();
     } catch (const std::exception& e) {
@@ -378,10 +385,12 @@ static void StartConfigSave(bool publishSnapshot) {
         // have been updated. Restore both so a later frame can retry.
         g_configIsDirty.store(true, std::memory_order_release);
         s_isConfigSaving.store(false, std::memory_order_release);
+        g_configSaveFailed.store(true, std::memory_order_release);
         Log("ERROR: Failed to prepare config for save: " + std::string(e.what()));
     } catch (...) {
         g_configIsDirty.store(true, std::memory_order_release);
         s_isConfigSaving.store(false, std::memory_order_release);
+        g_configSaveFailed.store(true, std::memory_order_release);
         Log("ERROR: Unknown exception in SaveConfig");
     }
 }
@@ -473,13 +482,16 @@ void SaveConfigImmediate(bool processExiting) {
                 Log("INFO: Skipped immediate profile save for removed or renamed profile '" + activeProfileState.name + "'.");
             }
         }
+        g_configSaveFailed.store(!saveSucceeded, std::memory_order_release);
         if (!saveSucceeded) return;
 
         Log("Configuration saved to file (immediate).");
         g_configIsDirty = false;
     } catch (const std::exception& e) {
+        g_configSaveFailed.store(true, std::memory_order_release);
         Log("ERROR: Failed to write config file: " + std::string(e.what()));
     } catch (...) {
+        g_configSaveFailed.store(true, std::memory_order_release);
         Log("ERROR: Unknown exception in SaveConfigImmediate");
     }
 }

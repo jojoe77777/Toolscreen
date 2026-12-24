@@ -40,7 +40,6 @@ extern std::atomic<bool> g_isShuttingDown;
 extern std::atomic<HWND> g_subclassedHwnd;
 extern AtomicWndProc g_originalWndProc;
 extern std::atomic<bool> g_configLoadFailed;
-extern std::atomic<int> g_wmMouseMoveCount;
 extern GameVersion g_gameVersion;
 extern Config g_config;
 extern HMODULE g_hModule;

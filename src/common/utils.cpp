@@ -1,4 +1,5 @@
 #include "utils.h"
+#include "common/i18n.h"
 #include "common/video_media.h"
 #include "features/game_state_source.h"
 #include "gui/gui.h"
@@ -3227,30 +3228,38 @@ std::string FindHotkeyConflict(const std::vector<DWORD>& newKeys, const std::str
     struct Entry {
         const std::vector<DWORD>* keys;
         std::string label;
+        std::string text; // What the user sees
     };
 
     std::vector<Entry> all;
 
-    auto add = [&](const std::vector<DWORD>& k, std::string lbl) {
-        if (!k.empty()) all.push_back({ &k, std::move(lbl) });
+    auto add = [&](const std::vector<DWORD>& k, std::string lbl, std::string text) {
+        if (!k.empty()) all.push_back({ &k, std::move(lbl), std::move(text) });
     };
 
-    add(g_config.guiHotkey, "GUI Toggle");
-    add(g_config.borderlessHotkey, "Borderless Toggle");
-    add(g_config.imageOverlaysHotkey, "Image Overlays Toggle");
-    add(g_config.windowOverlaysHotkey, "Window Overlays Toggle");
-    add(g_config.ninjabrainOverlayHotkey, "Ninjabrain Overlay Toggle");
-    add(g_config.keyRebinds.toggleHotkey, "Key Rebinds Toggle");
+    add(g_config.guiHotkey, "GUI Toggle", tr("hotkeys.conflict.gui"));
+    add(g_config.borderlessHotkey, "Borderless Toggle", tr("hotkeys.conflict.borderless"));
+    add(g_config.imageOverlaysHotkey, "Image Overlays Toggle", tr("hotkeys.conflict.image_overlays"));
+    add(g_config.windowOverlaysHotkey, "Window Overlays Toggle", tr("hotkeys.conflict.window_overlays"));
+    add(g_config.ninjabrainOverlayHotkey, "Ninjabrain Overlay Toggle", tr("hotkeys.conflict.ninjabrain_overlay"));
+    add(g_config.keyRebinds.toggleHotkey, "Key Rebinds Toggle", tr("hotkeys.conflict.key_rebinds"));
 
+    const auto modeName = [](const std::string& modeId) { return modeId.empty() ? tr("hotkeys.none") : modeId; };
     for (size_t i = 0; i < g_config.hotkeys.size(); ++i) {
         const auto& hk = g_config.hotkeys[i];
-        add(hk.keys, "Mode Hotkey #" + std::to_string(i + 1));
+        const size_t number = i + 1;
+        const std::string label = "Mode Hotkey #" + std::to_string(number);
+        add(hk.keys, label, tr("hotkeys.conflict.mode", number, modeName(hk.secondaryMode)));
         for (size_t j = 0; j < hk.altSecondaryModes.size(); ++j)
-            add(hk.altSecondaryModes[j].keys, "Mode Hotkey #" + std::to_string(i + 1) + " Alt #" + std::to_string(j + 1));
+            add(hk.altSecondaryModes[j].keys, label + " Alt #" + std::to_string(j + 1),
+                tr("hotkeys.conflict.alt_mode", number, modeName(hk.altSecondaryModes[j].mode)));
     }
 
-    for (size_t i = 0; i < g_config.sensitivityHotkeys.size(); ++i)
-        add(g_config.sensitivityHotkeys[i].keys, "Sensitivity Hotkey #" + std::to_string(i + 1));
+    for (size_t i = 0; i < g_config.sensitivityHotkeys.size(); ++i) {
+        const size_t number = i + 1;
+        add(g_config.sensitivityHotkeys[i].keys, "Sensitivity Hotkey #" + std::to_string(number),
+            tr("hotkeys.conflict.sensitivity", number));
+    }
 
     auto normalizedStrict = NormalizeKeysForComparison(newKeys, false, false, false);
     const bool newHasGenericAlt = ContainsGenericAltKey(newKeys);
@@ -3261,7 +3270,7 @@ std::string FindHotkeyConflict(const std::vector<DWORD>& newKeys, const std::str
         if (entry.label == excludeLabel) continue;
         auto existingStrict = NormalizeKeysForComparison(*entry.keys, false, false, false);
         if (existingStrict == normalizedStrict)
-            return entry.label;
+            return entry.text;
 
         const bool existingHasGenericCtrl = ContainsGenericCtrlKey(*entry.keys);
         const bool existingHasGenericShift = ContainsGenericShiftKey(*entry.keys);
@@ -3273,7 +3282,7 @@ std::string FindHotkeyConflict(const std::vector<DWORD>& newKeys, const std::str
         if ((collapseCtrlSides || collapseShiftSides || collapseAltSides) &&
             NormalizeKeysForComparison(*entry.keys, collapseCtrlSides, collapseShiftSides, collapseAltSides) ==
                 NormalizeKeysForComparison(newKeys, collapseCtrlSides, collapseShiftSides, collapseAltSides)) {
-            return entry.label;
+            return entry.text;
         }
     }
 

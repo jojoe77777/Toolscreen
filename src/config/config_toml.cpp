@@ -2207,6 +2207,10 @@ void KeyRebindsConfigToToml(const KeyRebindsConfig& cfg, toml::table& out) {
     for (const auto& key : cfg.toggleHotkey) { toggleHotkeyArr.push_back(static_cast<int64_t>(key)); }
     out.insert("toggleHotkey", toggleHotkeyArr);
 
+    out.insert("layoutScale", cfg.layoutScale);
+    out.insert("layoutPhysicalKeys", cfg.layoutPhysicalKeys);
+    out.insert("layoutKeyLabels", cfg.layoutKeyLabels);
+
     toml::array layoutExtraKeysArr;
     for (const auto& key : cfg.layoutExtraKeys) { layoutExtraKeysArr.push_back(static_cast<int64_t>(key)); }
     out.insert("layoutExtraKeys", layoutExtraKeysArr);
@@ -2249,6 +2253,13 @@ void KeyRebindsConfigFromToml(const toml::table& tbl, KeyRebindsConfig& cfg) {
         }
     }
     if (!hasToggleHotkey) { cfg.toggleHotkey = ConfigDefaults::GetDefaultKeyRebindsToggleHotkey(); }
+
+    const KeyRebindsConfig defaults;
+    cfg.layoutScale = GetOr(tbl, "layoutScale", defaults.layoutScale);
+    if (!std::isfinite(cfg.layoutScale)) { cfg.layoutScale = defaults.layoutScale; }
+    cfg.layoutScale = std::clamp(cfg.layoutScale, 0.6f, 3.0f);
+    cfg.layoutPhysicalKeys = std::clamp(GetOr(tbl, "layoutPhysicalKeys", defaults.layoutPhysicalKeys), 0, 2);
+    cfg.layoutKeyLabels = std::clamp(GetOr(tbl, "layoutKeyLabels", defaults.layoutKeyLabels), 0, 1);
 
     cfg.layoutExtraKeys.clear();
     if (auto arr = GetArray(tbl, "layoutExtraKeys")) {
