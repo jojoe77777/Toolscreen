@@ -1442,6 +1442,9 @@ set(TOOLSCREEN_GUI_INTEGRATION_TEST_CASES
     rebind-indicator-follows-profile-switch
     config-error-gui
     profiler-unspecified-breakdown
+    profiler-summary
+    profiler-external-timing
+    profiler-frame-averages
     profiler-exited-thread-lifetime
     image-load-outdated-decode-dropped
     ninjabrain-extreme-prediction-payload

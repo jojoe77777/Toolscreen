@@ -32,6 +32,13 @@
 #include <vector>
 #include <windowsx.h>
 
+// Hands a message to the game. The profiler is paused meanwhile, so the game's own input handling is not
+// reported as Toolscreen time.
+static LRESULT CallGameWindowProc(WNDPROC gameProc, HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM lParam) {
+    Profiler::ScopedPause pause(Profiler::GetInstance());
+    return CallWindowProc(gameProc, hWnd, uMsg, wParam, lParam);
+}
+
 extern std::atomic<bool> g_showGui;
 extern std::atomic<bool> g_nativeCursorGrabbed;
 extern std::atomic<bool> g_guiNeedsRecenter;
@@ -1397,7 +1404,7 @@ InputHandlerResult HandleMouseMoveViewportOffset(HWND hWnd, UINT uMsg, WPARAM wP
 InputHandlerResult HandleShutdownCheck(HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM lParam) {
     PROFILE_SCOPE("HandleShutdownCheck");
 
-    if (g_isShuttingDown.load() && g_originalWndProc) { return { true, CallWindowProc(g_originalWndProc, hWnd, uMsg, wParam, lParam) }; }
+    if (g_isShuttingDown.load() && g_originalWndProc) { return { true, CallGameWindowProc(g_originalWndProc, hWnd, uMsg, wParam, lParam) }; }
     return { false, 0 };
 }
 
@@ -1407,7 +1414,7 @@ InputHandlerResult HandleWindowValidation(HWND hWnd, UINT uMsg, WPARAM wParam, L
     if (g_subclassedHwnd.load() != hWnd) {
         Log("WARNING: SubclassedWndProc called for unexpected window " + std::to_string(reinterpret_cast<uintptr_t>(hWnd)) + " (expected " +
             std::to_string(reinterpret_cast<uintptr_t>(g_subclassedHwnd.load())) + ")");
-        if (g_originalWndProc) { return { true, CallWindowProc(g_originalWndProc, hWnd, uMsg, wParam, lParam) }; }
+        if (g_originalWndProc) { return { true, CallGameWindowProc(g_originalWndProc, hWnd, uMsg, wParam, lParam) }; }
         return { true, DefWindowProc(hWnd, uMsg, wParam, lParam) };
     }
     return { false, 0 };
@@ -1481,7 +1488,7 @@ InputHandlerResult HandleAltF4(HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM lPara
         return { false, 0 };
     }
 
-    if (wParam == VK_F4 && IsAltCurrentlyDown()) { return { true, CallWindowProc(g_originalWndProc, hWnd, uMsg, wParam, lParam) }; }
+    if (wParam == VK_F4 && IsAltCurrentlyDown()) { return { true, CallGameWindowProc(g_originalWndProc, hWnd, uMsg, wParam, lParam) }; }
     return { false, 0 };
 }
 
@@ -1600,7 +1607,7 @@ InputHandlerResult HandleDestroy(HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM lPa
     g_subclassedHwnd.compare_exchange_strong(expected, NULL, std::memory_order_acq_rel);
     g_originalWndProc = NULL;
     UpdateLowLevelKeyboardHookInstalledState();
-    return { true, original ? CallWindowProc(original, hWnd, uMsg, wParam, lParam)
+    return { true, original ? CallGameWindowProc(original, hWnd, uMsg, wParam, lParam)
                              : DefWindowProc(hWnd, uMsg, wParam, lParam) };
 }
 
@@ -2189,7 +2196,7 @@ InputHandlerResult HandleWindowOverlayKeyboard(HWND hWnd, UINT uMsg, WPARAM wPar
                 const DWORD vkCode = ResolveEffectiveKeyboardVkForMessage(uMsg, wParam, lParam);
                 const uint64_t sourceId = BuildSyntheticRebindOutputSourceId(static_cast<DWORD>(wParam), lParam, false);
                 if (!ReleaseInputHeldBeforeOverlayFocus(hWnd, uMsg, wParam, lParam, vkCode, sourceId)) {
-                    CallWindowProc(g_originalWndProc, hWnd, uMsg, wParam, lParam);
+                    CallGameWindowProc(g_originalWndProc, hWnd, uMsg, wParam, lParam);
                 }
             }
             return { true, 1 };
@@ -2288,7 +2295,7 @@ InputHandlerResult HandleWindowOverlayMouse(HWND hWnd, UINT uMsg, WPARAM wParam,
                 SetHotkeyPressDisposition(vkCode, HotkeyKeyDownDisposition::None);
                 const uint64_t sourceId = BuildSyntheticRebindOutputSourceId(vkCode, 0, true);
                 if (!ReleaseInputHeldBeforeOverlayFocus(hWnd, uMsg, wParam, lParam, vkCode, sourceId) && downReachedGame) {
-                    CallWindowProc(g_originalWndProc, hWnd, uMsg, ApplyGameMouseKeyFlags(uMsg, wParam), lParam);
+                    CallGameWindowProc(g_originalWndProc, hWnd, uMsg, ApplyGameMouseKeyFlags(uMsg, wParam), lParam);
                 }
             }
             return { true, 1 };
@@ -2347,7 +2354,7 @@ InputHandlerResult HandleGuiInputBlocking(HWND hWnd, UINT uMsg, WPARAM wParam, L
         // A button held before the GUI opened gets its release forwarded (ImGui already queued it) so it does
         // not stay held in the game. Skipping hotkeys and rebinds keeps GUI clicks from firing release hotkeys.
         if (guiOpen && isButtonUp && downReachedGame) {
-            return { true, CallWindowProc(g_originalWndProc, hWnd, uMsg, ApplyGameMouseKeyFlags(uMsg, wParam), lParam) };
+            return { true, CallGameWindowProc(g_originalWndProc, hWnd, uMsg, ApplyGameMouseKeyFlags(uMsg, wParam), lParam) };
         }
         // The game never sees this press, so messages it gets during the hold must not report the button, even once the
         // settings are closed. SDL3 would take that for a press.
@@ -2580,7 +2587,7 @@ InputHandlerResult HandleWmSizeModeDimensions(HWND hWnd, UINT uMsg, WPARAM wPara
     RememberRequestedWindowClientResize(targetW, targetH);
     const LPARAM adjustedSize = MAKELPARAM(targetW, targetH);
     InvalidateTrackedGameTextureId(false, false);
-    LRESULT forwarded = CallWindowProc(g_originalWndProc, hWnd, uMsg, wParam, adjustedSize);
+    LRESULT forwarded = CallGameWindowProc(g_originalWndProc, hWnd, uMsg, wParam, adjustedSize);
 
     return { true, forwarded };
 }
@@ -2675,7 +2682,7 @@ InputHandlerResult HandleHotkeys(HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM lPa
         case HotkeyKeyDownDisposition::Blocked:
             return { true, 0 };
         case HotkeyKeyDownDisposition::Forwarded:
-            return { true, CallWindowProc(g_originalWndProc, hWnd, uMsg, wParam, lParam) };
+            return { true, CallGameWindowProc(g_originalWndProc, hWnd, uMsg, wParam, lParam) };
         default:
             return { false, 0 };
         }
@@ -4112,14 +4119,14 @@ static LRESULT SendUnicodeScalarAsCharMessage(HWND hWnd, UINT charMsg, uint32_t 
     if (!IsValidUnicodeScalar(cp)) return 0;
 
     if (cp <= 0xFFFFu) {
-        return CallWindowProc(g_originalWndProc, hWnd, charMsg, (WPARAM)(WCHAR)cp, lParam);
+        return CallGameWindowProc(g_originalWndProc, hWnd, charMsg, (WPARAM)(WCHAR)cp, lParam);
     }
 
     uint32_t v = cp - 0x10000u;
     WCHAR high = (WCHAR)(0xD800u + (v >> 10));
     WCHAR low = (WCHAR)(0xDC00u + (v & 0x3FFu));
-    (void)CallWindowProc(g_originalWndProc, hWnd, charMsg, (WPARAM)high, lParam);
-    return CallWindowProc(g_originalWndProc, hWnd, charMsg, (WPARAM)low, lParam);
+    (void)CallGameWindowProc(g_originalWndProc, hWnd, charMsg, (WPARAM)high, lParam);
+    return CallGameWindowProc(g_originalWndProc, hWnd, charMsg, (WPARAM)low, lParam);
 }
 
 static constexpr WORD kToolscreenMenuMaskVk = 0xFF;
@@ -5097,7 +5104,7 @@ void ReleaseHeldPassthroughRebindSources(HWND hWnd) {
     for (const auto& state : toRelease) {
         const UINT msg = state.isSystemKey ? WM_SYSKEYUP : WM_KEYUP;
         const LPARAM lp = BuildKeyboardMessageLParam(state.scanCodeWithFlags, false, state.isSystemKey, 1, true, true);
-        (void)CallWindowProc(g_originalWndProc, hWnd, msg, static_cast<WPARAM>(state.rawVk), lp);
+        (void)CallGameWindowProc(g_originalWndProc, hWnd, msg, static_cast<WPARAM>(state.rawVk), lp);
     }
 }
 
@@ -5712,7 +5719,7 @@ static InputHandlerResult ExecuteMatchedKeyRebind(HWND hWnd, UINT uMsg, WPARAM w
         } else if (IsMouseWheelPseudoVk(triggerVK)) {
             const WORD mkState = buildMouseKeyState(0, false);
             const WPARAM newWParam = MAKEWPARAM(mkState, static_cast<WORD>(GetMouseWheelDeltaForPseudoVk(triggerVK)));
-            mouseResult = CallWindowProc(g_originalWndProc, hWnd, WM_MOUSEWHEEL, newWParam, resolveMouseWheelLParam());
+            mouseResult = CallGameWindowProc(g_originalWndProc, hWnd, WM_MOUSEWHEEL, newWParam, resolveMouseWheelLParam());
         } else {
             const LPARAM mouseLParam = resolveMouseButtonLParam();
             auto dispatchMouseButton = [&](bool buttonDown) {
@@ -5740,7 +5747,7 @@ static InputHandlerResult ExecuteMatchedKeyRebind(HWND hWnd, UINT uMsg, WPARAM w
                 }
 
                 if (newMsg != 0) {
-                    mouseResult = CallWindowProc(g_originalWndProc, hWnd, newMsg, newWParam, mouseLParam);
+                    mouseResult = CallGameWindowProc(g_originalWndProc, hWnd, newMsg, newWParam, mouseLParam);
                 }
             };
 
@@ -5827,9 +5834,9 @@ static InputHandlerResult ExecuteMatchedKeyRebind(HWND hWnd, UINT uMsg, WPARAM w
         const UINT keyDownMsg = outputUsesSystemMessage ? WM_SYSKEYDOWN : WM_KEYDOWN;
         const UINT keyUpMsg = outputUsesSystemMessage ? WM_SYSKEYUP : WM_KEYUP;
         const LPARAM keyDownLParam = BuildKeyboardMessageLParam(outputScanCode, true, outputHasAltContext, 1, false, false);
-        LRESULT keyResult = CallWindowProc(g_originalWndProc, hWnd, keyDownMsg, msgVk, keyDownLParam);
+        LRESULT keyResult = CallGameWindowProc(g_originalWndProc, hWnd, keyDownMsg, msgVk, keyDownLParam);
         const LPARAM keyUpLParam = BuildKeyboardMessageLParam(outputScanCode, false, outputHasAltContext, 1, true, true);
-        keyResult = CallWindowProc(g_originalWndProc, hWnd, keyUpMsg, msgVk, keyUpLParam);
+        keyResult = CallGameWindowProc(g_originalWndProc, hWnd, keyUpMsg, msgVk, keyUpLParam);
 
         if (fromKeyIsNonChar) {
             emitTypedCharForSource(keyDownLParam);
@@ -5856,7 +5863,7 @@ static InputHandlerResult ExecuteMatchedKeyRebind(HWND hWnd, UINT uMsg, WPARAM w
         }
     }
 
-    LRESULT keyResult = CallWindowProc(g_originalWndProc, hWnd, outputMsg, msgVk, newLParam);
+    LRESULT keyResult = CallGameWindowProc(g_originalWndProc, hWnd, outputMsg, msgVk, newLParam);
 
     if (isKeyDown && fromKeyIsNonChar) {
         emitTypedCharForSource(newLParam);
@@ -5919,14 +5926,14 @@ static LRESULT InjectHeldMouseRebindOutputUp(HWND hWnd, const HeldRebindOutput& 
             lParam = MAKELPARAM((clientRect.right - clientRect.left) / 2, (clientRect.bottom - clientRect.top) / 2);
         }
     }
-    return CallWindowProc(g_originalWndProc, hWnd, msg, wParam, lParam);
+    return CallGameWindowProc(g_originalWndProc, hWnd, msg, wParam, lParam);
 }
 
 static LRESULT InjectHeldShiftRebindOutputKeyUp(HWND hWnd, const HeldRebindOutput& out) {
     if (out.mouseButtonVk != 0) return InjectHeldMouseRebindOutputUp(hWnd, out);
     const UINT keyUpMsg = out.altContext ? WM_SYSKEYUP : WM_KEYUP;
     const LPARAM lp = BuildKeyboardMessageLParam(out.outputScanCode, false, out.altContext, 1, true, true);
-    return CallWindowProc(g_originalWndProc, hWnd, keyUpMsg, out.msgVk, lp);
+    return CallGameWindowProc(g_originalWndProc, hWnd, keyUpMsg, out.msgVk, lp);
 }
 
 static bool IsHeldShiftRebindOutputTracked(DWORD sourceVk) {
@@ -6218,7 +6225,7 @@ InputHandlerResult HandleCustomKeyNoRebind(HWND hWnd, UINT uMsg, WPARAM wParam, 
         return { true, 1 };
     }
 
-    if (g_originalWndProc) { return { true, CallWindowProc(g_originalWndProc, hWnd, forwardedMsg, wParam, lParam) }; }
+    if (g_originalWndProc) { return { true, CallGameWindowProc(g_originalWndProc, hWnd, forwardedMsg, wParam, lParam) }; }
     return { true, DefWindowProc(hWnd, forwardedMsg, wParam, lParam) };
 }
 
@@ -6233,7 +6240,7 @@ InputHandlerResult HandleCustomCharNoRebind(HWND hWnd, UINT uMsg, WPARAM wParam,
         return { true, 1 };
     }
 
-    if (g_originalWndProc) { return { true, CallWindowProc(g_originalWndProc, hWnd, forwardedMsg, wParam, lParam) }; }
+    if (g_originalWndProc) { return { true, CallGameWindowProc(g_originalWndProc, hWnd, forwardedMsg, wParam, lParam) }; }
     return { true, DefWindowProc(hWnd, forwardedMsg, wParam, lParam) };
 }
 
@@ -6370,7 +6377,7 @@ InputHandlerResult HandleCharRebinding(HWND hWnd, UINT uMsg, WPARAM wParam, LPAR
                 std::to_string(static_cast<unsigned int>(outputChar)));
         }
 
-        return { true, CallWindowProc(g_originalWndProc, hWnd, uMsg, outputChar, lParam) };
+        return { true, CallGameWindowProc(g_originalWndProc, hWnd, uMsg, outputChar, lParam) };
     }
     return { false, 0 };
 }
@@ -6747,7 +6754,7 @@ LRESULT CALLBACK SubclassedWndProc(HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM l
         !isLocalRepeatTagged && !g_showGui.load(std::memory_order_acquire) && !IsWindowOverlayFocused()) {
         const DWORD rawVk = static_cast<DWORD>(wParam);
         if (!IsToolscreenRoutingKey(rawVk)) {
-            return CallWindowProc(g_originalWndProc, hWnd, uMsg, wParam, lParam);
+            return CallGameWindowProc(g_originalWndProc, hWnd, uMsg, wParam, lParam);
         }
     }
 
@@ -6756,7 +6763,7 @@ LRESULT CALLBACK SubclassedWndProc(HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM l
         !g_configLoadFailed.load(std::memory_order_acquire)) {
         const InputHandlerResult repeatCharResult = HandleCharRebinding(hWnd, uMsg, wParam, lParam);
         if (repeatCharResult.consumed) return repeatCharResult.result;
-        return CallWindowProc(g_originalWndProc, hWnd, uMsg, wParam, lParam);
+        return CallGameWindowProc(g_originalWndProc, hWnd, uMsg, wParam, lParam);
     }
 
     ScopedExactKeyboardMessageState scopedKeyboardMessageState(uMsg, wParam, lParam);
@@ -6822,7 +6829,7 @@ LRESULT CALLBACK SubclassedWndProc(HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM l
         if (IsTrackedExactAutoRepeatKeyDown(uMsg, wParam, lParam)) {
             if (downVk == VK_LCONTROL && s_isLeftControlFromAltGr) {
                 if (g_showGui.load(std::memory_order_acquire) || IsWindowOverlayFocused()) return 0;
-                return CallWindowProc(g_originalWndProc, hWnd, uMsg, wParam, lParam);
+                return CallGameWindowProc(g_originalWndProc, hWnd, uMsg, wParam, lParam);
             }
             isRepeatOfBlockedPress = GetHotkeyPressDisposition(downVk) == HotkeyKeyDownDisposition::Blocked;
         } else {
@@ -6835,7 +6842,7 @@ LRESULT CALLBACK SubclassedWndProc(HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM l
                 // Nobody pressed this Ctrl, so it is no hotkey or rebind source. Its repeats and key-up follow it.
                 s_unreboundKeyDownVks.insert(VK_LCONTROL);
                 s_isLeftControlFromAltGr = true;
-                return CallWindowProc(g_originalWndProc, hWnd, uMsg, wParam, lParam);
+                return CallGameWindowProc(g_originalWndProc, hWnd, uMsg, wParam, lParam);
             }
         }
     }
@@ -6889,7 +6896,7 @@ LRESULT CALLBACK SubclassedWndProc(HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM l
     result = HandleDestroy(hWnd, uMsg, wParam, lParam);
     if (result.consumed) return result.result;
 
-    if (g_isShuttingDown.load()) { return CallWindowProc(g_originalWndProc, hWnd, uMsg, wParam, lParam); }
+    if (g_isShuttingDown.load()) { return CallGameWindowProc(g_originalWndProc, hWnd, uMsg, wParam, lParam); }
 
     if (!isRepeatOfBlockedPress) {
         result = HandleImGuiInput(hWnd, uMsg, wParam, lParam);
@@ -6969,7 +6976,7 @@ LRESULT CALLBACK SubclassedWndProc(HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM l
     result = HandleCharRebinding(hWnd, uMsg, wParam, lParam);
     if (result.consumed) return result.result;
 
-    const LRESULT forwarded = CallWindowProc(g_originalWndProc, hWnd, uMsg, wParam, lParam);
+    const LRESULT forwarded = CallGameWindowProc(g_originalWndProc, hWnd, uMsg, wParam, lParam);
     if (IsFocusGainMessage(uMsg) && s_deferredFocusRegainWmSizePending.exchange(false, std::memory_order_relaxed)) {
         QueueDeferredFocusRegainWmSize(hWnd);
     }

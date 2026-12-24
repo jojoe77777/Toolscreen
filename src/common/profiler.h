@@ -26,12 +26,11 @@ class Profiler {
         double accumulatedTime = 0.0;
         double accumulatedSelfTime = 0.0;
         int accumulatedCalls = 0;
-        int frameCount = 0;
         double rollingAverageTime = 0.0;
         double rollingSelfTime = 0.0;
         double rollingAverageCalls = 0.0;
 
-        double maxTimeInLastSecond = 0.0;
+        double maxTimeInLastSecond = 0.0; // Slowest frame, summed over that frame's calls
 
         std::chrono::steady_clock::time_point lastUpdateTime{};
 
@@ -52,6 +51,7 @@ class Profiler {
         uint8_t depth = 0;
         uint8_t scopeDepth = 0;
         bool isRenderThread = false; // Whether from render thread
+        bool isExternal = false;     // Measured elsewhere (GPU timestamps), so not part of any CPU scope
     };
 
     // Lock-free ring buffer for timing events (per-thread)
@@ -110,7 +110,7 @@ class Profiler {
     void MarkAsRenderThread();
 
     // Lock-free event submission (called from ScopedTimer destructor)
-    void SubmitEvent(const char* sectionName, double durationMs, uint8_t depth, ThreadRingBuffer& buffer);
+    void SubmitEvent(const char* sectionName, double durationMs, uint8_t depth, ThreadRingBuffer& buffer, bool isExternal = false);
     void SubmitExternalTiming(const char* sectionName, double durationMs);
 
     void EndFrame();
@@ -122,8 +122,26 @@ class Profiler {
     struct DisplayData {
         std::vector<std::pair<std::string, ProfileEntry>> renderThread;
         std::vector<std::pair<std::string, ProfileEntry>> otherThreads;
+        std::vector<std::pair<std::string, ProfileEntry>> gpu;
     };
     DisplayData GetProfileData() const;
+
+    // One line of the on-screen overlay.
+    struct SummaryRow {
+        std::string name;
+        int depth = 0;
+        double averageMs = 0.0;
+        double peakMs = 0.0;
+        double share = 0.0; // Of the section total, 0 to 1
+    };
+    struct Summary {
+        std::vector<SummaryRow> rows;
+        double totalMs = 0.0;  // Work only, without deliberate waiting
+        double waitMs = 0.0;   // FPS limiter
+        size_t hiddenCount = 0; // Entries left out for being too small to matter
+    };
+    // Reduces a full tree (as returned by GetProfileData) to the entries worth reading.
+    static Summary BuildSummary(const std::vector<std::pair<std::string, ProfileEntry>>& entries, size_t maxRows);
 
     std::vector<std::pair<std::string, ProfileEntry>> GetProfileDataFlat() const;
 
@@ -145,6 +163,7 @@ class Profiler {
     // Processed data (only accessed by processing thread and display)
     std::unordered_map<std::string, ProfileEntry> m_renderThreadEntries;
     std::unordered_map<std::string, ProfileEntry> m_otherThreadEntries;
+    std::unordered_map<std::string, ProfileEntry> m_gpuEntries;
 
     double m_totalRenderTime = 0.0;
     double m_totalOtherTime = 0.0;

@@ -1231,6 +1231,9 @@ void RenderStartupIndicatorImage(float opacity, float scale) {
     glBlendFuncSeparate(savedBlendSrcRGB, savedBlendDstRGB, savedBlendSrcA, savedBlendDstA);
 }
 
+// Bottom edge of the performance overlay, so the profiler can sit below it at any text size.
+static float s_performanceOverlayBottom = 0.0f;
+
 void RenderPerformanceOverlay(bool showPerformanceOverlay) {
     if (!showPerformanceOverlay) return;
 
@@ -1258,151 +1261,127 @@ void RenderPerformanceOverlay(bool showPerformanceOverlay) {
     ImGui::Text("Render Hook Overhead: %.2f ms", cachedFrameTime);
     ImGui::Text("Original Frame Time: %.2f ms", cachedOriginalFrameTime);
     ImGui::Text("OBS Target Framerate: %d fps", cachedObsTargetFramerate);
+    s_performanceOverlayBottom = ImGui::GetWindowPos().y + ImGui::GetWindowSize().y;
     ImGui::End();
 }
 
 void RenderProfilerOverlay(bool showProfiler, bool showPerformanceOverlay) {
     if (!showProfiler) return;
 
-    auto displayData = Profiler::GetInstance().GetProfileData();
+    // Fixed colors: the overlay sits on top of the game, so it cannot depend on the settings theme.
+    constexpr ImVec4 kTextColor(0.95f, 0.95f, 0.95f, 1.0f);
+    constexpr ImVec4 kChildColor(0.76f, 0.80f, 0.86f, 1.0f);
+    constexpr ImVec4 kMutedColor(0.62f, 0.65f, 0.70f, 1.0f);
+    constexpr ImVec4 kHeaderColor(0.45f, 0.78f, 1.0f, 1.0f);
+    constexpr ImVec4 kSpikeColor(1.0f, 0.72f, 0.30f, 1.0f);
+    // The default 0.8 scale shows text at the same size as the settings window.
+    constexpr float kScaleToFontScale = 1.25f;
+    constexpr double kSpikeMs = 1.0;
 
-    ImGui::SetNextWindowPos(ImVec2(5.0f, showPerformanceOverlay ? 80.0f : 5.0f));
-    ImGui::SetNextWindowBgAlpha(0.35f);
+    const auto displayData = Profiler::GetInstance().GetProfileData();
+    const Profiler::Summary render = Profiler::BuildSummary(displayData.renderThread, 10);
+    const Profiler::Summary gpu = Profiler::BuildSummary(displayData.gpu, 5);
+    const Profiler::Summary background = Profiler::BuildSummary(displayData.otherThreads, 4);
+
+    ImGui::SetNextWindowPos(ImVec2(5.0f, showPerformanceOverlay ? (std::max)(s_performanceOverlayBottom, 5.0f) + 5.0f : 5.0f));
+    ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(0.04f, 0.05f, 0.07f, 0.88f));
+    ImGui::PushStyleColor(ImGuiCol_Text, kTextColor);
     ImGui::Begin("ProfilerOverlay", nullptr,
                  ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoInputs |
                      ImGuiWindowFlags_NoBringToFrontOnFocus | ImGuiWindowFlags_NoFocusOnAppearing |
                      ImGuiWindowFlags_AlwaysAutoResize);
+    ImGui::SetWindowFontScale(std::clamp(g_config.debug.profilerScale, 0.25f, 2.0f) * kScaleToFontScale);
 
-    ImGui::SetWindowFontScale(g_config.debug.profilerScale);
+    // Column widths follow the text size.
+    const float em = ImGui::GetFontSize();
+    const float nameWidth = em * 17.0f;
+    const float numberWidth = em * 4.2f;
+    const float barWidth = em * 5.0f;
 
-    ImGui::Text("Toolscreen Profiler (Hierarchical)");
-    ImGui::Separator();
-
-    auto renderTreeSection = [](const char* sectionTitle, const std::vector<std::pair<std::string, Profiler::ProfileEntry>>& entries,
-                                ImVec4 headerColor) {
-        if (entries.empty()) return;
-
-        ImGui::PushStyleColor(ImGuiCol_Text, headerColor);
-        ImGui::Text("%s", sectionTitle);
-        ImGui::PopStyleColor();
-
-        if (ImGui::BeginTable("##ProfilerTable", 7, ImGuiTableFlags_SizingFixedFit | ImGuiTableFlags_NoHostExtendX)) {
-            ImGui::TableSetupColumn("Section", ImGuiTableColumnFlags_WidthFixed, 280.0f);
-            ImGui::TableSetupColumn("Time", ImGuiTableColumnFlags_WidthFixed, 90.0f);
-            ImGui::TableSetupColumn("Self", ImGuiTableColumnFlags_WidthFixed, 90.0f);
-            ImGui::TableSetupColumn("Calls/f", ImGuiTableColumnFlags_WidthFixed, 60.0f);
-            ImGui::TableSetupColumn("Max", ImGuiTableColumnFlags_WidthFixed, 90.0f);
-            ImGui::TableSetupColumn("Of Parent", ImGuiTableColumnFlags_WidthFixed, 70.0f);
-            ImGui::TableSetupColumn("Of Total", ImGuiTableColumnFlags_WidthFixed, 60.0f);
-
-            for (size_t i = 0; i < entries.size(); ++i) {
-                const auto& path = entries[i].first;
-                const auto& entry = entries[i].second;
-                const std::string& displayName = entry.displayName.empty() ? path : entry.displayName;
-
-                ImGui::TableNextRow();
-                ImGui::TableSetColumnIndex(0);
-
-                std::string indent;
-                for (int depth = 0; depth < entry.depth; ++depth) {
-                    indent += "  ";
-                }
-
-                bool isLastAtDepth = true;
-                for (size_t j = i + 1; j < entries.size(); ++j) {
-                    if (entries[j].second.depth == entry.depth) {
-                        isLastAtDepth = false;
-                        break;
-                    } else if (entries[j].second.depth < entry.depth) {
-                        break;
-                    }
-                }
-
-                if (entry.depth > 0) {
-                    if (isLastAtDepth) {
-                        indent += "└─ ";
-                    } else {
-                        indent += "├─ ";
-                    }
-                }
-
-                bool isUnspecified = (displayName == "Unspecified" || displayName == "[Unspecified]");
-                if (isUnspecified) {
-                    ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.6f, 0.6f, 0.6f, 1.0f));
-                } else if (entry.depth == 0) {
-                    ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 1.0f, 0.4f, 1.0f));
-                } else if (entry.depth == 1) {
-                    ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.7f, 0.9f, 1.0f, 1.0f));
-                } else {
-                    ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.8f, 0.8f, 0.8f, 1.0f));
-                }
-
-                ImGui::Text("%s%s", indent.c_str(), displayName.c_str());
-                ImGui::PopStyleColor();
-
-                ImGui::TableSetColumnIndex(1);
-                if (entry.rollingAverageTime >= 0.0001) {
-                    ImGui::Text("%.4fms", entry.rollingAverageTime);
-                } else {
-                    ImGui::Text("<0.0001");
-                }
-
-                ImGui::TableSetColumnIndex(2);
-                if (entry.rollingSelfTime >= 0.0001) {
-                    ImGui::Text("%.4fms", entry.rollingSelfTime);
-                } else {
-                    ImGui::Text("<0.0001");
-                }
-
-                ImGui::TableSetColumnIndex(3);
-                if (entry.rollingAverageCalls >= 100.0) {
-                    ImGui::Text("%.0f", entry.rollingAverageCalls);
-                } else if (entry.rollingAverageCalls >= 10.0) {
-                    ImGui::Text("%.1f", entry.rollingAverageCalls);
-                } else if (entry.rollingAverageCalls > 0.0) {
-                    ImGui::Text("%.2f", entry.rollingAverageCalls);
-                } else {
-                    ImGui::Text("0");
-                }
-
-                ImGui::TableSetColumnIndex(4);
-                if (entry.maxTimeInLastSecond >= 0.0001) {
-                    ImGui::Text("%.4fms", entry.maxTimeInLastSecond);
-                } else {
-                    ImGui::Text("<0.0001");
-                }
-
-                ImGui::TableSetColumnIndex(5);
-                if (entry.parentPercentage >= 1.0) {
-                    ImGui::Text("%.0f%%", entry.parentPercentage);
-                } else if (entry.parentPercentage >= 0.1) {
-                    ImGui::Text("%.1f%%", entry.parentPercentage);
-                } else {
-                    ImGui::Text("<1%%");
-                }
-
-                ImGui::TableSetColumnIndex(6);
-                if (entry.totalPercentage >= 1.0) {
-                    ImGui::Text("%.0f%%", entry.totalPercentage);
-                } else if (entry.totalPercentage >= 0.1) {
-                    ImGui::Text("%.1f%%", entry.totalPercentage);
-                } else {
-                    ImGui::Text("<1%%");
-                }
-            }
-
-            ImGui::EndTable();
+    const auto numberCell = [&](const char* text, const ImVec4& color) {
+        ImGui::SetCursorPosX(ImGui::GetCursorPosX() + (std::max)(0.0f, ImGui::GetContentRegionAvail().x - ImGui::CalcTextSize(text).x));
+        ImGui::TextColored(color, "%s", text);
+    };
+    const auto milliseconds = [](double value) {
+        char text[32];
+        if (value > 0.0 && value < 0.005) {
+            snprintf(text, sizeof(text), "<0.01");
+        } else {
+            snprintf(text, sizeof(text), "%.2f", value);
         }
+        return std::string(text);
     };
 
-    renderTreeSection("Render Thread", displayData.renderThread, ImVec4(0.4f, 1.0f, 0.4f, 1.0f));
+    bool firstSection = true;
+    const auto section = [&](const char* id, const char* title, const Profiler::Summary& summary) {
+        if (summary.rows.empty()) { return; }
+        if (!firstSection) { ImGui::Dummy(ImVec2(0.0f, em * 0.3f)); }
+        if (ImGui::BeginTable(id, 4, ImGuiTableFlags_SizingFixedFit | ImGuiTableFlags_NoHostExtendX)) {
+            ImGui::TableSetupColumn("name", ImGuiTableColumnFlags_WidthFixed, nameWidth);
+            ImGui::TableSetupColumn("average", ImGuiTableColumnFlags_WidthFixed, numberWidth);
+            ImGui::TableSetupColumn("peak", ImGuiTableColumnFlags_WidthFixed, numberWidth);
+            ImGui::TableSetupColumn("share", ImGuiTableColumnFlags_WidthFixed, barWidth);
 
-    if (!displayData.otherThreads.empty()) {
-        ImGui::Separator();
-        renderTreeSection("Other Threads", displayData.otherThreads, ImVec4(0.4f, 0.7f, 1.0f, 1.0f));
+            ImGui::TableNextRow();
+            ImGui::TableNextColumn();
+            ImGui::TextColored(kHeaderColor, "%s", title);
+            ImGui::TableNextColumn();
+            numberCell(milliseconds(summary.totalMs).c_str(), kHeaderColor);
+            if (firstSection) {
+                ImGui::TableNextColumn();
+                numberCell("peak", kMutedColor);
+                ImGui::TableNextColumn();
+                ImGui::TextColored(kMutedColor, "share");
+            }
+
+            for (const Profiler::SummaryRow& row : summary.rows) {
+                ImGui::TableNextRow();
+                ImGui::TableNextColumn();
+                ImGui::SetCursorPosX(ImGui::GetCursorPosX() + em * 0.9f * static_cast<float>(row.depth));
+                const ImVec4& rowColor = row.depth == 0 ? kTextColor : kChildColor;
+                // Long names end in "..." instead of running into the numbers.
+                std::string name = row.name;
+                const float available = ImGui::GetContentRegionAvail().x;
+                if (ImGui::CalcTextSize(name.c_str()).x > available) {
+                    while (!name.empty() && ImGui::CalcTextSize((name + "...").c_str()).x > available) { name.pop_back(); }
+                    name += "...";
+                }
+                ImGui::TextColored(rowColor, "%s", name.c_str());
+
+                ImGui::TableNextColumn();
+                numberCell(milliseconds(row.averageMs).c_str(), rowColor);
+                ImGui::TableNextColumn();
+                if (row.peakMs > 0.0) { numberCell(milliseconds(row.peakMs).c_str(), row.peakMs >= kSpikeMs ? kSpikeColor : kMutedColor); }
+
+                ImGui::TableNextColumn();
+                const ImVec2 origin = ImGui::GetCursorScreenPos();
+                const float top = origin.y + em * 0.25f;
+                const float bottom = origin.y + em * 0.75f;
+                ImDrawList* drawList = ImGui::GetWindowDrawList();
+                drawList->AddRectFilled(ImVec2(origin.x, top), ImVec2(origin.x + barWidth, bottom), IM_COL32(255, 255, 255, 28));
+                drawList->AddRectFilled(ImVec2(origin.x, top), ImVec2(origin.x + barWidth * static_cast<float>(row.share), bottom),
+                                        row.depth == 0 ? IM_COL32(90, 180, 255, 255) : IM_COL32(90, 180, 255, 150));
+                ImGui::Dummy(ImVec2(barWidth, em));
+            }
+            ImGui::EndTable();
+        }
+        firstSection = false;
+    };
+
+    section("##ProfilerRender", "Toolscreen, ms per frame", render);
+    section("##ProfilerGpu", "GPU", gpu);
+    section("##ProfilerBackground", "Background threads", background);
+
+    if (firstSection) {
+        ImGui::TextColored(kMutedColor, "Profiler: measuring...");
+    } else {
+        const size_t hiddenCount = render.hiddenCount + gpu.hiddenCount + background.hiddenCount;
+        if (render.waitMs >= 0.005) { ImGui::TextColored(kMutedColor, "FPS limit wait: %.2f ms (not counted)", render.waitMs); }
+        if (hiddenCount > 0) { ImGui::TextColored(kMutedColor, "%zu small entries hidden", hiddenCount); }
     }
 
     ImGui::End();
+    ImGui::PopStyleColor(2);
 }
 
 void RenderImGuiWithStateProtection(bool useFullProtection) {

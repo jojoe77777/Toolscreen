@@ -352,6 +352,9 @@ const auto& GetTestCaseDefinitions() {
         {"render-ninjabrain-translated-glyphs", &RunRenderNinjabrainTranslatedGlyphsTest},
         {"config-error-gui", &RunConfigErrorGuiTest},
         {"profiler-unspecified-breakdown", &RunProfilerUnspecifiedBreakdownTest},
+        {"profiler-summary", &RunProfilerSummaryTest},
+        {"profiler-external-timing", &RunProfilerExternalTimingTest},
+        {"profiler-frame-averages", &RunProfilerFrameAveragesTest},
         {"profiler-exited-thread-lifetime", &RunProfilerExitedThreadLifetimeTest},
         {"image-load-outdated-decode-dropped", &RunImageLoadOutdatedDecodeDroppedTest},
         {"ninjabrain-extreme-prediction-payload", &RunNinjabrainExtremePredictionPayloadTest},
@@ -516,7 +519,7 @@ const auto& GetTestGroupDefinitions() {
                                   "gl-cursor-load-keeps-texture-binding", "rebind-indicator-follows-profile-switch",
                                   "ninjabrain-keeps-newest-throws", "ninjabrain-invalid-address-reports-offline",
                                   "virtual-camera-timestamp", "video-odd-size-edges"}},
-        {"settings-and-ui", {"settings-"}, {"config-error-gui", "browser-overlay-helpers", "custom-cursor-names", "profiler-unspecified-breakdown", "profiler-exited-thread-lifetime"}},
+        {"settings-and-ui", {"settings-"}, {"config-error-gui", "browser-overlay-helpers", "custom-cursor-names", "profiler-unspecified-breakdown", "profiler-summary", "profiler-external-timing", "profiler-frame-averages", "profiler-exited-thread-lifetime"}},
         {"logs-and-profiles", {"log-", "profile-"}, {}},
     };
 

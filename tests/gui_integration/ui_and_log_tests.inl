@@ -322,6 +322,139 @@ void RunProfilerUnspecifiedBreakdownTest(TestRunMode runMode = TestRunMode::Auto
     threadBuffer.isRenderThread = wasRenderThread;
 }
 
+void RunProfilerSummaryTest(TestRunMode runMode = TestRunMode::Automated) {
+    (void)runMode;
+    std::vector<std::pair<std::string, Profiler::ProfileEntry>> entries;
+    const auto add = [&](const char* name, int depth, double average, double peak) {
+        Profiler::ProfileEntry entry;
+        entry.displayName = name;
+        entry.depth = depth;
+        entry.rollingAverageTime = average;
+        entry.maxTimeInLastSecond = peak;
+        entries.emplace_back(name, entry);
+    };
+    add("FPS Limit Sleep", 0, 5.0, 6.0);
+    add("Wrapper", 0, 1.00, 1.2);
+    add("Real Work", 1, 0.98, 1.2);
+    add("Mirrors", 2, 0.60, 0.8);
+    add("Tiny", 2, 0.001, 0.002);
+    add("Unspecified", 2, 0.30, 0.0);
+    add("Rare Hitch", 0, 0.01, 4.0);
+    add("Noise", 0, 0.002, 0.003);
+    add("Mostly Self", 0, 0.20, 0.3);
+    add("Unspecified", 1, 0.18, 0.0);
+
+    const auto names = [](const Profiler::Summary& summary) {
+        std::string joined;
+        for (const auto& row : summary.rows) { joined += std::to_string(row.depth) + row.name + "|"; }
+        return joined;
+    };
+    const Profiler::Summary summary = Profiler::BuildSummary(entries, 10);
+    Expect(names(summary) == "0Real Work|1Mirrors|1Other|0Rare Hitch|0Mostly Self|", "Unexpected profiler summary rows: " + names(summary));
+    Expect(summary.hiddenCount == 2, "Expected the two tiny entries to be counted as hidden.");
+    ExpectFloatNear(static_cast<float>(summary.waitMs), 5.0f, "Expected the FPS limiter to be reported as waiting.");
+    ExpectFloatNear(static_cast<float>(summary.totalMs), 1.212f, "Expected the total to leave out the FPS limiter.");
+
+    const Profiler::Summary capped = Profiler::BuildSummary(entries, 2);
+    Expect(names(capped) == "0Real Work|1Mirrors|", "Expected the row limit to keep the heaviest rows: " + names(capped));
+    Expect(capped.hiddenCount == 4, "Expected each row over the limit to be counted as hidden.");
+    Expect(Profiler::BuildSummary({}, 10).rows.empty(), "Expected no rows without data.");
+
+    // The only named row under "Hook" arrives through a dropped wrapper, and "Hook" still explains its own time.
+    entries.clear();
+    add("Hook", 0, 2.40, 2.5);
+    add("Upload", 1, 2.00, 2.1);
+    add("Generation", 2, 1.99, 2.1);
+    add("Unspecified", 1, 0.40, 0.0);
+    const Profiler::Summary promoted = Profiler::BuildSummary(entries, 10);
+    Expect(names(promoted) == "0Hook|1Generation|1Other|", "Unexpected rows below a dropped wrapper: " + names(promoted));
+
+    entries.clear();
+    add("Vulkan GPU overlay completion", 0, 0.50, 0.6);
+    add("Vulkan GPU final blit", 0, 0.30, 0.4);
+    const Profiler::Summary gpu = Profiler::BuildSummary(entries, 5);
+    Expect(names(gpu) == "0Final blit|", "Unexpected GPU summary rows: " + names(gpu));
+    ExpectFloatNear(static_cast<float>(gpu.totalMs), 0.5f, "Expected the GPU total to be the measured span.");
+}
+
+void RunProfilerExternalTimingTest(TestRunMode runMode = TestRunMode::Automated) {
+    (void)runMode;
+    ResetGlobalTestState(PrepareCaseDirectory("profiler_external_timing"));
+    Profiler& profiler = Profiler::GetInstance();
+    Profiler::ThreadRingBuffer& threadBuffer = Profiler::GetThreadBuffer();
+    const bool wasRenderThread = threadBuffer.isRenderThread;
+    profiler.Clear();
+    profiler.SetEnabled(true);
+    profiler.MarkAsRenderThread();
+    // The display refreshes once a second, and another test may have refreshed it moments ago.
+    std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+    {
+        PROFILE_SCOPE("Cpu Scope");
+        profiler.SubmitExternalTiming("Vulkan GPU final blit", 50.0);
+        profiler.SubmitExternalTiming("Vulkan GPU general uploads", 25.0);
+    }
+    profiler.EndFrame();
+    profiler.SetEnabled(false);
+    const auto data = profiler.GetProfileData();
+    profiler.Clear();
+    threadBuffer.isRenderThread = wasRenderThread;
+
+    Expect(data.renderThread.size() == 1 && data.renderThread[0].second.displayName == "Cpu Scope",
+           "Expected GPU timings to leave the CPU scope they were submitted in alone.");
+    Expect(data.renderThread[0].second.rollingAverageTime < 25.0, "Expected the CPU scope not to include GPU time.");
+    Expect(data.gpu.size() == 2, "Expected each GPU timing to have its own entry.");
+}
+
+void RunProfilerFrameAveragesTest(TestRunMode runMode = TestRunMode::Automated) {
+    (void)runMode;
+    ResetGlobalTestState(PrepareCaseDirectory("profiler_frame_averages"));
+    Profiler& profiler = Profiler::GetInstance();
+    Profiler::ThreadRingBuffer& threadBuffer = Profiler::GetThreadBuffer();
+    const bool wasRenderThread = threadBuffer.isRenderThread;
+    profiler.Clear();
+    profiler.SetEnabled(true);
+    profiler.MarkAsRenderThread();
+    const auto sleepMs = [](int ms) { std::this_thread::sleep_for(std::chrono::milliseconds(ms)); };
+
+    // Start a fresh window: the first EndFrame a second after the last refresh publishes and resets.
+    sleepMs(1100);
+    profiler.EndFrame();
+    for (int frame = 0; frame < 9; ++frame) {
+        { PROFILE_SCOPE("Every Frame"); }
+        profiler.EndFrame();
+    }
+    sleepMs(1100);
+    {
+        PROFILE_SCOPE("Late Scope");
+        for (int call = 0; call < 4; ++call) {
+            PROFILE_SCOPE("Repeated Call");
+            sleepMs(10);
+        }
+        {
+            Profiler::ScopedPause pause(profiler);
+            sleepMs(200);
+        }
+    }
+    profiler.EndFrame();
+    profiler.SetEnabled(false);
+    const auto data = profiler.GetProfileData();
+    profiler.Clear();
+    threadBuffer.isRenderThread = wasRenderThread;
+
+    const auto find = [&](const std::string& name) {
+        const auto it = std::find_if(data.renderThread.begin(), data.renderThread.end(),
+                                     [&](const auto& item) { return item.second.displayName == name; });
+        Expect(it != data.renderThread.end(), "Expected a profiler entry named " + name);
+        return it->second;
+    };
+    const auto late = find("Late Scope");
+    const auto repeated = find("Repeated Call");
+    Expect(repeated.maxTimeInLastSecond >= 40.0, "Expected the peak to add up all calls of a frame.");
+    ExpectFloatNear(static_cast<float>(repeated.rollingAverageTime * 10.0), static_cast<float>(repeated.maxTimeInLastSecond),
+                    "Expected a scope that ran in one of ten frames to be averaged over all ten.");
+    Expect(late.maxTimeInLastSecond < 200.0, "Expected paused time not to be counted.");
+}
+
 void RunSettingsTabGeneralPopulatedTest(TestRunMode runMode = TestRunMode::Automated) {
     RunPopulatedSettingsTabCase("settings_tab_general_populated", tr("tabs.general"), std::string(), runMode);
 }

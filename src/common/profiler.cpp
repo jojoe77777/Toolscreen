@@ -3,11 +3,36 @@
 #include <algorithm>
 #include <functional>
 #include <sstream>
+#include <string_view>
 
 namespace {
 constexpr char kProfilerPathSeparator = '\x1f';
 constexpr double kProfilerUnspecifiedDisplayThresholdMs = 0.01;
 constexpr char kProfilerUnspecifiedName[] = "Unspecified";
+constexpr char kProfilerFpsLimitName[] = "FPS Limit Sleep";
+// Vulkan's GPU total. It spans the other GPU timings, so it is the section total and not a row.
+constexpr char kProfilerGpuTotalName[] = "Vulkan GPU overlay completion";
+
+// Overlay summary: an entry needs this much time, and this share of the section, to be shown.
+constexpr double kSummaryMinimumMs = 0.02;
+constexpr double kSummaryMinimumShare = 0.03;
+// A short spike counts as this fraction of its length, so a rare 1 ms hitch still shows.
+constexpr double kSummaryPeakWeight = 0.1;
+// A child taking this much of its parent replaces it: the parent line would repeat the same number.
+constexpr double kSummaryCollapseShare = 0.95;
+constexpr int kSummaryMaxDepth = 2;
+
+std::string SummaryDisplayName(const std::string& name) {
+    if (name == kProfilerUnspecifiedName) { return "Other"; }
+    for (const std::string_view prefix : { std::string_view("Vulkan GPU "), std::string_view("Vulkan "), std::string_view("LT ") }) {
+        if (name.size() > prefix.size() && name.compare(0, prefix.size(), prefix) == 0) {
+            std::string shortened = name.substr(prefix.size());
+            if (shortened[0] >= 'a' && shortened[0] <= 'z') { shortened[0] = static_cast<char>(shortened[0] - 'a' + 'A'); }
+            return shortened;
+        }
+    }
+    return name;
+}
 
 std::string BuildScopeKey(const Profiler::TimingEvent& event, uint8_t scopeDepth) {
     std::string key;
@@ -164,7 +189,7 @@ void Profiler::ResumeCurrentThread() {
 }
 
 // Lock-free event submission - O(1), no locks, no allocations
-void Profiler::SubmitEvent(const char* sectionName, double durationMs, uint8_t depth, ThreadRingBuffer& buffer) {
+void Profiler::SubmitEvent(const char* sectionName, double durationMs, uint8_t depth, ThreadRingBuffer& buffer, bool isExternal) {
     if (!m_enabled) return;
 
     constexpr double SLOW_THRESHOLD_MS = 100.0;
@@ -188,7 +213,9 @@ void Profiler::SubmitEvent(const char* sectionName, double durationMs, uint8_t d
     event.durationMs = durationMs;
     event.threadId = buffer.threadId;
     event.depth = depth;
-    event.scopeDepth = static_cast<uint8_t>((std::min)(buffer.scopeStack.size(), event.scopeNames.size()));
+    event.isExternal = isExternal;
+    // An external timing is not on the scope stack; with no scope names its key is its own name.
+    event.scopeDepth = isExternal ? uint8_t{ 0 } : static_cast<uint8_t>((std::min)(buffer.scopeStack.size(), event.scopeNames.size()));
     for (size_t index = 0; index < event.scopeDepth; ++index) {
         event.scopeNames[index] = buffer.scopeStack[index];
     }
@@ -204,7 +231,7 @@ void Profiler::SubmitEvent(const char* sectionName, double durationMs, uint8_t d
 void Profiler::SubmitExternalTiming(const char* sectionName, double durationMs) {
     if (!m_enabled.load(std::memory_order_relaxed) || !sectionName) { return; }
     ThreadRingBuffer& buffer = GetThreadBuffer();
-    SubmitEvent(sectionName, durationMs, static_cast<uint8_t>(buffer.scopeStack.size()), buffer);
+    SubmitEvent(sectionName, durationMs, 0, buffer, true);
 }
 
 void Profiler::StartProcessingThread() {
@@ -252,7 +279,9 @@ void Profiler::ProcessEvents() {
         while (readPos != writePos) {
             const TimingEvent& event = buffer->events[readPos];
 
-            auto& targetEntries = event.isRenderThread ? m_renderThreadEntries : m_otherThreadEntries;
+            auto& targetEntries = event.isExternal       ? m_gpuEntries
+                                  : event.isRenderThread ? m_renderThreadEntries
+                                                         : m_otherThreadEntries;
 
             const std::string pathKey = BuildScopeKey(event, event.scopeDepth);
 
@@ -281,8 +310,6 @@ void Profiler::ProcessEvents() {
             } else {
                 entry.parentPath.clear();
             }
-
-            if (event.durationMs > entry.maxTimeInLastSecond) { entry.maxTimeInLastSecond = event.durationMs; }
 
             readPos = (readPos + 1) % RING_BUFFER_SIZE;
         }
@@ -412,21 +439,24 @@ void Profiler::EndFrame() {
 
     CalculateHierarchy(m_renderThreadEntries, m_totalRenderTime);
     CalculateHierarchy(m_otherThreadEntries, m_totalOtherTime);
+    CalculateHierarchy(m_gpuEntries, SumRootScopeTimes(m_gpuEntries));
 
     m_accumulatedRenderTime += m_totalRenderTime;
     m_accumulatedOtherTime += m_totalOtherTime;
     m_frameCountForAveraging++;
 
-    auto accumulateEntries = [this](std::unordered_map<std::string, ProfileEntry>& entries) {
+    auto accumulateEntries = [](std::unordered_map<std::string, ProfileEntry>& entries) {
         for (auto& [path, entry] : entries) {
             entry.accumulatedTime += entry.totalTime;
             entry.accumulatedSelfTime += entry.selfTime;
             entry.accumulatedCalls += entry.callCount;
-            entry.frameCount++;
+            // Per frame like the average, so a scope called many times a frame cannot peak below its own average.
+            entry.maxTimeInLastSecond = (std::max)(entry.maxTimeInLastSecond, entry.totalTime);
         }
     };
     accumulateEntries(m_renderThreadEntries);
     accumulateEntries(m_otherThreadEntries);
+    accumulateEntries(m_gpuEntries);
 
     for (auto& [path, entry] : m_renderThreadEntries) {
         entry.totalTime = 0.0;
@@ -434,6 +464,11 @@ void Profiler::EndFrame() {
         entry.callCount = 0;
     }
     for (auto& [path, entry] : m_otherThreadEntries) {
+        entry.totalTime = 0.0;
+        entry.selfTime = 0.0;
+        entry.callCount = 0;
+    }
+    for (auto& [path, entry] : m_gpuEntries) {
         entry.totalTime = 0.0;
         entry.selfTime = 0.0;
         entry.callCount = 0;
@@ -452,6 +487,7 @@ void Profiler::EndFrame() {
     };
     removeStaleEntries(m_renderThreadEntries);
     removeStaleEntries(m_otherThreadEntries);
+    removeStaleEntries(m_gpuEntries);
 
     auto timeSinceLastUpdate = std::chrono::duration_cast<std::chrono::milliseconds>(currentTime - m_lastUpdateTime);
     if (timeSinceLastUpdate.count() >= UPDATE_INTERVAL_MS) {
@@ -460,10 +496,12 @@ void Profiler::EndFrame() {
 
         auto updateRollingAverages = [this](std::unordered_map<std::string, ProfileEntry>& entries, double avgTotal) {
             for (auto& [path, entry] : entries) {
-                if (entry.frameCount > 0) {
-                    entry.rollingAverageTime = entry.accumulatedTime / entry.frameCount;
-                    entry.rollingSelfTime = entry.accumulatedSelfTime / entry.frameCount;
-                    entry.rollingAverageCalls = static_cast<double>(entry.accumulatedCalls) / entry.frameCount;
+                // Every entry is averaged over the whole window. One that first ran late in it would otherwise be
+                // averaged over a few frames and look many times more expensive than it is.
+                if (m_frameCountForAveraging > 0) {
+                    entry.rollingAverageTime = entry.accumulatedTime / m_frameCountForAveraging;
+                    entry.rollingSelfTime = entry.accumulatedSelfTime / m_frameCountForAveraging;
+                    entry.rollingAverageCalls = static_cast<double>(entry.accumulatedCalls) / m_frameCountForAveraging;
                 } else {
                     entry.rollingAverageCalls = 0.0;
                 }
@@ -486,12 +524,14 @@ void Profiler::EndFrame() {
         };
         updateRollingAverages(m_renderThreadEntries, avgRenderTime);
         updateRollingAverages(m_otherThreadEntries, avgOtherTime);
+        updateRollingAverages(m_gpuEntries, 0.0);
 
         // Lock mutex while updating display cache to prevent race with GetProfileData
         {
             std::lock_guard<std::mutex> lock(m_displayDataMutex);
             BuildDisplayTree(m_renderThreadEntries, m_cachedDisplayData.renderThread);
             BuildDisplayTree(m_otherThreadEntries, m_cachedDisplayData.otherThreads);
+            BuildDisplayTree(m_gpuEntries, m_cachedDisplayData.gpu);
         }
 
         auto resetWindowMaximums = [](std::unordered_map<std::string, ProfileEntry>& entries) {
@@ -501,11 +541,11 @@ void Profiler::EndFrame() {
                 entry.accumulatedTime = 0.0;
                 entry.accumulatedSelfTime = 0.0;
                 entry.accumulatedCalls = 0;
-                entry.frameCount = 0;
             }
         };
         resetWindowMaximums(m_renderThreadEntries);
         resetWindowMaximums(m_otherThreadEntries);
+        resetWindowMaximums(m_gpuEntries);
         m_accumulatedRenderTime = 0.0;
         m_accumulatedOtherTime = 0.0;
         m_frameCountForAveraging = 0;
@@ -517,6 +557,124 @@ void Profiler::EndFrame() {
 Profiler::DisplayData Profiler::GetProfileData() const {
     std::lock_guard<std::mutex> lock(m_displayDataMutex);
     return m_cachedDisplayData;
+}
+
+Profiler::Summary Profiler::BuildSummary(const std::vector<std::pair<std::string, ProfileEntry>>& entries, size_t maxRows) {
+    struct Node {
+        const ProfileEntry* entry = nullptr;
+        size_t parent = SIZE_MAX;
+        double weight = 0.0;
+        bool visible = false;
+    };
+
+    Summary summary;
+    std::vector<Node> nodes;
+    nodes.reserve(entries.size());
+    std::vector<size_t> ancestors; // Index of the latest node at each depth
+    double measuredTotal = 0.0;
+
+    // Entries arrive parent first, so each one's parent is the latest entry one level up.
+    for (const auto& [path, entry] : entries) {
+        const size_t depth = (std::min)(static_cast<size_t>((std::max)(entry.depth, 0)), ancestors.size());
+        ancestors.resize(depth);
+        if (depth == 0 && entry.displayName == kProfilerFpsLimitName) {
+            summary.waitMs += entry.rollingAverageTime;
+            continue;
+        }
+        if (depth == 0 && entry.displayName == kProfilerGpuTotalName) {
+            measuredTotal = entry.rollingAverageTime;
+            continue;
+        }
+        if (depth == 0) { summary.totalMs += entry.rollingAverageTime; }
+
+        Node node;
+        node.entry = &entry;
+        node.parent = depth == 0 ? SIZE_MAX : ancestors.back();
+        node.weight = (std::max)(entry.rollingAverageTime, entry.maxTimeInLastSecond * kSummaryPeakWeight);
+        ancestors.push_back(nodes.size());
+        nodes.push_back(node);
+    }
+    summary.totalMs = (std::max)(summary.totalMs, measuredTotal);
+
+    // A parent has to rank at least as high as its children, or a row could appear without its parent.
+    for (size_t i = nodes.size(); i-- > 0;) {
+        if (nodes[i].parent != SIZE_MAX) {
+            nodes[nodes[i].parent].weight = (std::max)(nodes[nodes[i].parent].weight, nodes[i].weight);
+        }
+    }
+
+    const double threshold = (std::max)(kSummaryMinimumMs, summary.totalMs * kSummaryMinimumShare);
+    std::vector<size_t> ranked;
+    for (size_t i = 0; i < nodes.size(); ++i) {
+        if (nodes[i].weight >= threshold) {
+            ranked.push_back(i);
+        } else if (nodes[i].entry->displayName != kProfilerUnspecifiedName) {
+            ++summary.hiddenCount;
+        }
+    }
+
+    // Drop parents that only repeat their child's number.
+    std::vector<bool> collapsed(nodes.size(), false);
+    for (const size_t index : ranked) {
+        const size_t parent = nodes[index].parent;
+        if (parent == SIZE_MAX || nodes[index].entry->displayName == kProfilerUnspecifiedName) { continue; }
+        const double parentTime = nodes[parent].entry->rollingAverageTime;
+        if (parentTime > 0.0 && nodes[index].entry->rollingAverageTime >= parentTime * kSummaryCollapseShare) { collapsed[parent] = true; }
+    }
+    std::erase_if(ranked, [&](size_t index) { return collapsed[index]; });
+
+    const auto visibleDepth = [&](size_t index) {
+        int depth = 0;
+        for (size_t parent = nodes[index].parent; parent != SIZE_MAX; parent = nodes[parent].parent) {
+            if (!collapsed[parent]) { ++depth; }
+        }
+        return depth;
+    };
+    const auto hide = [&](size_t index) {
+        if (nodes[index].entry->displayName != kProfilerUnspecifiedName) { ++summary.hiddenCount; }
+    };
+    std::erase_if(ranked, [&](size_t index) {
+        if (visibleDepth(index) <= kSummaryMaxDepth) { return false; }
+        hide(index);
+        return true;
+    });
+
+    // Keep the heaviest rows. The stable sort leaves a parent ahead of a child of equal weight.
+    std::stable_sort(ranked.begin(), ranked.end(), [&](size_t a, size_t b) { return nodes[a].weight > nodes[b].weight; });
+    for (size_t i = 0; i < ranked.size(); ++i) {
+        if (i < maxRows) {
+            nodes[ranked[i]].visible = true;
+        } else {
+            hide(ranked[i]);
+        }
+    }
+
+    // "Other" only means something next to a named sibling; alone it repeats its parent.
+    std::vector<bool> hasNamedChild(nodes.size(), false);
+    for (const Node& node : nodes) {
+        if (!node.visible || node.entry->displayName == kProfilerUnspecifiedName) { continue; }
+        // A row whose direct parent was dropped is shown under the next ancestor that was not.
+        for (size_t parent = node.parent; parent != SIZE_MAX; parent = nodes[parent].parent) {
+            hasNamedChild[parent] = true;
+            if (!collapsed[parent]) { break; }
+        }
+    }
+    for (Node& node : nodes) {
+        if (node.parent != SIZE_MAX && node.entry->displayName == kProfilerUnspecifiedName && !hasNamedChild[node.parent]) { node.visible = false; }
+    }
+
+    for (size_t i = 0; i < nodes.size(); ++i) {
+        if (!nodes[i].visible) { continue; }
+        const ProfileEntry& entry = *nodes[i].entry;
+        SummaryRow row;
+        row.name = SummaryDisplayName(entry.displayName);
+        row.depth = visibleDepth(i);
+        row.averageMs = entry.rollingAverageTime;
+        row.peakMs = entry.maxTimeInLastSecond;
+        row.share = summary.totalMs > 0.0 ? (std::min)(entry.rollingAverageTime / summary.totalMs, 1.0) : 0.0;
+        summary.rows.push_back(std::move(row));
+    }
+    return summary;
 }
 
 std::vector<std::pair<std::string, Profiler::ProfileEntry>> Profiler::GetProfileDataFlat() const {
@@ -546,8 +704,10 @@ void Profiler::Clear() {
 
     m_renderThreadEntries.clear();
     m_otherThreadEntries.clear();
+    m_gpuEntries.clear();
     m_cachedDisplayData.renderThread.clear();
     m_cachedDisplayData.otherThreads.clear();
+    m_cachedDisplayData.gpu.clear();
     m_totalRenderTime = 0.0;
     m_totalOtherTime = 0.0;
     m_accumulatedRenderTime = 0.0;
