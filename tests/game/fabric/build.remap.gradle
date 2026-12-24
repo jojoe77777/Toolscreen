@@ -14,10 +14,23 @@ loom {
 	}
 }
 
+if (project.hasProperty("sodiumVersion")) {
+	repositories {
+		exclusiveContent {
+			forRepository { maven { url = "https://api.modrinth.com/maven" } }
+			filter { includeGroup "maven.modrinth" }
+		}
+	}
+}
+
 dependencies {
 	minecraft "com.mojang:minecraft:${project.minecraft_version}"
 	mappings loom.officialMojangMappings()
 	modImplementation "net.fabricmc:fabric-loader:${project.loader_version}"
+	if (project.hasProperty("sodiumVersion")) modImplementation "maven.modrinth:sodium:${project.property("sodiumVersion")}"
+	// Sodium bundles JOML, which Minecraft itself only ships since 1.19.3. Dev clients do not load bundled libraries.
+	if (project.hasProperty("sodiumVersion")) runtimeOnly "org.joml:joml:1.10.5"
+	if (project.hasProperty("fabricApiVersion")) modImplementation "net.fabricmc.fabric-api:fabric-api:${project.property("fabricApiVersion")}"
 }
 
 java {

@@ -38,7 +38,7 @@ You can also run every registered combination (1.16.1, 26.3 OpenGL, 26.3 Vulkan)
 ctest --preset debug -R toolscreen_integration_game --output-on-failure
 ```
 
-Gradle and the game need a JDK 21 or newer, because Loom requires it, and 26.x clients need Java 25. The script uses
+Gradle and the game need a JDK 25 or newer, because Loom and 26.x clients require it. The script uses
 `-JavaHome`, then `TOOLSCREEN_GAME_TEST_JAVA_HOME`, then `JAVA_HOME`. The first run of each version downloads Minecraft.
 The game window opens on your desktop while the tests run.
 
@@ -49,6 +49,7 @@ Useful options:
 | `-GraphicsBackend opengl\|vulkan` | Renderer for 26.x clients (passed as `--graphicsBackend`). Older versions always use OpenGL. |
 | `-DxgiPresent` | 26.4+ with Vulkan: turn on Minecraft's "prefer DXGI present" option. |
 | `-LwjglVersion 3.3.3` | Versions before 26 only. Runs the game on this LWJGL version, like a launcher override. |
+| `-SodiumVersion mc1.18.2-0.4.1` | Versions before 26 only. Loads this Sodium version from Modrinth. It usually needs `-FabricApiVersion` too, e.g. `0.77.0+1.18.2`. |
 | `-GlfwLibrary <file>` | Versions before 26 only. Makes the game load this GLFW file, like Prism's custom GLFW setting. Use a name other than `glfw.dll` to check that Toolscreen still finds it. |
 | `-Filter mode.,input.` | Run only tests whose name contains one of the comma-separated substrings. |
 | `-RequiredTests config.load_error_screen` | Comma-separated test names that must pass. A skipped or missing one fails the run. |
