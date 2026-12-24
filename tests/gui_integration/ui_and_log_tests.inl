@@ -978,18 +978,14 @@ void RunProfileKeepsOldBehaviorTest(TestRunMode runMode = TestRunMode::Automated
     const float color[3] = { 0.5f, 0.5f, 0.5f };
     SwitchProfile("Copied");
     ExpectSettingsWithOldBehavior(g_config, old, "A copied profile");
-    // From now on this profile shares the sensitivity and the FPS limit with the others that do.
+    // From now on this profile shares the FPS limit with the others that do.
     Expect(UpdateProfileMetadata("Copied", "Copied", color, noInputs), "UpdateProfileMetadata should succeed.");
 
     SwitchProfile("Created");
     ExpectSettingsWithOldBehavior(g_config, old, "A created profile");
-    g_config.mouseSensitivityExact = true;
     g_config.fpsLimitOnVulkan = true;
-    g_config.modes[1].modeSensitivityExact = true;
     std::set<std::string> created = old;
-    for (const std::string& name : { std::string("mouseSensitivity"), std::string("fpsLimit"), "mode " + g_config.modes[1].id }) {
-        created.erase(name);
-    }
+    created.erase("fpsLimit");
     ExpectSettingsWithOldBehavior(g_config, created, "Settings changed in the created profile");
 
     SwitchProfile(kDefaultProfileName);
@@ -3841,13 +3837,12 @@ void RunSettingsHotkeyButtonsTest(TestRunMode runMode = TestRunMode::Automated) 
     SensitivityHotkeyConfig sensitivityHotkey;
     sensitivityHotkey.keys = { 'F' };
     sensitivityHotkey.sensitivity = 0.6f;
-    sensitivityHotkey.sensitivityExact = false;
     g_config.sensitivityHotkeys = { sensitivityHotkey };
 
     DragSettingsControl(window, tr("tabs.hotkeys"), "", "hotkeys.sens_separate_xy");
     const SensitivityHotkeyConfig& edited = g_config.sensitivityHotkeys.front();
     Expect(edited.separateXY, "Expected the click to separate X and Y.");
-    Expect(edited.sensitivityX == 0.6f && edited.sensitivityY == 0.6f && !edited.sensitivityXExact && !edited.sensitivityYExact,
+    Expect(edited.sensitivityX == 0.6f && edited.sensitivityY == 0.6f,
            "Expected X and Y to start with the sensitivity that was in use.");
 
     g_config.hotkeys.front().blockGrabbedMouseButton = false;
@@ -4017,68 +4012,37 @@ void ClickGeneralTabRect(DummyWindow& window, const char* id, const std::string&
     RenderSettingsFrame(window, trc("tabs.general"));
 }
 
-void RunSettingsOldSensitivitiesSwitchOneByOneTest(TestRunMode runMode = TestRunMode::Automated) {
+void RunSettingsSensitivityAboveSliderLimitTest(TestRunMode runMode = TestRunMode::Automated) {
     DummyWindow window(kWindowWidth, kWindowHeight, runMode == TestRunMode::Visual);
     if (SkipIfNoModernGuiTestGL(window)) { return; }
-    PrepareDefaultConfigForGui("settings_old_sensitivities_switch_one_by_one", true);
-
-    g_config.mouseSensitivity = 0.6f;
-    g_config.mouseSensitivityExact = false;
-    g_config.fpsLimit = 60;
-    g_config.fpsLimitOnVulkan = false;
-    std::set<std::string> old = { "mouseSensitivity", "fpsLimit" };
-    for (ModeConfig& mode : g_config.modes) {
-        mode.sensitivityOverrideEnabled = true;
-        mode.modeSensitivity = mode.modeSensitivityX = mode.modeSensitivityY = 0.6f;
-        mode.modeSensitivityExact = mode.modeSensitivityXExact = mode.modeSensitivityYExact = false;
-        old.insert({ "mode " + mode.id, "mode " + mode.id + " X", "mode " + mode.id + " Y" });
-    }
-    SensitivityHotkeyConfig sensitivityHotkey;
-    sensitivityHotkey.keys = { 'F' };
-    sensitivityHotkey.sensitivity = 0.6f;
-    sensitivityHotkey.sensitivityExact = false;
-    g_config.sensitivityHotkeys = { sensitivityHotkey };
-    old.insert("sensitivity hotkey " + GetKeyComboString({ 'F' }));
-
-    g_config.basicModeEnabled = false;
-    for (const char* tab : { "tabs.modes", "tabs.hotkeys", "tabs.settings" }) {
-        RenderSettingsFrame(window, trc(tab));
-        RenderSettingsFrame(window, trc(tab));
-    }
-    RenderSettingsFrame(window, trc("tabs.inputs"), trc("inputs.mouse"));
-    RenderSettingsFrame(window, trc("tabs.inputs"), trc("inputs.keyboard"));
+    PrepareDefaultConfigForGui("settings_sensitivity_above_slider_limit", true);
     g_config.basicModeEnabled = true;
-    RenderSettingsFrame(window, trc("tabs.general"));
-    ExpectSettingsWithOldBehavior(g_config, old, "Looking at the settings");
 
-    ClickGeneralTabRect(window, "mouse_sensitivity##globalSensBasic", "global sensitivity");
-    Expect(g_config.mouseSensitivity != 0.6f, "Expected the click to change the global sensitivity.");
-    old.erase("mouseSensitivity");
-    ExpectSettingsWithOldBehavior(g_config, old, "Changing the global sensitivity");
-
-    ClickGeneralTabRect(window, "mouse_sensitivity##eyezoomSensBasic", "EyeZoom sensitivity");
-    Expect(FindModeOrThrow("EyeZoom").modeSensitivity != 0.6f, "Expected the click to change the EyeZoom sensitivity.");
-    old.erase("mode EyeZoom");
-    ExpectSettingsWithOldBehavior(g_config, old, "Changing the EyeZoom sensitivity");
-
-    // A second click in the same place opens the field for typing.
-    for (const auto& [typed, expected] : { std::pair{ "50", 10.0f }, std::pair{ "0", 0.001f }, std::pair{ "-1", 0.001f } }) {
-        ClickGeneralTabRect(window, "mouse_sensitivity##preemptiveSensBasic", "Preemptive sensitivity");
-        ClickGeneralTabRect(window, "mouse_sensitivity##preemptiveSensBasic", "Preemptive sensitivity");
+    const auto type = [&](const char* slider, const char* text) {
+        // A second click in the same place opens the field for typing.
+        ClickGeneralTabRect(window, slider, slider);
+        ClickGeneralTabRect(window, slider, slider);
         ImGuiIO& io = ImGui::GetIO();
-        io.AddInputCharactersUTF8(typed);
+        io.AddInputCharactersUTF8(text);
         RenderSettingsFrame(window, trc("tabs.general"));
-        io.AddKeyEvent(ImGuiKey_Enter, true);
-        RenderSettingsFrame(window, trc("tabs.general"));
-        io.AddKeyEvent(ImGuiKey_Enter, false);
-        RenderSettingsFrame(window, trc("tabs.general"));
-        ExpectFloatNear(FindModeOrThrow("Preemptive").modeSensitivity, expected,
-                        std::string("Expected the typed sensitivity ") + typed + " to be limited.");
+        for (const bool down : { true, false }) {
+            io.AddKeyEvent(ImGuiKey_Enter, down);
+            RenderSettingsFrame(window, trc("tabs.general"));
+        }
         // Keep the next click from counting as part of this double click.
         Sleep(400);
-    }
-    old.erase("mode Preemptive");
-    ExpectSettingsWithOldBehavior(g_config, old, "Changing the Preemptive sensitivity");
+    };
+    type("##globalSensBasic", "50");
+    type("##eyezoomSensBasic", "25");
+    const auto expectTyped = [](const std::string& when) {
+        ExpectFloatNear(g_config.mouseSensitivity, 50.0f, "Expected a global sensitivity above the slider limit " + when + ".");
+        const ModeConfig& mode = FindModeOrThrow("EyeZoom");
+        ExpectFloatNear(mode.modeSensitivity, 25.0f, "Expected a mode sensitivity above the slider limit " + when + ".");
+        Expect(mode.sensitivityOverrideEnabled, "Expected the mode sensitivity to be in use " + when + ".");
+    };
+    expectTyped("after typing it");
+    SaveAndReloadCurrentConfig();
+    expectTyped("after a restart");
 }
 
 void RunSettingsKeyRepeatDragKeepsOtherAutoTest(TestRunMode runMode = TestRunMode::Automated) {

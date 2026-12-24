@@ -433,7 +433,7 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.general"))) {
     ImGui::Text(trc("general.global_sensitivity"));
     ImGui::SameLine();
     ImGui::SetNextItemWidth(200);
-    MouseSensitivitySlider("##globalSensBasic", g_config.mouseSensitivity, g_config.mouseSensitivityExact);
+    if (ImGui::SliderFloat("##globalSensBasic", &g_config.mouseSensitivity, 0.001f, 10.0f, "%.3fx")) { g_configIsDirty = true; }
     ImGui::SameLine();
     HelpMarker(trc("general.sens.tooltip.global_sensitivity"));
 
@@ -444,8 +444,10 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.general"))) {
             ImGui::Text(trc("general.eyezoom_sensitivity"));
             ImGui::SameLine();
             ImGui::SetNextItemWidth(200);
-            if (MouseSensitivitySlider("##eyezoomSensBasic", eyezoomMode->modeSensitivity, eyezoomMode->modeSensitivityExact)) {
+            if (ImGui::SliderFloat("##eyezoomSensBasic", &eyezoomMode->modeSensitivity, 0.001f, 10.0f, "%.3fx")) {
+                if (eyezoomMode->modeSensitivity < 0.001f) eyezoomMode->modeSensitivity = 0.001f;
                 eyezoomMode->sensitivityOverrideEnabled = true;
+                g_configIsDirty = true;
             }
             ImGui::SameLine();
             HelpMarker(trc("general.sens.tooltip.eyezoom_sensitivity"));
@@ -459,8 +461,10 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.general"))) {
             ImGui::Text(trc("general.preemptive_sensitivity"));
             ImGui::SameLine();
             ImGui::SetNextItemWidth(200);
-            if (MouseSensitivitySlider("##preemptiveSensBasic", preemptiveMode->modeSensitivity, preemptiveMode->modeSensitivityExact)) {
+            if (ImGui::SliderFloat("##preemptiveSensBasic", &preemptiveMode->modeSensitivity, 0.001f, 10.0f, "%.3fx")) {
+                if (preemptiveMode->modeSensitivity < 0.001f) preemptiveMode->modeSensitivity = 0.001f;
                 preemptiveMode->sensitivityOverrideEnabled = true;
+                g_configIsDirty = true;
             }
             ImGui::SameLine();
             HelpMarker(trc("general.sens.tooltip.preemptive_sensitivity"));

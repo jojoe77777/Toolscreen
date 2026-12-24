@@ -499,10 +499,6 @@ struct ModeConfig {
     bool separateXYSensitivity = false;
     float modeSensitivityX = 1.0f;
     float modeSensitivityY = 1.0f;
-    // False keeps the rounding of versions that saved the value without this key. Editing the value sets it.
-    bool modeSensitivityExact = true;
-    bool modeSensitivityXExact = true;
-    bool modeSensitivityYExact = true;
 
     bool slideMirrorsIn = false;
 };
@@ -544,9 +540,6 @@ struct SensitivityHotkeyConfig {
     bool separateXY = false;
     float sensitivityX = 1.0f;
     float sensitivityY = 1.0f;
-    bool sensitivityExact = true; // See ModeConfig::modeSensitivityExact
-    bool sensitivityXExact = true;
-    bool sensitivityYExact = true;
     bool toggle = false;
     HotkeyConditions conditions;
     int debounce = 100;
@@ -1109,7 +1102,6 @@ struct Config {
     bool allowCursorEscape = false;
     bool confineCursor = false;
     float mouseSensitivity = 1.0f;
-    bool mouseSensitivityExact = true; // See ModeConfig::modeSensitivityExact
     int windowsMouseSpeed = 0;                              // Windows mouse speed override (0 = disabled, 1-20 = override)
     bool hideAnimationsInGame = false;
     bool captureFakeCursor = ConfigDefaults::CONFIG_CAPTURE_FAKE_CURSOR;
@@ -1348,8 +1340,6 @@ struct TempSensitivityOverride {
     float sensitivityX = 1.0f;
     float sensitivityY = 1.0f;
     int activeSensHotkeyIndex = -1;
-    bool exactX = true;
-    bool exactY = true;
 };
 extern TempSensitivityOverride g_tempSensitivityOverride;
 extern std::mutex g_tempSensitivityMutex;

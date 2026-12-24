@@ -79,8 +79,6 @@ void HelpMarker(const char* desc);
 void RenderStartupIndicatorScaleAndPreview();
 void SliderCtrlClickTip();
 void RawInputSensitivityNote();
-// Slider for one stored mouse sensitivity. Changing the value also gives it the exact rounding.
-bool MouseSensitivitySlider(const char* label, float& value, bool& exact, const char* format = "%.3fx");
 bool IsHotkeyBindingActive_UiState();
 bool Spinner(const char* id_label, int* v, int step = 1, int min_val = INT_MIN, int max_val = INT_MAX, float inputWidth = 80.0f,
              float margin = 0.0f);

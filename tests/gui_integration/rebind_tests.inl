@@ -3860,33 +3860,6 @@ void RunHotkeyRuntimeReleaseCanceledByAnyKeyTest(TestRunMode runMode = TestRunMo
     }
 }
 
-void RunHotkeyRuntimeSensitivityKeepsItsRoundingTest(TestRunMode runMode = TestRunMode::Automated) {
-    DummyWindow window(kWindowWidth, kWindowHeight, runMode == TestRunMode::Visual);
-    PrepareRebindRuntimeCase("hotkey_runtime_sensitivity_keeps_its_rounding", {});
-    SensitivityHotkeyConfig both;
-    both.keys = { 'S' };
-    both.debounce = 0;
-    both.sensitivity = 0.5f;
-    both.sensitivityExact = false;
-    SensitivityHotkeyConfig separate = both;
-    separate.keys = { 'D' };
-    separate.separateXY = true;
-    separate.sensitivityYExact = false;
-    g_config.sensitivityHotkeys = { both, separate };
-    PublishTestHotkeys({});
-    InputPlayer input(window.hwnd());
-
-    input.Down('S');
-    input.Up('S');
-    const TempSensitivityOverride afterBoth = g_tempSensitivityOverride;
-    input.Down('D');
-    input.Up('D');
-    const TempSensitivityOverride afterSeparate = g_tempSensitivityOverride;
-    ClearTempSensitivityOverride();
-    Expect(afterBoth.active && !afterBoth.exactX && !afterBoth.exactY, "Expected an old sensitivity to keep its rounding on both axes.");
-    Expect(afterSeparate.active && afterSeparate.exactX && !afterSeparate.exactY, "Expected each axis to use the rounding of its own value.");
-}
-
 void RunHotkeyRuntimeSensitivityRemovedHotkeyTest(TestRunMode runMode = TestRunMode::Automated) {
     (void)runMode;
     auto removeWithActive = [](int activeIndex, int removedIndex) {

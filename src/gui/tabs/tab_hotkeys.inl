@@ -555,8 +555,6 @@ if (IsResolutionChangeSupported(g_gameVersion)) {
                     if (sensHotkey.separateXY) {
                         sensHotkey.sensitivityX = sensHotkey.sensitivity;
                         sensHotkey.sensitivityY = sensHotkey.sensitivity;
-                        sensHotkey.sensitivityXExact = sensHotkey.sensitivityExact;
-                        sensHotkey.sensitivityYExact = sensHotkey.sensitivityExact;
                     }
                     g_configIsDirty = true;
                 }
@@ -569,19 +567,19 @@ if (IsResolutionChangeSupported(g_gameVersion)) {
                     ImGui::Text("%s", trc("hotkeys.sensitivity_x"));
                     ImGui::SameLine();
                     ImGui::SetNextItemWidth(150);
-                    MouseSensitivitySlider("##sensX", sensHotkey.sensitivityX, sensHotkey.sensitivityXExact, trc("hotkeys.sensitivity_format"));
+                    if (ImGui::SliderFloat("##sensX", &sensHotkey.sensitivityX, 0.001f, 10.0f, trc("hotkeys.sensitivity_format"))) { g_configIsDirty = true; }
 
                     RawInputSensitivityNote();
                     ImGui::Text("%s", trc("hotkeys.sensitivity_y"));
                     ImGui::SameLine();
                     ImGui::SetNextItemWidth(150);
-                    MouseSensitivitySlider("##sensY", sensHotkey.sensitivityY, sensHotkey.sensitivityYExact, trc("hotkeys.sensitivity_format"));
+                    if (ImGui::SliderFloat("##sensY", &sensHotkey.sensitivityY, 0.001f, 10.0f, trc("hotkeys.sensitivity_format"))) { g_configIsDirty = true; }
                 } else {
                     RawInputSensitivityNote();
                     ImGui::Text("%s:", trc("hotkeys.sensitivity_section"));
                     ImGui::SameLine();
                     ImGui::SetNextItemWidth(150);
-                    MouseSensitivitySlider("##sens", sensHotkey.sensitivity, sensHotkey.sensitivityExact, trc("hotkeys.sensitivity_format"));
+                    if (ImGui::SliderFloat("##sens", &sensHotkey.sensitivity, 0.001f, 10.0f, trc("hotkeys.sensitivity_format"))) { g_configIsDirty = true; }
                 }
 
                 if (ImGui::TreeNode((tr("hotkeys.required_game_states") + "##sens").c_str())) {

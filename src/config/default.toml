@@ -24,7 +24,6 @@ keyRepeatDelay = -1
 keyRepeatStartDelay = -1
 keyRepeatLegacyAuto = false
 mouseSensitivity = 1.0
-mouseSensitivityExact = true
 windowOverlay = []
 windowsMouseSpeed = 0
 
@@ -489,9 +488,6 @@ sources = [ { type = 'Mirror', id = 'Mapless' }, { type = 'Image', id = 'Ninjabr
 modeSensitivity = 1.0
 modeSensitivityX = 1.0
 modeSensitivityY = 1.0
-modeSensitivityExact = true
-modeSensitivityXExact = true
-modeSensitivityYExact = true
 sensitivityOverrideEnabled = false
 separateXYSensitivity = false
 stretch = { enabled = true, height = 1440, width = 2560, x = 0, y = 0 }
@@ -533,9 +529,6 @@ sources = [ { type = 'Mirror', id = 'E Counter' }, { type = 'MirrorGroup', id = 
 modeSensitivity = 1.0
 modeSensitivityX = 1.0
 modeSensitivityY = 1.0
-modeSensitivityExact = true
-modeSensitivityXExact = true
-modeSensitivityYExact = true
 sensitivityOverrideEnabled = false
 separateXYSensitivity = false
 stretch = { enabled = false, height = 0, width = 0, x = 0, y = 0 }
@@ -575,9 +568,6 @@ sources = [ { type = 'Mirror', id = 'E Counter' }, { type = 'MirrorGroup', id = 
 modeSensitivity = 1.0
 modeSensitivityX = 1.0
 modeSensitivityY = 1.0
-modeSensitivityExact = true
-modeSensitivityXExact = true
-modeSensitivityYExact = true
 sensitivityOverrideEnabled = false
 separateXYSensitivity = false
 stretch = { enabled = false, height = 0, width = 0, x = 0, y = 0 }
@@ -617,9 +607,6 @@ sources = [ { type = 'Mirror', id = 'Mapless' }, { type = 'Mirror', id = 'E Coun
 modeSensitivity = 1.0
 modeSensitivityX = 1.0
 modeSensitivityY = 1.0
-modeSensitivityExact = true
-modeSensitivityXExact = true
-modeSensitivityYExact = true
 sensitivityOverrideEnabled = false
 separateXYSensitivity = false
 stretch = { enabled = false, height = 0, width = 0, x = 0, y = 0 }
@@ -659,9 +646,6 @@ sources = []
 modeSensitivity = 1.0
 modeSensitivityX = 1.0
 modeSensitivityY = 1.0
-modeSensitivityExact = true
-modeSensitivityXExact = true
-modeSensitivityYExact = true
 sensitivityOverrideEnabled = false
 separateXYSensitivity = false
 stretch = { enabled = false, height = 0, width = 0, x = 0, y = 0 }

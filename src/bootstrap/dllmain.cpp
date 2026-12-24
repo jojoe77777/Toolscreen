@@ -178,8 +178,6 @@ void ClearTempSensitivityOverride() {
     g_tempSensitivityOverride.active = false;
     g_tempSensitivityOverride.sensitivityX = 1.0f;
     g_tempSensitivityOverride.sensitivityY = 1.0f;
-    g_tempSensitivityOverride.exactX = true;
-    g_tempSensitivityOverride.exactY = true;
     g_tempSensitivityOverride.activeSensHotkeyIndex = -1;
 }
 
@@ -3189,25 +3187,28 @@ bool hkSdlSetWindowFullscreenMode(void* window, const void* mode);
 bool hkSdlSetWindowSize(void* window, int width, int height);
 
 // The mouse sensitivity multiplier in effect: a sensitivity hotkey's temporary override, else the current mode's
-// override, else the global setting. The exact flags say which rounding goes with each value.
-static void ResolveMouseSensitivity(float& sensitivityX, float& sensitivityY, bool& exactX, bool& exactY) {
+// override, else the global setting.
+static void ResolveMouseSensitivity(float& sensitivityX, float& sensitivityY) {
     sensitivityX = 1.0f;
     sensitivityY = 1.0f;
-    exactX = true;
-    exactY = true;
     {
         std::lock_guard<std::mutex> lock(g_tempSensitivityMutex);
         if (g_tempSensitivityOverride.active) {
             sensitivityX = g_tempSensitivityOverride.sensitivityX;
             sensitivityY = g_tempSensitivityOverride.sensitivityY;
-            exactX = g_tempSensitivityOverride.exactX;
-            exactY = g_tempSensitivityOverride.exactY;
             return;
         }
     }
 
+    const ViewportTransitionSnapshot& transitionSnap =
+        g_viewportTransitionSnapshots[g_viewportTransitionSnapshotIndex.load(std::memory_order_acquire)];
+
     std::string modeId;
-    if (!GetViewportTransitionTargetModeId(modeId)) { modeId = GetPublishedCurrentModeId(); }
+    if (transitionSnap.active) {
+        modeId = transitionSnap.toModeId;
+    } else {
+        modeId = GetPublishedCurrentModeId();
+    }
 
     auto inputCfgSnap = GetConfigSnapshot();
     const ModeConfig* mode = inputCfgSnap ? GetModeFromSnapshotOrFallback(*inputCfgSnap, modeId) : nullptr;
@@ -3215,19 +3216,13 @@ static void ResolveMouseSensitivity(float& sensitivityX, float& sensitivityY, bo
         if (mode->separateXYSensitivity) {
             sensitivityX = mode->modeSensitivityX;
             sensitivityY = mode->modeSensitivityY;
-            exactX = mode->modeSensitivityXExact;
-            exactY = mode->modeSensitivityYExact;
         } else {
             sensitivityX = mode->modeSensitivity;
             sensitivityY = mode->modeSensitivity;
-            exactX = mode->modeSensitivityExact;
-            exactY = mode->modeSensitivityExact;
         }
     } else if (inputCfgSnap) {
         sensitivityX = inputCfgSnap->mouseSensitivity;
         sensitivityY = inputCfgSnap->mouseSensitivity;
-        exactX = inputCfgSnap->mouseSensitivityExact;
-        exactY = inputCfgSnap->mouseSensitivityExact;
     }
 }
 
@@ -3276,9 +3271,7 @@ static void ApplySensitivityToSdlMotion(void* event) {
     if (!g_nativeCursorGrabbed.load(std::memory_order_acquire)) return;
     float sensitivityX = 1.0f;
     float sensitivityY = 1.0f;
-    bool exactX = true;
-    bool exactY = true;
-    ResolveMouseSensitivity(sensitivityX, sensitivityY, exactX, exactY);
+    ResolveMouseSensitivity(sensitivityX, sensitivityY);
     if (sensitivityX == 1.0f && sensitivityY == 1.0f) return;
     auto* motion = static_cast<SdlMouseMotionEventCompat*>(event);
     motion->xrel *= sensitivityX;
@@ -3742,28 +3735,6 @@ static HWND FindGameWindow() {
     return search.visible ? search.visible : search.hidden;
 }
 
-// Scales one axis of a raw mouse delta, carrying the fraction that does not fit into this event to the next one.
-// Without exact this is what older versions did, which the values they saved are tuned to: rounding leaves a remainder
-// against the movement, and the next event drops it.
-LONG ScaleRawMouseDelta(LONG delta, float sensitivity, float& remainder, bool exact) {
-    // Prevent stale remainder from one direction delaying opposite-direction output.
-    const bool positive = exact ? (delta * sensitivity > 0.0f) : (delta > 0);
-    if (delta != 0 && remainder != 0.0f && (positive != (remainder > 0.0f))) { remainder = 0.0f; }
-
-    remainder += delta * sensitivity;
-    // Truncating keeps the remainder in the direction of the movement, so it is not dropped above.
-    const float whole = exact ? std::trunc(remainder) : std::round(remainder);
-    // The float value of LONG_MAX is one more than a LONG can hold.
-    if (whole >= static_cast<float>(LONG_MAX) || whole <= static_cast<float>(LONG_MIN)) {
-        remainder = 0.0f;
-        return whole > 0.0f ? LONG_MAX : LONG_MIN;
-    }
-
-    const LONG output = static_cast<LONG>(whole);
-    remainder -= static_cast<float>(output);
-    return output;
-}
-
 static UINT GetRawInputDataHook_Impl(GETRAWINPUTDATAPROC next, HRAWINPUT hRawInput, UINT uiCommand, LPVOID pData, PUINT pcbSize,
                                     UINT cbSizeHeader) {
     if (!next) return static_cast<UINT>(-1);
@@ -3785,35 +3756,52 @@ static UINT GetRawInputDataHook_Impl(GETRAWINPUTDATAPROC next, HRAWINPUT hRawInp
     if (raw->header.dwType == RIM_TYPEMOUSE) {
         float sensitivityX = 1.0f;
         float sensitivityY = 1.0f;
-        bool exactX = true;
-        bool exactY = true;
-        ResolveMouseSensitivity(sensitivityX, sensitivityY, exactX, exactY);
+        ResolveMouseSensitivity(sensitivityX, sensitivityY);
 
         if (!(raw->data.mouse.usFlags & MOUSE_MOVE_ABSOLUTE)) {
             static float xAccum = 0.0f;
             static float yAccum = 0.0f;
             static float lastSensitivityX = 1.0f;
             static float lastSensitivityY = 1.0f;
-            static bool lastExactX = true;
-            static bool lastExactY = true;
             static bool hasLastSensitivity = false;
 
             const bool sensitivityChanged = !hasLastSensitivity || (std::fabs(sensitivityX - lastSensitivityX) > 0.000001f) ||
-                                          (std::fabs(sensitivityY - lastSensitivityY) > 0.000001f) || exactX != lastExactX ||
-                                          exactY != lastExactY;
+                                          (std::fabs(sensitivityY - lastSensitivityY) > 0.000001f);
             if (sensitivityChanged) {
                 xAccum = 0.0f;
                 yAccum = 0.0f;
                 lastSensitivityX = sensitivityX;
                 lastSensitivityY = sensitivityY;
-                lastExactX = exactX;
-                lastExactY = exactY;
                 hasLastSensitivity = true;
             }
 
+            const LONG rawX = raw->data.mouse.lLastX;
+            const LONG rawY = raw->data.mouse.lLastY;
+
+            // Prevent stale remainder from one direction delaying opposite-direction output.
+            if (rawX != 0 && xAccum != 0.0f && ((rawX > 0) != (xAccum > 0.0f))) { xAccum = 0.0f; }
+            if (rawY != 0 && yAccum != 0.0f && ((rawY > 0) != (yAccum > 0.0f))) { yAccum = 0.0f; }
+
             if (sensitivityX != 1.0f || sensitivityY != 1.0f) {
-                raw->data.mouse.lLastX = ScaleRawMouseDelta(raw->data.mouse.lLastX, sensitivityX, xAccum, exactX);
-                raw->data.mouse.lLastY = ScaleRawMouseDelta(raw->data.mouse.lLastY, sensitivityY, yAccum, exactY);
+                xAccum += rawX * sensitivityX;
+                yAccum += rawY * sensitivityY;
+
+                float roundedX = std::round(xAccum);
+                float roundedY = std::round(yAccum);
+
+                if (roundedX > static_cast<float>(LONG_MAX)) roundedX = static_cast<float>(LONG_MAX);
+                if (roundedX < static_cast<float>(LONG_MIN)) roundedX = static_cast<float>(LONG_MIN);
+                if (roundedY > static_cast<float>(LONG_MAX)) roundedY = static_cast<float>(LONG_MAX);
+                if (roundedY < static_cast<float>(LONG_MIN)) roundedY = static_cast<float>(LONG_MIN);
+
+                LONG outputX = static_cast<LONG>(roundedX);
+                LONG outputY = static_cast<LONG>(roundedY);
+
+                xAccum -= static_cast<float>(outputX);
+                yAccum -= static_cast<float>(outputY);
+
+                raw->data.mouse.lLastX = outputX;
+                raw->data.mouse.lLastY = outputY;
             } else {
                 // No scaling: avoid carrying stale fractional remainder across future overrides.
                 xAccum = 0.0f;

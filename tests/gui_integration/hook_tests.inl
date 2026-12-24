@@ -275,68 +275,6 @@ void RunHookBlankCursorTest(TestRunMode runMode = TestRunMode::Automated) {
     Expect(!IsBlankCursor(LoadCursorW(nullptr, IDC_ARROW)), "The arrow is not blank.");
 }
 
-void RunHookRawMouseScalingTest(TestRunMode runMode = TestRunMode::Automated) {
-    (void)runMode;
-    for (const float sensitivity : { 0.1f, 0.25f, 0.3f, 0.5f, 0.6f, 1.6f, 2.0f, -0.3f, -0.5f, -1.6f }) {
-        for (const LONG delta : { 1L, 5L, -1L, -5L }) {
-            float remainder = 0.0f;
-            double moved = 0.0;
-            for (int i = 0; i < 1000; ++i) moved += ScaleRawMouseDelta(delta, sensitivity, remainder, true);
-            Expect(std::fabs(moved - 1000.0 * delta * sensitivity) <= 1.01,
-                   "Steady movement of " + std::to_string(delta) + " at sensitivity " + std::to_string(sensitivity) + " moved " +
-                       std::to_string(moved) + ".");
-        }
-    }
-
-    float remainder = 0.0f;
-    Expect(ScaleRawMouseDelta(1, 0.6f, remainder, true) == 0, "A partial count should wait for more movement.");
-    Expect(ScaleRawMouseDelta(-2, 0.6f, remainder, true) == -1, "A leftover must not delay movement in the opposite direction.");
-
-    for (const bool exact : { true, false }) {
-        for (const float sensitivity : { 10.0f, -10.0f }) {
-            remainder = 0.0f;
-            const LONG result = ScaleRawMouseDelta(LONG_MAX, sensitivity, remainder, exact);
-            Expect(result == (sensitivity > 0.0f ? LONG_MAX : LONG_MIN) && remainder == 0.0f,
-                   "A result that does not fit should stop at the limit and leave nothing for the next event.");
-        }
-    }
-}
-
-// What GetRawInputDataHook_Impl did to one axis before the exact scaling, copied from the last version without it.
-static LONG ScaleRawMouseDeltaLikeOldVersions(LONG raw, float sensitivity, float& accum) {
-    if (raw != 0 && accum != 0.0f && ((raw > 0) != (accum > 0.0f))) { accum = 0.0f; }
-    accum += raw * sensitivity;
-    float rounded = std::round(accum);
-    if (rounded > static_cast<float>(LONG_MAX)) rounded = static_cast<float>(LONG_MAX);
-    if (rounded < static_cast<float>(LONG_MIN)) rounded = static_cast<float>(LONG_MIN);
-    const LONG output = static_cast<LONG>(rounded);
-    accum -= static_cast<float>(output);
-    return output;
-}
-
-void RunHookRawMouseScalingKeepsOldRoundingTest(TestRunMode runMode = TestRunMode::Automated) {
-    (void)runMode;
-    // Slow and fast movement, standstill and direction changes.
-    const std::vector<LONG> pattern = { 1, 1, 1, 1, 2, 3, 1, 0, 1, -1, -1, -2, 1, -1, 5, 17, -40, -3, 0, 0, -1, 2, 2, 2, 150, -150, 1, 1 };
-    bool differs = false;
-    for (const float sensitivity : { 0.001f, 0.1f, 0.3f, 0.5f, 0.6f, 0.999f, 1.0f, 1.5f, 1.6f, 2.0f, 10.0f, -0.3f, -0.5f, -0.6f, -1.0f, -1.5f }) {
-        float remainder = 0.0f;
-        float oldRemainder = 0.0f;
-        float exactRemainder = 0.0f;
-        for (int round = 0; round < 50; ++round) {
-            for (const LONG delta : pattern) {
-                const LONG expected = ScaleRawMouseDeltaLikeOldVersions(delta, sensitivity, oldRemainder);
-                const LONG actual = ScaleRawMouseDelta(delta, sensitivity, remainder, false);
-                Expect(actual == expected && remainder == oldRemainder,
-                       "Sensitivity " + std::to_string(sensitivity) + " saved by an older version moved " + std::to_string(actual) +
-                           " instead of " + std::to_string(expected) + " for " + std::to_string(delta) + ".");
-                differs |= ScaleRawMouseDelta(delta, sensitivity, exactRemainder, true) != expected;
-            }
-        }
-    }
-    Expect(differs, "The exact scaling should not round like older versions.");
-}
-
 void RunHookLayerChildProcessStaysInertTest(TestRunMode runMode = TestRunMode::Automated) {
     (void)runMode;
     Expect(!ShouldStayInertInProcess(L"", 100, L"other.exe", false), "Without the layer variable the DLL was injected on purpose.");

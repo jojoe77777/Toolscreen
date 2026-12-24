@@ -445,17 +445,6 @@ void RawInputSensitivityNote() {
 void RecordGuiTestInteractionRect(const std::string& id, const ImVec2& min, const ImVec2& max);
 #endif
 
-bool MouseSensitivitySlider(const char* label, float& value, bool& exact, const char* format) {
-    const bool changed = ImGui::SliderFloatDoubleClickInput(label, &value, 0.001f, 10.0f, format, ImGuiSliderFlags_AlwaysClamp);
-#ifdef TOOLSCREEN_GUI_INTEGRATION_TESTS
-    RecordGuiTestInteractionRect(std::string("mouse_sensitivity") + label, ImGui::GetItemRectMin(), ImGui::GetItemRectMax());
-#endif
-    if (!changed) return false;
-    exact = true;
-    g_configIsDirty = true;
-    return true;
-}
-
 bool IsHotkeyBindingActive() {
     if (g_showGui.load(std::memory_order_acquire) && s_hotkeyBindingUiActive.load(std::memory_order_acquire)) { return true; }
     const uint64_t last = s_lastHotkeyBindingMarkMs.load(std::memory_order_acquire);

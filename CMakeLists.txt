@@ -1155,7 +1155,7 @@ set(TOOLSCREEN_GUI_INTEGRATION_TEST_CASES
     settings-minecraft-version-ids
     settings-new-item-name-skips-used-names
     settings-basic-active-mode-resize
-    settings-old-sensitivities-switch-one-by-one
+    settings-sensitivity-above-slider-limit
     settings-key-repeat-drag-keeps-other-auto
     settings-basic-ninjabrain-toggle-starts-client
     settings-spinner-hold
@@ -1296,7 +1296,6 @@ set(TOOLSCREEN_GUI_INTEGRATION_TEST_CASES
     hotkey-runtime-game-state-needs-source
     hotkey-runtime-suppressed-modifier-matches
     hotkey-runtime-old-rebind-hides-modifier
-    hotkey-runtime-sensitivity-keeps-its-rounding
     hotkey-runtime-sensitivity-removed-hotkey
     key-rebind-runtime-cursor-state-priority-and-fallback
     key-rebind-gui-keyboard-layout-full-bind-and-trigger
@@ -1479,8 +1478,6 @@ set(TOOLSCREEN_GUI_INTEGRATION_TEST_CASES
     hook-game-texture-matches-render-size
     hook-present-blit-without-direct-state-access
     hook-blank-cursor
-    hook-raw-mouse-scaling
-    hook-raw-mouse-scaling-keeps-old-rounding
     hook-layer-child-process-stays-inert
     hook-game-window-tracking
     hook-chained-window-procedure

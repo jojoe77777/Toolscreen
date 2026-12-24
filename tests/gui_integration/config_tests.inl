@@ -2781,14 +2781,8 @@ static std::set<std::string> SettingsWithOldBehavior(const Config& config) {
     const auto add = [&](bool isOld, const std::string& name) {
         if (isOld) { settings.insert(name); }
     };
-    add(!config.mouseSensitivityExact, "mouseSensitivity");
     add(!config.fpsLimitOnVulkan, "fpsLimit");
     add(config.keyRepeatLegacyAuto, "keyRepeat");
-    for (const ModeConfig& mode : config.modes) {
-        add(!mode.modeSensitivityExact, "mode " + mode.id);
-        add(!mode.modeSensitivityXExact, "mode " + mode.id + " X");
-        add(!mode.modeSensitivityYExact, "mode " + mode.id + " Y");
-    }
     for (const HotkeyConfig& hotkey : config.hotkeys) {
         const std::string name = "hotkey " + GetKeyComboString(hotkey.keys);
         add(!hotkey.conditions.ignoreStatesWithoutSource, name + " states");
@@ -2798,9 +2792,6 @@ static std::set<std::string> SettingsWithOldBehavior(const Config& config) {
     for (const SensitivityHotkeyConfig& hotkey : config.sensitivityHotkeys) {
         const std::string name = "sensitivity hotkey " + GetKeyComboString(hotkey.keys);
         add(!hotkey.conditions.ignoreStatesWithoutSource, name + " states");
-        add(!hotkey.sensitivityExact, name);
-        add(!hotkey.sensitivityXExact, name + " X");
-        add(!hotkey.sensitivityYExact, name + " Y");
     }
     for (const KeyRebind& rebind : config.keyRebinds.rebinds) {
         add(!rebind.sourceCountsForHotkeys, "rebind " + std::to_string(rebind.fromKey) + " source");
@@ -2913,18 +2904,13 @@ toKey = 4096 # Scroll up
 }
 
 static const std::set<std::string> kOlderVersionConfigOldSettings = {
-    "mouseSensitivity",
     "fpsLimit",
     "keyRepeat",
-    "mode Old",
-    "mode Old X",
     "hotkey " + GetKeyComboString({ 'X' }) + " states",
     "hotkey " + GetKeyComboString({ 'X' }) + " release",
     "hotkey " + GetKeyComboString({ VK_LCONTROL, VK_XBUTTON1 }) + " mouse button",
     "hotkey " + GetKeyComboString({ 'Z' }) + " mouse button",
     "sensitivity hotkey " + GetKeyComboString({ 'F' }) + " states",
-    "sensitivity hotkey " + GetKeyComboString({ 'F' }) + " X",
-    "sensitivity hotkey " + GetKeyComboString({ 'G' }),
     "rebind 162 source",
     "rebind 65 pause",
     "rebind 66 scroll",
@@ -2946,15 +2932,13 @@ void RunConfigOldBehaviorRoundTripTest(TestRunMode runMode = TestRunMode::Automa
     ExpectSettingsWithOldBehavior(roundTrip(config), kOlderVersionConfigOldSettings, "Saving and loading it");
 
     // The same values once the user has set all of them again.
-    config.mouseSensitivityExact = config.fpsLimitOnVulkan = true;
+    config.fpsLimitOnVulkan = true;
     config.keyRepeatLegacyAuto = false;
-    for (ModeConfig& mode : config.modes) { mode.modeSensitivityExact = mode.modeSensitivityXExact = mode.modeSensitivityYExact = true; }
     for (HotkeyConfig& hotkey : config.hotkeys) {
         hotkey.conditions.ignoreStatesWithoutSource = hotkey.cancelReleaseOnAnyKey = hotkey.blockGrabbedMouseButton = true;
     }
     for (SensitivityHotkeyConfig& hotkey : config.sensitivityHotkeys) {
         hotkey.conditions.ignoreStatesWithoutSource = true;
-        hotkey.sensitivityExact = hotkey.sensitivityXExact = hotkey.sensitivityYExact = true;
     }
     for (KeyRebind& rebind : config.keyRebinds.rebinds) { rebind.OnOutputKeyEdited(); }
     ExpectSettingsWithOldBehavior(config, {}, "Setting everything again");

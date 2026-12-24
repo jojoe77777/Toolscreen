@@ -1990,8 +1990,6 @@ void TestSensitivityOverrideScalesSdlMotion() {
         g_tempSensitivityOverride.active = active;
         g_tempSensitivityOverride.sensitivityX = active ? sensitivity : 1.0f;
         g_tempSensitivityOverride.sensitivityY = active ? sensitivity : 1.0f;
-        g_tempSensitivityOverride.exactX = true;
-        g_tempSensitivityOverride.exactY = true;
         g_tempSensitivityOverride.activeSensHotkeyIndex = -1;
     };
     // Injects relative moves and returns the total xrel the game received for them.

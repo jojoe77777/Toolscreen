@@ -95,7 +95,6 @@ void hkSdlWarpMouseInWindow(void* window, float x, float y);
 uint32_t hkSdlGetGlobalMouseState(float* x, float* y);
 bool hkSdlSetWindowFullscreenMode(void* window, const void* mode);
 bool hkSdlSetWindowSize(void* window, int width, int height);
-LONG ScaleRawMouseDelta(LONG delta, float sensitivity, float& remainder, bool exact);
 bool ShouldStayInertInProcess(const std::wstring& layerHostPid, DWORD ownPid, const std::wstring& exeName, bool hasJvm);
 
 GameVersion ParseMinecraftVersionId(const std::string& id);

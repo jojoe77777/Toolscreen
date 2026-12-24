@@ -660,8 +660,6 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.modes"))) {
                             if (mode.separateXYSensitivity) {
                                 mode.modeSensitivityX = mode.modeSensitivity;
                                 mode.modeSensitivityY = mode.modeSensitivity;
-                                mode.modeSensitivityXExact = mode.modeSensitivityExact;
-                                mode.modeSensitivityYExact = mode.modeSensitivityExact;
                             }
                         }
                         ImGui::SameLine();
@@ -671,16 +669,22 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.modes"))) {
                             RawInputSensitivityNote();
                             ImGui::Text(trc("modes.sensitivity_x"));
                             ImGui::SetNextItemWidth(200);
-                            MouseSensitivitySlider("##FullscreenSensitivityX", mode.modeSensitivityX, mode.modeSensitivityXExact);
+                            if (ImGui::SliderFloat("##FullscreenSensitivityX", &mode.modeSensitivityX, 0.001f, 10.0f, "%.3fx")) {
+                                g_configIsDirty = true;
+                            }
                             RawInputSensitivityNote();
                             ImGui::Text(trc("modes.sensitivity_y"));
                             ImGui::SetNextItemWidth(200);
-                            MouseSensitivitySlider("##FullscreenSensitivityY", mode.modeSensitivityY, mode.modeSensitivityYExact);
+                            if (ImGui::SliderFloat("##FullscreenSensitivityY", &mode.modeSensitivityY, 0.001f, 10.0f, "%.3fx")) {
+                                g_configIsDirty = true;
+                            }
                         } else {
                             RawInputSensitivityNote();
                             ImGui::Text(trc("modes.sensitivity"));
                             ImGui::SetNextItemWidth(200);
-                            MouseSensitivitySlider("##FullscreenSensitivity", mode.modeSensitivity, mode.modeSensitivityExact);
+                            if (ImGui::SliderFloat("##FullscreenSensitivity", &mode.modeSensitivity, 0.001f, 10.0f, "%.3fx")) {
+                                g_configIsDirty = true;
+                            }
                             ImGui::SameLine();
                             HelpMarker(trc("modes.tooltip.sensitivity"));
                         }
@@ -1354,8 +1358,6 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.modes"))) {
                             if (mode.separateXYSensitivity) {
                                 mode.modeSensitivityX = mode.modeSensitivity;
                                 mode.modeSensitivityY = mode.modeSensitivity;
-                                mode.modeSensitivityXExact = mode.modeSensitivityExact;
-                                mode.modeSensitivityYExact = mode.modeSensitivityExact;
                             }
                         }
                         ImGui::SameLine();
@@ -1365,16 +1367,22 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.modes"))) {
                             RawInputSensitivityNote();
                             ImGui::Text(trc("modes.sensitivity_x"));
                             ImGui::SetNextItemWidth(200);
-                            MouseSensitivitySlider("##EyeZoomSensitivityX", mode.modeSensitivityX, mode.modeSensitivityXExact);
+                            if (ImGui::SliderFloat("##EyeZoomSensitivityX", &mode.modeSensitivityX, 0.001f, 10.0f, "%.3fx")) {
+                                g_configIsDirty = true;
+                            }
                             RawInputSensitivityNote();
                             ImGui::Text(trc("modes.sensitivity_y"));
                             ImGui::SetNextItemWidth(200);
-                            MouseSensitivitySlider("##EyeZoomSensitivityY", mode.modeSensitivityY, mode.modeSensitivityYExact);
+                            if (ImGui::SliderFloat("##EyeZoomSensitivityY", &mode.modeSensitivityY, 0.001f, 10.0f, "%.3fx")) {
+                                g_configIsDirty = true;
+                            }
                         } else {
                             RawInputSensitivityNote();
                             ImGui::Text(trc("modes.sensitivity"));
                             ImGui::SetNextItemWidth(200);
-                            MouseSensitivitySlider("##EyeZoomSensitivity", mode.modeSensitivity, mode.modeSensitivityExact);
+                            if (ImGui::SliderFloat("##EyeZoomSensitivity", &mode.modeSensitivity, 0.001f, 10.0f, "%.3fx")) {
+                                g_configIsDirty = true;
+                            }
                             ImGui::SameLine();
                             HelpMarker(trc("modes.tooltip.sensitivity"));
                         }
@@ -1651,8 +1659,6 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.modes"))) {
                             if (mode.separateXYSensitivity) {
                                 mode.modeSensitivityX = mode.modeSensitivity;
                                 mode.modeSensitivityY = mode.modeSensitivity;
-                                mode.modeSensitivityXExact = mode.modeSensitivityExact;
-                                mode.modeSensitivityYExact = mode.modeSensitivityExact;
                             }
                         }
                         ImGui::SameLine();
@@ -1662,16 +1668,22 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.modes"))) {
                             RawInputSensitivityNote();
                             ImGui::Text(trc("modes.sensitivity_x"));
                             ImGui::SetNextItemWidth(200);
-                            MouseSensitivitySlider("##PreemptiveSensitivityX", mode.modeSensitivityX, mode.modeSensitivityXExact);
+                            if (ImGui::SliderFloat("##PreemptiveSensitivityX", &mode.modeSensitivityX, 0.001f, 10.0f, "%.3fx")) {
+                                g_configIsDirty = true;
+                            }
                             RawInputSensitivityNote();
                             ImGui::Text(trc("modes.sensitivity_y"));
                             ImGui::SetNextItemWidth(200);
-                            MouseSensitivitySlider("##PreemptiveSensitivityY", mode.modeSensitivityY, mode.modeSensitivityYExact);
+                            if (ImGui::SliderFloat("##PreemptiveSensitivityY", &mode.modeSensitivityY, 0.001f, 10.0f, "%.3fx")) {
+                                g_configIsDirty = true;
+                            }
                         } else {
                             RawInputSensitivityNote();
                             ImGui::Text(trc("modes.sensitivity"));
                             ImGui::SetNextItemWidth(200);
-                            MouseSensitivitySlider("##PreemptiveSensitivity", mode.modeSensitivity, mode.modeSensitivityExact);
+                            if (ImGui::SliderFloat("##PreemptiveSensitivity", &mode.modeSensitivity, 0.001f, 10.0f, "%.3fx")) {
+                                g_configIsDirty = true;
+                            }
                             ImGui::SameLine();
                             HelpMarker(trc("modes.tooltip.sensitivity"));
                         }
@@ -1981,8 +1993,6 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.modes"))) {
                             if (mode.separateXYSensitivity) {
                                 mode.modeSensitivityX = mode.modeSensitivity;
                                 mode.modeSensitivityY = mode.modeSensitivity;
-                                mode.modeSensitivityXExact = mode.modeSensitivityExact;
-                                mode.modeSensitivityYExact = mode.modeSensitivityExact;
                             }
                         }
                         ImGui::SameLine();
@@ -1992,16 +2002,22 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.modes"))) {
                             RawInputSensitivityNote();
                             ImGui::Text(trc("modes.sensitivity_x"));
                             ImGui::SetNextItemWidth(200);
-                            MouseSensitivitySlider("##ThinSensitivityX", mode.modeSensitivityX, mode.modeSensitivityXExact);
+                            if (ImGui::SliderFloat("##ThinSensitivityX", &mode.modeSensitivityX, 0.001f, 10.0f, "%.3fx")) {
+                                g_configIsDirty = true;
+                            }
                             RawInputSensitivityNote();
                             ImGui::Text(trc("modes.sensitivity_y"));
                             ImGui::SetNextItemWidth(200);
-                            MouseSensitivitySlider("##ThinSensitivityY", mode.modeSensitivityY, mode.modeSensitivityYExact);
+                            if (ImGui::SliderFloat("##ThinSensitivityY", &mode.modeSensitivityY, 0.001f, 10.0f, "%.3fx")) {
+                                g_configIsDirty = true;
+                            }
                         } else {
                             RawInputSensitivityNote();
                             ImGui::Text(trc("modes.sensitivity"));
                             ImGui::SetNextItemWidth(200);
-                            MouseSensitivitySlider("##ThinSensitivity", mode.modeSensitivity, mode.modeSensitivityExact);
+                            if (ImGui::SliderFloat("##ThinSensitivity", &mode.modeSensitivity, 0.001f, 10.0f, "%.3fx")) {
+                                g_configIsDirty = true;
+                            }
                             ImGui::SameLine();
                             HelpMarker(trc("modes.tooltip.sensitivity"));
                         }
@@ -2299,8 +2315,6 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.modes"))) {
                             if (mode.separateXYSensitivity) {
                                 mode.modeSensitivityX = mode.modeSensitivity;
                                 mode.modeSensitivityY = mode.modeSensitivity;
-                                mode.modeSensitivityXExact = mode.modeSensitivityExact;
-                                mode.modeSensitivityYExact = mode.modeSensitivityExact;
                             }
                         }
                         ImGui::SameLine();
@@ -2310,16 +2324,22 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.modes"))) {
                             RawInputSensitivityNote();
                             ImGui::Text(trc("modes.sensitivity_x"));
                             ImGui::SetNextItemWidth(200);
-                            MouseSensitivitySlider("##WideSensitivityX", mode.modeSensitivityX, mode.modeSensitivityXExact);
+                            if (ImGui::SliderFloat("##WideSensitivityX", &mode.modeSensitivityX, 0.001f, 10.0f, "%.3fx")) {
+                                g_configIsDirty = true;
+                            }
                             RawInputSensitivityNote();
                             ImGui::Text(trc("modes.sensitivity_y"));
                             ImGui::SetNextItemWidth(200);
-                            MouseSensitivitySlider("##WideSensitivityY", mode.modeSensitivityY, mode.modeSensitivityYExact);
+                            if (ImGui::SliderFloat("##WideSensitivityY", &mode.modeSensitivityY, 0.001f, 10.0f, "%.3fx")) {
+                                g_configIsDirty = true;
+                            }
                         } else {
                             RawInputSensitivityNote();
                             ImGui::Text(trc("modes.sensitivity"));
                             ImGui::SetNextItemWidth(200);
-                            MouseSensitivitySlider("##WideSensitivity", mode.modeSensitivity, mode.modeSensitivityExact);
+                            if (ImGui::SliderFloat("##WideSensitivity", &mode.modeSensitivity, 0.001f, 10.0f, "%.3fx")) {
+                                g_configIsDirty = true;
+                            }
                             ImGui::SameLine();
                             HelpMarker(trc("modes.tooltip.sensitivity"));
                         }
@@ -2757,8 +2777,6 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.modes"))) {
                             if (mode.separateXYSensitivity) {
                                 mode.modeSensitivityX = mode.modeSensitivity;
                                 mode.modeSensitivityY = mode.modeSensitivity;
-                                mode.modeSensitivityXExact = mode.modeSensitivityExact;
-                                mode.modeSensitivityYExact = mode.modeSensitivityExact;
                             }
                         }
                         ImGui::SameLine();
@@ -2768,16 +2786,22 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.modes"))) {
                             RawInputSensitivityNote();
                             ImGui::Text(trc("modes.sensitivity_x"));
                             ImGui::SetNextItemWidth(200);
-                            MouseSensitivitySlider("##ModeSensitivityX", mode.modeSensitivityX, mode.modeSensitivityXExact);
+                            if (ImGui::SliderFloat("##ModeSensitivityX", &mode.modeSensitivityX, 0.001f, 10.0f, "%.3fx")) {
+                                g_configIsDirty = true;
+                            }
                             RawInputSensitivityNote();
                             ImGui::Text(trc("modes.sensitivity_y"));
                             ImGui::SetNextItemWidth(200);
-                            MouseSensitivitySlider("##ModeSensitivityY", mode.modeSensitivityY, mode.modeSensitivityYExact);
+                            if (ImGui::SliderFloat("##ModeSensitivityY", &mode.modeSensitivityY, 0.001f, 10.0f, "%.3fx")) {
+                                g_configIsDirty = true;
+                            }
                         } else {
                             RawInputSensitivityNote();
                             ImGui::Text(trc("modes.sensitivity"));
                             ImGui::SetNextItemWidth(200);
-                            MouseSensitivitySlider("##ModeSensitivity", mode.modeSensitivity, mode.modeSensitivityExact);
+                            if (ImGui::SliderFloat("##ModeSensitivity", &mode.modeSensitivity, 0.001f, 10.0f, "%.3fx")) {
+                                g_configIsDirty = true;
+                            }
                             ImGui::SameLine();
                             HelpMarker(trc("modes.tooltip.sensitivity"));
                         }

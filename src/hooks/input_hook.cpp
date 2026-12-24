@@ -2973,8 +2973,6 @@ InputHandlerResult HandleHotkeys(HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM lPa
                 g_tempSensitivityOverride.active = false;
                 g_tempSensitivityOverride.sensitivityX = 1.0f;
                 g_tempSensitivityOverride.sensitivityY = 1.0f;
-                g_tempSensitivityOverride.exactX = true;
-                g_tempSensitivityOverride.exactY = true;
                 g_tempSensitivityOverride.activeSensHotkeyIndex = -1;
 
                 if (s_enableHotkeyDebug) { Log("[Hotkey] ✓✓✓ SENSITIVITY HOTKEY TOGGLED OFF: " + hotkeyId); }
@@ -2982,8 +2980,6 @@ InputHandlerResult HandleHotkeys(HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM lPa
                 g_tempSensitivityOverride.active = true;
                 g_tempSensitivityOverride.sensitivityX = sensHotkey.separateXY ? sensHotkey.sensitivityX : sensHotkey.sensitivity;
                 g_tempSensitivityOverride.sensitivityY = sensHotkey.separateXY ? sensHotkey.sensitivityY : sensHotkey.sensitivity;
-                g_tempSensitivityOverride.exactX = sensHotkey.separateXY ? sensHotkey.sensitivityXExact : sensHotkey.sensitivityExact;
-                g_tempSensitivityOverride.exactY = sensHotkey.separateXY ? sensHotkey.sensitivityYExact : sensHotkey.sensitivityExact;
                 g_tempSensitivityOverride.activeSensHotkeyIndex = sensHotkey.toggle ? static_cast<int>(sensIdx) : -1;
 
                 if (s_enableHotkeyDebug) {
