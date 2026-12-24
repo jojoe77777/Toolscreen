@@ -1442,6 +1442,7 @@ set(TOOLSCREEN_GUI_INTEGRATION_TEST_CASES
     rebind-indicator-follows-profile-switch
     config-error-gui
     profiler-unspecified-breakdown
+    hook-present-viewport-ignores-bound-texture
     profiler-summary
     profiler-external-timing
     profiler-frame-averages

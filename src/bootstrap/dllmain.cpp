@@ -1973,20 +1973,9 @@ static inline void ViewportHook_Impl(GLVIEWPORTPROC next, GLint x, GLint y, GLsi
 
     glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &drawFBO);
 
-    bool shouldBypassViewportHook = false;
-    if (IsMinecraft26_2FinalOrNewer(g_gameVersion)) {
-        // Minecraft 26.2 may retain a texture binding during final presentation,
-        // so the draw FBO is the authoritative destination for this renderer.
-        shouldBypassViewportHook = drawFBO != 0;
-    } else {
-        // Preserve the established routing rules for earlier renderers.
-        GLint currentTextureBinding = 0;
-        glGetIntegerv(GL_TEXTURE_BINDING_2D, &currentTextureBinding);
-        const GLuint currentTexture = static_cast<GLuint>(currentTextureBinding);
-        const bool isLegacyVersion = g_gameVersion < GameVersion(1, 17, 0);
-        shouldBypassViewportHook = isLegacyVersion ? (drawFBO != 0) : (currentTexture != 0 || drawFBO != 0);
-    }
-    if (shouldBypassViewportHook) {
+    GLint boundTexture = 0;
+    glGetIntegerv(GL_TEXTURE_BINDING_2D, &boundTexture);
+    if (!IsMinecraftPresentViewport(g_gameVersion, static_cast<unsigned int>(drawFBO), static_cast<unsigned int>(boundTexture))) {
         return next(x, y, width, height);
     }
 
@@ -2244,6 +2233,15 @@ static bool ShouldRetargetMinecraftBlitFramebuffer(GLint readFBO, GLint drawFBO)
     return drawFBO == 0 && readFBO != 0 && g_gameVersion >= GameVersion(1, 21, 2);
 }
 
+// Earlier versions draw the frame as a quad, which the viewport hook places. Newer Sodium (seen in 0.5.13 and 0.8.15)
+// replaces that draw with a full-size color copy, so no viewport call is made.
+static bool IsModdedMinecraftPresentBlit(GLint readFBO, GLint drawFBO, GLint srcX0, GLint srcY0, GLint srcX1, GLint srcY1, GLint dstX0,
+                                         GLint dstY0, GLint dstX1, GLint dstY1, GLbitfield mask) {
+    return drawFBO == 0 && readFBO != 0 && IsResolutionChangeSupported(g_gameVersion) && g_gameVersion < GameVersion(1, 21, 2) &&
+           mask == GL_COLOR_BUFFER_BIT && srcX0 == 0 && srcY0 == 0 && srcX1 > 0 && srcY1 > 0 && dstX0 == 0 && dstY0 == 0 &&
+           dstX1 == srcX1 && dstY1 == srcY1;
+}
+
 static bool GetNamedFramebufferColorAttachmentSize(GLuint framebuffer, int& outWidth, int& outHeight);
 
 // Minecraft 26.2+ presents its main target with source rectangles clamped to the
@@ -2316,7 +2314,14 @@ static inline void BlitFramebufferHook_Impl(PFNGLBLITFRAMEBUFFERPROC_HOOK next,
     glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &readFBO);
     glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &drawFBO);
 
-    if (ShouldRetargetMinecraftBlitFramebuffer(readFBO, drawFBO)) {
+    const bool moddedPresent =
+        IsModdedMinecraftPresentBlit(readFBO, drawFBO, srcX0, srcY0, srcX1, srcY1, dstX0, dstY0, dstX1, dstY1, mask);
+    if (moddedPresent && !g_showGui.load(std::memory_order_acquire)) {
+        // The viewport hook does this for the versions' own draw; mouse positions are translated with it.
+        PublishLatestGameViewportSize(srcX1, srcY1);
+    }
+
+    if (moddedPresent || ShouldRetargetMinecraftBlitFramebuffer(readFBO, drawFBO)) {
         if ((mask & GL_COLOR_BUFFER_BIT) != 0) {
             TrackCurrentReadFramebufferColorAttachmentTexture();
         }
@@ -2327,6 +2332,8 @@ static inline void BlitFramebufferHook_Impl(PFNGLBLITFRAMEBUFFERPROC_HOOK next,
         int resolvedDstY1 = 0;
         if (ResolvePresentedGameBlitRect(resolvedDstX0, resolvedDstY0, resolvedDstX1, resolvedDstY1)) {
             ExpandMinecraftPresentSourceRect(static_cast<GLuint>(readFBO), srcX0, srcY0, srcX1, srcY1);
+            // Sodium asks for linear, which has no effect at its 1:1 size. The draw it replaces scales with nearest.
+            if (moddedPresent) { filter = GL_NEAREST; }
             next(srcX0, srcY0, srcX1, srcY1, resolvedDstX0, resolvedDstY0, resolvedDstX1, resolvedDstY1, mask, filter);
             return;
         }

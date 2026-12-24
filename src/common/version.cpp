@@ -273,3 +273,15 @@ bool IsMinecraft26_2FinalOrNewer(const GameVersion& version) {
     const bool is26_2Prerelease = version.major == 26 && version.minor == 2 && version.patch == 0 && version.prerelease;
     return !is26_2Prerelease && version >= GameVersion(26, 2, 0);
 }
+
+bool IsMinecraftPresentViewport(const GameVersion& version, unsigned int drawFramebuffer, unsigned int boundTexture) {
+    if (drawFramebuffer != 0) { return false; }
+
+    // Up to 1.21.1 the frame is drawn as a quad, and nothing else sets a viewport on the window. Textures can be left
+    // bound at that point (Sodium leaves the lightmap, 1.16 does with the HUD hidden), so they say nothing about the
+    // target. 26.2+ can keep one bound as well.
+    if (version < GameVersion(1, 21, 2) || IsMinecraft26_2FinalOrNewer(version)) { return true; }
+
+    // From 1.21.2 the frame is blitted instead, which ignores the viewport.
+    return boundTexture == 0;
+}

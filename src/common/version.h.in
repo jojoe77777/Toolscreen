@@ -55,3 +55,7 @@ GameVersion ParseMinecraftVersionFromMMCPack(const std::wstring& mmcPackPath);
 bool IsVersionInRange(const GameVersion& version, const GameVersion& minVer, const GameVersion& maxVer);
 bool IsResolutionChangeSupported(const GameVersion& version);
 bool IsMinecraft26_2FinalOrNewer(const GameVersion& version);
+
+// Whether a glViewport call that matches the game's size is Minecraft drawing its finished frame to the window, which
+// is the one Toolscreen moves and scales. boundTexture is the active unit's GL_TEXTURE_2D binding.
+bool IsMinecraftPresentViewport(const GameVersion& version, unsigned int drawFramebuffer, unsigned int boundTexture);

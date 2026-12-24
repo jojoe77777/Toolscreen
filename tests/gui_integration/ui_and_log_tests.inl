@@ -322,6 +322,22 @@ void RunProfilerUnspecifiedBreakdownTest(TestRunMode runMode = TestRunMode::Auto
     threadBuffer.isRenderThread = wasRenderThread;
 }
 
+// The game frame stayed in the window's corner on 1.17 to 1.21.1 when a mod such as Sodium left a texture bound.
+void RunHookPresentViewportIgnoresBoundTextureTest(TestRunMode runMode = TestRunMode::Automated) {
+    (void)runMode;
+    for (const GameVersion& version : { GameVersion(1, 16, 1), GameVersion(1, 17, 1), GameVersion(1, 18, 2), GameVersion(1, 19, 4),
+                                        GameVersion(1, 20, 6), GameVersion(1, 21, 1), GameVersion(26, 2, 0) }) {
+        const std::string label = std::to_string(version.major) + "." + std::to_string(version.minor) + "." + std::to_string(version.patch);
+        Expect(IsMinecraftPresentViewport(version, 0, 0), "Expected the final draw to be recognized on " + label);
+        Expect(IsMinecraftPresentViewport(version, 0, 5), "Expected a bound texture not to hide the final draw on " + label);
+        Expect(!IsMinecraftPresentViewport(version, 3, 0), "Expected offscreen draws to be left alone on " + label);
+    }
+    for (const GameVersion& version : { GameVersion(1, 21, 2), GameVersion(1, 21, 11) }) {
+        Expect(IsMinecraftPresentViewport(version, 0, 0) && !IsMinecraftPresentViewport(version, 0, 5),
+               "Expected versions that blit the frame to keep their rule.");
+    }
+}
+
 void RunProfilerSummaryTest(TestRunMode runMode = TestRunMode::Automated) {
     (void)runMode;
     std::vector<std::pair<std::string, Profiler::ProfileEntry>> entries;

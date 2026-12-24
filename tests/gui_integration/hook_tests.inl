@@ -178,9 +178,11 @@ void RunHookGameTextureMatchesRenderSizeTest(TestRunMode runMode = TestRunMode::
 }
 
 std::array<GLint, 8> g_capturedBlit{};
+GLenum g_capturedBlitFilter = 0;
 
 void APIENTRY CaptureBlit(GLint srcX0, GLint srcY0, GLint srcX1, GLint srcY1, GLint dstX0, GLint dstY0, GLint dstX1, GLint dstY1, GLbitfield,
-                          GLenum) {
+                          GLenum filter) {
+    g_capturedBlitFilter = filter;
     g_capturedBlit = { srcX0, srcY0, srcX1, srcY1, dstX0, dstY0, dstX1, dstY1 };
 }
 
@@ -207,9 +209,12 @@ void RunHookPresentBlitWithoutDirectStateAccessTest(TestRunMode runMode = TestRu
     const GameVersion previousVersion = g_gameVersion;
     const auto previousBlit = oglBlitFramebuffer;
     oglBlitFramebuffer = &CaptureBlit;
+    // The game's size is only reported while the settings window is closed.
+    const bool previousShowGui = g_showGui.exchange(false);
     ScopeExit cleanup([&] {
         g_gameVersion = previousVersion;
         oglBlitFramebuffer = previousBlit;
+        g_showGui.store(previousShowGui);
         glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
         glDeleteFramebuffers(1, &framebuffer);
         glDeleteTextures(1, &texture);
@@ -223,7 +228,20 @@ void RunHookPresentBlitWithoutDirectStateAccessTest(TestRunMode runMode = TestRu
     };
     const std::array<GLint, 8> unchanged = { 0, 0, 320, 200, 0, 0, 320, 200 };
     const std::array<GLint, 8> placed = { 0, 0, 320, 200, 0, client.bottom - 400, 640, client.bottom };
-    Expect(present(GameVersion(1, 21, 1)) == unchanged, "Minecraft before 1.21.2 does not present with a blit.");
+    // Newer Sodium blits the frame on versions that would draw it.
+    for (const GameVersion& version : { GameVersion(1, 20, 1), GameVersion(1, 21, 1) }) {
+        InvalidateLatestGameViewportSize();
+        Expect(present(version) == placed, "A frame presented by a mod's blit should be placed where the mode is shown.");
+        int width = 0, height = 0;
+        Expect(GetLatestGameViewportSize(width, height) && width == 320 && height == 200, "The blit should report the game's size.");
+        hkglBlitFramebuffer(0, 0, 320, 200, 0, 0, 320, 200, GL_COLOR_BUFFER_BIT, GL_LINEAR);
+        Expect(g_capturedBlit == placed && g_capturedBlitFilter == GL_NEAREST, "A stretched mode should stay sharp.");
+        g_capturedBlit = {};
+        hkglBlitFramebuffer(0, 0, 320, 200, 0, 0, 320, 200, GL_DEPTH_BUFFER_BIT, GL_NEAREST);
+        Expect(g_capturedBlit == unchanged, "A depth copy is not the game's frame.");
+        hkglBlitFramebuffer(0, 0, 320, 200, 10, 0, 330, 200, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+        Expect(g_capturedBlit == std::array<GLint, 8>{ 0, 0, 320, 200, 10, 0, 330, 200 }, "A copy to elsewhere is not the game's frame.");
+    }
     for (const GameVersion& version : { GameVersion(1, 21, 4), GameVersion(1, 21, 5), GameVersion(1, 21, 11), GameVersion(26, 1, 0) }) {
         Expect(present(version) == placed, "The presented frame should be placed where the mode is shown.");
     }

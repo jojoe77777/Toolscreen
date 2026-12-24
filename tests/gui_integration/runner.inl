@@ -352,6 +352,7 @@ const auto& GetTestCaseDefinitions() {
         {"render-ninjabrain-translated-glyphs", &RunRenderNinjabrainTranslatedGlyphsTest},
         {"config-error-gui", &RunConfigErrorGuiTest},
         {"profiler-unspecified-breakdown", &RunProfilerUnspecifiedBreakdownTest},
+        {"hook-present-viewport-ignores-bound-texture", &RunHookPresentViewportIgnoresBoundTextureTest},
         {"profiler-summary", &RunProfilerSummaryTest},
         {"profiler-external-timing", &RunProfilerExternalTimingTest},
         {"profiler-frame-averages", &RunProfilerFrameAveragesTest},
