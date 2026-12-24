@@ -4540,6 +4540,42 @@ void RunHotkeyRuntimeExclusionDetectsEarlyVulkanKeyTest(TestRunMode runMode = Te
     Expect(GetPublishedCurrentModeId() == "Thin", "Expected the hotkey to fire once the excluded key is up.");
 }
 
+void RunHotkeyRuntimeResentVulkanKeyIsOnePressTest(TestRunMode runMode = TestRunMode::Automated) {
+    DummyWindow window(kWindowWidth, kWindowHeight, runMode == TestRunMode::Visual);
+    Expect(CountVulkanFastPathCopiesOfResentKeyForTest(window.hwnd(), '1', false) == 1, "A normal key should be copied once.");
+    Expect(CountVulkanFastPathCopiesOfResentKeyForTest(window.hwnd(), '1', true) == 1,
+           "A key that a remapper swallows and sends again should reach the game as one press.");
+    Expect(!IsVulkanFastPathCopyQueuedWithoutFocusForTest(window.hwnd(), '1'), "A key should not be copied once the focus is gone.");
+    Expect(CountModifierReleaseRecordsAfterSwallowForTest(window.hwnd(), VK_LCONTROL) == 0,
+           "A swallowed Ctrl release should not leave a record for a later release.");
+}
+
+void RunHotkeyRuntimeLateVulkanCopyIsDroppedTest(TestRunMode runMode = TestRunMode::Automated) {
+    DummyWindow window(kWindowWidth, kWindowHeight, runMode == TestRunMode::Visual);
+    PrepareRebindRuntimeCase("hotkey_runtime_late_vulkan_copy_is_dropped", {});
+    PublishTestHotkeys({ MakeTestModeHotkey({ 'X' }, "Thin") });
+    InputPlayer input(window.hwnd());
+    const LPARAM down = BuildTestKeyboardMessageLParam('X', true);
+    const UINT scanCode = (static_cast<UINT>(down) >> 16) & 0xFF;
+
+    // The native press arrives first and turns the mode on. Its late copy must not turn it off again.
+    input.Send(WM_KEYDOWN, 'X', down);
+    const std::string afterNative = GetPublishedCurrentModeId();
+    Sleep(150); // Longer than the debounce, which would hide a second press.
+    QueueLateVulkanFastPathCopyForTest('X', scanCode, static_cast<DWORD>(GetMessageTime()));
+    input.Send(WM_TOOLSCREEN_VULKAN_FAST_PATH_KEY, 0, 0);
+    const std::string afterLateCopy = GetPublishedCurrentModeId();
+    // A copy without an earlier native message still works.
+    input.Send(WM_KEYUP, 'X', BuildTestKeyboardMessageLParam('X', false));
+    Sleep(150);
+    QueueLateVulkanFastPathCopyForTest('X', scanCode, static_cast<DWORD>(GetMessageTime()) + 1000);
+    input.Send(WM_TOOLSCREEN_VULKAN_FAST_PATH_KEY, 0, 0);
+
+    Expect(afterNative == "Thin", "Expected the native press to switch the mode.");
+    Expect(afterLateCopy == "Thin", "Expected the late copy of a handled press to be dropped.");
+    Expect(GetPublishedCurrentModeId() == "Fullscreen", "Expected the next copied press to switch the mode back.");
+}
+
 void RunHotkeyRuntimeSettingsKeepPressedKeysTest(TestRunMode runMode = TestRunMode::Automated) {
     DummyWindow window(kWindowWidth, kWindowHeight, runMode == TestRunMode::Visual);
     PrepareRebindRuntimeCase("hotkey_runtime_settings_keep_pressed_keys", {});

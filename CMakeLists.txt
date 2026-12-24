@@ -1320,6 +1320,8 @@ set(TOOLSCREEN_GUI_INTEGRATION_TEST_CASES
     hotkey-runtime-hold-follows-its-press
     hotkey-runtime-hold-ends-after-background-release
     hotkey-runtime-exclusion-detects-early-vulkan-key
+    hotkey-runtime-resent-vulkan-key-is-one-press
+    hotkey-runtime-late-vulkan-copy-is-dropped
     hotkey-runtime-settings-keep-pressed-keys
     hotkey-runtime-overlay-focus-releases-held-input
     hotkey-runtime-vulkan-gui-press-counts-once

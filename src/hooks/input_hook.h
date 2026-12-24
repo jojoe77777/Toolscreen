@@ -169,6 +169,10 @@ struct SdlMouseApi {
 
 #ifdef TOOLSCREEN_GUI_INTEGRATION_TESTS
 void SetDispatchingVulkanFastPathKeyCopyForTest(bool dispatching);
+size_t CountVulkanFastPathCopiesOfResentKeyForTest(HWND hWnd, DWORD vk, bool resend);
+bool IsVulkanFastPathCopyQueuedWithoutFocusForTest(HWND hWnd, DWORD vk);
+size_t CountModifierReleaseRecordsAfterSwallowForTest(HWND hWnd, DWORD vk);
+void QueueLateVulkanFastPathCopyForTest(DWORD vk, UINT scanCodeWithFlags, DWORD time);
 void NoteAltGrControlPressForTest(DWORD time);
 // Stands in for SDL3.dll. An empty one goes back to the real one.
 void SetSdlMouseApiForTest(const SdlMouseApi& api);

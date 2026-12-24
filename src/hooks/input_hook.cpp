@@ -138,6 +138,9 @@ struct VulkanFastPathKeyEvent {
 static std::deque<VulkanFastPathKeyEvent> s_vulkanFastPathQueuedKeys;
 // Copies the window processed whose native message has not arrived yet.
 static std::deque<VulkanFastPathKeyEvent> s_vulkanFastPathHandledKeys;
+// Native messages that went through without a copy. If another program's hook stalls until Windows stops waiting, the
+// native message can arrive before its copy is queued. The late copy is then dropped.
+static std::deque<VulkanFastPathKeyEvent> s_vulkanFastPathPassedNativeKeys;
 // Keys held down per the copies, for the previous-key-state bit of repeats.
 static std::unordered_set<DWORD> s_vulkanFastPathDownKeys;
 static std::mutex s_vulkanFastPathKeysMutex;
@@ -608,6 +611,15 @@ static void RecordLowLevelExactModifierEvent(DWORD vk, bool isKeyDown) {
         s_pendingLowLevelExactModifierEvents.pop_front();
     }
     s_pendingLowLevelExactModifierEvents.push_back({ vk, false });
+}
+
+// Another hook swallowed this release, so no window message will come to use up its record.
+static void ForgetLowLevelExactModifierKeyup(DWORD vk) {
+    if (!IsTrackedSpecificModifierVk(vk)) return;
+    std::lock_guard<std::mutex> lock(s_lowLevelExactModifierStateMutex);
+    auto& pending = s_pendingLowLevelExactModifierEvents;
+    const auto it = std::find_if(pending.rbegin(), pending.rend(), [&](const LowLevelExactModifierEvent& event) { return event.vk == vk; });
+    if (it != pending.rend()) pending.erase(std::next(it).base());
 }
 
 static bool IsLowLevelHotkeyKeyDown(DWORD key) {
@@ -4421,6 +4433,21 @@ static void QueueVulkanFastPathKeyCopy(HWND hWnd, const KBDLLHOOKSTRUCT& info, W
     (void)::PostMessage(hWnd, WM_TOOLSCREEN_VULKAN_FAST_PATH_KEY, 0, 0);
 }
 
+// Asks the other keyboard hooks first. A remapper or macro tool that swallows the key usually sends it again, and that
+// one gets its own copy, so copying the swallowed key too would press it twice in the game.
+template <typename PassToNextHook, typename CanStillReceiveKeys>
+static LRESULT PassKeyOnWithVulkanFastPathCopy(HWND hWnd, const KBDLLHOOKSTRUCT& info, WPARAM hookMessage, bool isKeyDown,
+                                               PassToNextHook&& passToNextHook, CanStillReceiveKeys&& canStillReceiveKeys) {
+    const LRESULT result = passToNextHook();
+    if (result != 0) {
+        if (!isKeyDown) ForgetLowLevelExactModifierKeyup(static_cast<DWORD>(info.vkCode));
+        return result;
+    }
+    // The other hook may have moved the focus to another window, which then gets the key instead.
+    if (!isKeyDown || canStillReceiveKeys()) QueueVulkanFastPathKeyCopy(hWnd, info, hookMessage, isKeyDown);
+    return result;
+}
+
 static void ResetVulkanFastPathKeyTracking() {
     std::lock_guard<std::mutex> lock(s_vulkanFastPathKeysMutex);
     s_vulkanFastPathDownKeys.clear();
@@ -4493,6 +4520,14 @@ static void DispatchQueuedVulkanFastPathKeyCopy(HWND hWnd) {
         if (s_vulkanFastPathQueuedKeys.empty()) return;
         event = s_vulkanFastPathQueuedKeys.front();
         s_vulkanFastPathQueuedKeys.pop_front();
+        auto& passed = s_vulkanFastPathPassedNativeKeys;
+        const auto native = std::find_if(passed.begin(), passed.end(), [&](const VulkanFastPathKeyEvent& nativeEvent) {
+            return DoesVulkanFastPathKeyEventMatch(event, nativeEvent.isKeyDown, nativeEvent.rawVk, nativeEvent.scanCodeWithFlags, nativeEvent.time);
+        });
+        if (native != passed.end()) {
+            passed.erase(native);
+            return;
+        }
         PruneVulkanFastPathHandledKeysLocked(GetTickCount());
         s_vulkanFastPathHandledKeys.push_back(event);
     }
@@ -4518,8 +4553,6 @@ static bool ConsumeNativeVulkanFastPathDuplicate(UINT uMsg, WPARAM wParam, LPARA
     const DWORD messageTime = static_cast<DWORD>(GetMessageTime());
 
     std::lock_guard<std::mutex> lock(s_vulkanFastPathKeysMutex);
-    if (s_vulkanFastPathQueuedKeys.empty() && s_vulkanFastPathHandledKeys.empty()) return false;
-
     // The native message beat its copy here: let the native message through and discard the copy.
     for (auto it = s_vulkanFastPathQueuedKeys.begin(); it != s_vulkanFastPathQueuedKeys.end(); ++it) {
         if (DoesVulkanFastPathKeyEventMatch(*it, isKeyDown, vk, scanCodeWithFlags, messageTime)) {
@@ -4534,6 +4567,15 @@ static bool ConsumeNativeVulkanFastPathDuplicate(UINT uMsg, WPARAM wParam, LPARA
             return true;
         }
     }
+
+    constexpr size_t kMaxPassedNativeKeys = 32;
+    if (s_vulkanFastPathPassedNativeKeys.size() >= kMaxPassedNativeKeys) { s_vulkanFastPathPassedNativeKeys.pop_front(); }
+    VulkanFastPathKeyEvent passed{};
+    passed.rawVk = vk;
+    passed.scanCodeWithFlags = scanCodeWithFlags;
+    passed.isKeyDown = isKeyDown;
+    passed.time = messageTime;
+    s_vulkanFastPathPassedNativeKeys.push_back(passed);
     return false;
 }
 
@@ -4611,8 +4653,11 @@ static LRESULT CALLBACK LowLevelKeyboardProc(int code, WPARAM wParam, LPARAM lPa
     const bool useVulkanFastPath =
         backend == RenderBackend::Vulkan && !IsHotkeyBindingActive() && !IsRebindBindingActive() && HasConfiguredVulkanModeHotkeys();
     auto passThrough = [&]() {
-        if (useVulkanFastPath) QueueVulkanFastPathKeyCopy(targetHwnd, *info, wParam, isKeyDown);
-        return CallNextHookEx(s_lowLevelKeyboardHook, code, wParam, lParam);
+        const auto passToNextHook = [&] { return CallNextHookEx(s_lowLevelKeyboardHook, code, wParam, lParam); };
+        if (!useVulkanFastPath) return passToNextHook();
+        return PassKeyOnWithVulkanFastPathCopy(targetHwnd, *info, wParam, isKeyDown, passToNextHook, [&] {
+            return IsWindowInForegroundTree(targetHwnd) && g_gameWindowActive.load(std::memory_order_acquire);
+        });
     };
 
     // AltGr arrives as Right Alt plus this Left Ctrl, which nobody pressed. Windows needs both to type the character.
@@ -5206,6 +5251,66 @@ void ResetHotkeyRuntimeStateForTest() {
 }
 
 void SetDispatchingVulkanFastPathKeyCopyForTest(bool dispatching) { s_dispatchingVulkanFastPathKeyCopy = dispatching; }
+
+// Runs one key press through the hook while another hook swallows it and sends it again. Returns the copies queued.
+size_t CountVulkanFastPathCopiesOfResentKeyForTest(HWND hWnd, DWORD vk, bool resend) {
+    const auto clear = [] {
+        std::lock_guard<std::mutex> lock(s_vulkanFastPathKeysMutex);
+        s_vulkanFastPathQueuedKeys.clear();
+        s_vulkanFastPathDownKeys.clear();
+    };
+    clear();
+    KBDLLHOOKSTRUCT info{};
+    info.vkCode = vk;
+    info.time = GetTickCount();
+    const auto focused = [] { return true; };
+    (void)PassKeyOnWithVulkanFastPathCopy(hWnd, info, WM_KEYDOWN, true, [&]() -> LRESULT {
+        if (!resend) return 0;
+        (void)PassKeyOnWithVulkanFastPathCopy(hWnd, info, WM_KEYDOWN, true, []() -> LRESULT { return 0; }, focused);
+        return 1;
+    }, focused);
+    size_t count = 0;
+    {
+        std::lock_guard<std::mutex> lock(s_vulkanFastPathKeysMutex);
+        count = s_vulkanFastPathQueuedKeys.size();
+        // The one copy has to be a fresh press: a repeat would not trigger hotkeys.
+        if (count == 1 && s_vulkanFastPathQueuedKeys.front().wasDown) { count = 0; }
+    }
+    clear();
+    return count;
+}
+
+bool IsVulkanFastPathCopyQueuedWithoutFocusForTest(HWND hWnd, DWORD vk) {
+    KBDLLHOOKSTRUCT info{};
+    info.vkCode = vk;
+    (void)PassKeyOnWithVulkanFastPathCopy(hWnd, info, WM_KEYDOWN, true, []() -> LRESULT { return 0; }, [] { return false; });
+    std::lock_guard<std::mutex> lock(s_vulkanFastPathKeysMutex);
+    const bool queued = !s_vulkanFastPathQueuedKeys.empty();
+    s_vulkanFastPathQueuedKeys.clear();
+    s_vulkanFastPathDownKeys.clear();
+    return queued;
+}
+
+size_t CountModifierReleaseRecordsAfterSwallowForTest(HWND hWnd, DWORD vk) {
+    ResetLowLevelExactModifierState();
+    KBDLLHOOKSTRUCT info{};
+    info.vkCode = vk;
+    RecordLowLevelExactModifierEvent(vk, false);
+    (void)PassKeyOnWithVulkanFastPathCopy(hWnd, info, WM_KEYUP, false, []() -> LRESULT { return 1; }, [] { return true; });
+    std::lock_guard<std::mutex> lock(s_lowLevelExactModifierStateMutex);
+    return s_pendingLowLevelExactModifierEvents.size();
+}
+
+// Queues a copy whose native message, sent before this call with GetMessageTime() == time, already went through.
+void QueueLateVulkanFastPathCopyForTest(DWORD vk, UINT scanCodeWithFlags, DWORD time) {
+    VulkanFastPathKeyEvent event{};
+    event.rawVk = vk;
+    event.scanCodeWithFlags = scanCodeWithFlags;
+    event.isKeyDown = true;
+    event.time = time;
+    std::lock_guard<std::mutex> lock(s_vulkanFastPathKeysMutex);
+    s_vulkanFastPathQueuedKeys.push_back(event);
+}
 
 void NoteAltGrControlPressForTest(DWORD time) { NoteAltGrControlPress(time); }
 

@@ -228,6 +228,8 @@ const auto& GetTestCaseDefinitions() {
         {"hotkey-runtime-hold-follows-its-press", &RunHotkeyRuntimeHoldFollowsItsPressTest},
         {"hotkey-runtime-hold-ends-after-background-release", &RunHotkeyRuntimeHoldEndsAfterBackgroundReleaseTest},
         {"hotkey-runtime-exclusion-detects-early-vulkan-key", &RunHotkeyRuntimeExclusionDetectsEarlyVulkanKeyTest},
+        {"hotkey-runtime-resent-vulkan-key-is-one-press", &RunHotkeyRuntimeResentVulkanKeyIsOnePressTest},
+        {"hotkey-runtime-late-vulkan-copy-is-dropped", &RunHotkeyRuntimeLateVulkanCopyIsDroppedTest},
         {"hotkey-runtime-settings-keep-pressed-keys", &RunHotkeyRuntimeSettingsKeepPressedKeysTest},
         {"hotkey-runtime-overlay-focus-releases-held-input", &RunHotkeyRuntimeOverlayFocusReleasesHeldInputTest},
         {"hotkey-runtime-vulkan-gui-press-counts-once", &RunVulkanGuiHotkeyPressCountsOnceTest},
