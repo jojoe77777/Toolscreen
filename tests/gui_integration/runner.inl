@@ -92,6 +92,8 @@ const auto& GetTestCaseDefinitions() {
         {"config-load-bundled-font-paths-normalized", &RunConfigLoadBundledFontPathsNormalizedTest},
         {"config-load-ninjabrain-overlay-slider-range", &RunConfigLoadNinjabrainOverlaySliderRangeTest},
         {"config-load-mirror-group-scale-flag", &RunConfigLoadMirrorGroupScaleFlagTest},
+        {"config-load-keeps-colors", &RunConfigLoadKeepsColorsTest},
+        {"config-save-keeps-ninjabrain-header-color", &RunConfigSaveKeepsNinjabrainHeaderColorTest},
         {"config-load-missing-required-modes", &RunConfigLoadMissingRequiredModesTest},
         {"config-load-invalid-hotkey-mode-references", &RunConfigLoadInvalidHotkeyModeReferencesTest},
         {"config-load-relative-mode-dimensions", &RunConfigLoadRelativeModeDimensionsTest},

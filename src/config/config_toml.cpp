@@ -2804,7 +2804,6 @@ void ConfigFromToml(const toml::table& tbl, Config& config) {
             1.0f,
         };
         c.headerFillColor      = ColorFromTomlArray(nb->get_as<toml::array>("headerFillColor"), legacyHeaderFillColor);
-        c.headerFillColor.a    = 1.0f;
         c.coordsDisplay        = GetStringOr(*nb, "coordsDisplay",  "chunk");
         c.accentColor          = ColorFromTomlArray(nb->get_as<toml::array>("accentColor"),    Color{0.31f,0.86f,0.31f,1.0f});
         c.buttonColor          = ColorFromTomlArray(nb->get_as<toml::array>("buttonColor"),    Color{0.23f,0.26f,0.30f,1.0f});

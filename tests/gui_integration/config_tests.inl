@@ -573,6 +573,83 @@ sources = [ { type = "mirrorGroup", id = "Group" } ]
                       runMode);
 }
 
+// Gives every color in the table a value and an opacity of its own.
+static int ChangeEveryColor(toml::table& table, int& seed) {
+    int changed = 0;
+    for (auto&& [key, node] : table) {
+        if (toml::table* child = node.as_table()) {
+            changed += ChangeEveryColor(*child, seed);
+        } else if (toml::array* array = node.as_array()) {
+            const bool isColor = std::string_view(key.str()).ends_with("olor") && array->size() >= 3 && array->is_homogeneous<int64_t>();
+            if (isColor) {
+                seed = (seed + 7) % 200;
+                *array = toml::array{ seed + 1, seed + 2, seed + 3, seed + 4 };
+                ++changed;
+            } else {
+                for (toml::node& element : *array) {
+                    if (toml::table* child = element.as_table()) changed += ChangeEveryColor(*child, seed);
+                }
+            }
+        }
+    }
+    return changed;
+}
+
+void RunConfigLoadKeepsColorsTest(TestRunMode runMode = TestRunMode::Automated) {
+    (void)runMode;
+    Config config;
+    Expect(LoadEmbeddedDefaultConfig(config), "Failed to load the default config.");
+    toml::table edited;
+    ConfigToToml(config, edited);
+    int seed = 0;
+    Expect(ChangeEveryColor(edited, seed) > 30, "Expected the config to contain many colors.");
+
+    Config reloaded;
+    ConfigFromToml(edited, reloaded);
+    toml::table saved;
+    ConfigToToml(reloaded, saved);
+    const auto print = [](const toml::table& table) {
+        std::ostringstream text;
+        text << table;
+        return text.str();
+    };
+    std::istringstream expected(print(edited));
+    std::istringstream actual(print(saved));
+    std::string expectedLine;
+    std::string actualLine;
+    while (std::getline(expected, expectedLine)) {
+        std::getline(actual, actualLine);
+        Expect(actualLine == expectedLine, "A color changed on reload: " + expectedLine + " became " + actualLine);
+    }
+}
+
+void RunConfigSaveKeepsNinjabrainHeaderColorTest(TestRunMode runMode = TestRunMode::Automated) {
+    DummyWindow window(kWindowWidth, kWindowHeight, runMode == TestRunMode::Visual);
+    ResetGlobalTestState(PrepareCaseDirectory("config_save_keeps_ninjabrain_header_color"));
+    LoadConfig();
+    for (const bool storedInProfile : { true, false }) {
+        for (ProfileMetadata& profile : g_profilesConfig.profiles) profile.sections.ninjabrainOverlay = storedInProfile;
+        SaveProfilesConfig();
+        const Color chosen = storedInProfile ? Color{ 0.8f, 0.2f, 0.4f, 0.4f } : Color{ 0.2f, 0.6f, 0.0f, 0.0f };
+        g_config.ninjabrainOverlay.headerFillColor = chosen;
+        g_configIsDirty.store(true);
+        SaveConfigImmediate(true);
+        for (int restart = 0; restart < 2; ++restart) {
+            g_config = Config();
+            LoadConfig();
+            const Color& loaded = g_config.ninjabrainOverlay.headerFillColor;
+            ExpectFloatNear(loaded.r, chosen.r, "Expected the header color to survive a restart.", 0.003f);
+            ExpectFloatNear(loaded.g, chosen.g, "Expected the header color to survive a restart.", 0.003f);
+            ExpectFloatNear(loaded.b, chosen.b, "Expected the header color to survive a restart.", 0.003f);
+            ExpectFloatNear(loaded.a, chosen.a, "Expected the header opacity to survive a restart.", 0.003f);
+            // An unrelated change must not lose it either.
+            g_config.ninjabrainOverlay.x += 1;
+            g_configIsDirty.store(true);
+            SaveConfigImmediate(true);
+        }
+    }
+}
+
 void RunConfigLoadMissingRequiredModesTest(TestRunMode runMode = TestRunMode::Automated) {
     RunConfigLoadCase("config_load_missing_required_modes",
                       []() {
