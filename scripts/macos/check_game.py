@@ -32,11 +32,16 @@ KEY_I, KEY_J, KEY_Q, KEY_F3 = "34", "38", "12", "99"
 MAGENTA, CYAN, GREEN = (255, 0, 255), (0, 255, 255), (0, 255, 0)
 IMAGE_SIZE = 48
 
+# The usual "screenWidth" is the width of the display in this mode, and then the places to click would depend on the display.
+# The settings are light, because the title screen is almost as dark as the dark ones.
 CONFIG = f"""
 configVersion = 6
 defaultMode = 'Fullscreen'
 guiHotkey = [ 162, 73 ]
 startupIndicatorMode = 0
+
+[appearance]
+theme = 'Light'
 
 [debug]
 logGui = true
@@ -46,8 +51,11 @@ logModeSwitch = true
 
 [[mode]]
 id = 'Fullscreen'
-width = 'screenWidth'
-height = 'screenHeight'
+width = {WIDTH}
+height = {HEIGHT}
+useRelativeSize = true
+relativeWidth = 1.0
+relativeHeight = 1.0
 sources = [ {{ type = 'Mirror', id = 'F3 text' }}, {{ type = 'Image', id = 'Square' }} ]
 
 [[mode]]
@@ -148,6 +156,9 @@ def choose_downloads(version, newer_version, architecture):
 
 
 def is_needed_asset(name):
+    # The LWJGL for Apple Silicon reports an error when the game sets its icon, and 1.16.1 ends because of that.
+    if name.startswith(("icons/", "minecraft/icons/")):
+        return False
     return not name.startswith(("minecraft/sounds/", "minecraft/lang/", "realms/lang/")) or name.endswith("/en_us.json")
 
 
@@ -380,9 +391,11 @@ class Game:
             changed = difference(before, after)
             self.expect(changed < 0.2, f"{where}: the picture is as before ({changed:.0%} changed)")
 
-    def look_around(self, when):
+    def look_around(self, when, x, y):
+        self.drive("move", 20, 0)  # The game ignores the first event after it hides the cursor
+        time.sleep(0.5)
         before = self.capture()
-        self.drive("move", 400, 0)
+        self.drive("move", x, y)
         time.sleep(1)
         changed = difference(before, self.capture())
         self.expect(changed > 0.2, f"{when}: the mouse turns the camera ({changed:.0%} changed)")
@@ -409,7 +422,7 @@ class Game:
         self.need("the world loads", 300, lambda: "joined the game" in self.game_log(), 1)
         time.sleep(15)
         self.capture("world")
-        self.look_around("world")
+        self.look_around("world", 400, 300)  # Down as well, because the sky looks the same everywhere
         self.key(KEY_F3)
         time.sleep(2)
         found = self.capture("world-f3").count(GREEN, (0.2, 0.5, 0.8, 1))
@@ -417,7 +430,7 @@ class Game:
         self.key(KEY_F3)
         self.check_modes("world")
         self.check_settings("world", True)
-        self.look_around("after the settings")
+        self.look_around("after the settings", -400, -300)
 
         self.key(KEY_Q, "command")
         try:
