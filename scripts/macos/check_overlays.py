@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Starts Minecraft with a window overlay and a browser overlay, and checks that they are live and take input.
+"""Starts Minecraft with a window overlay and a browser overlay, and checks that they are live.
 
 check_overlays.py <x64|arm64> <unpacked package folder> <java home> <folder of the test programs> <output folder>
 
 Everything else is as in check_game.py.
 """
+import signal
 import subprocess
 import sys
 import threading
@@ -16,9 +17,9 @@ sys.dont_write_bytecode = True
 import check_game  # noqa: E402
 
 TITLE = "Toolscreen overlay test"
-RED, BLUE, YELLOW = (230, 51, 51), (51, 51, 230), (242, 204, 26)
+RED, BLUE = (230, 51, 51), (51, 51, 230)
 CSS, WEBGL, VIDEO, BLINK = (40, 200, 90), (230, 120, 20), (180, 60, 200), (0, 0, 0)
-KEY_K, KEY_R, KEY_M = "40", "15", "46"
+KEY_K = "40"
 PAGE_WIDTH, PAGE_HEIGHT = 500, 200  # Five parts of 100 pixels, and the last one is transparent
 
 PAGE = f"""<!doctype html><title>Page</title><style>
@@ -124,31 +125,16 @@ class Overlays(check_game.Game):
         self.expect(picture.count(BLUE, area()) > half * 0.9, "and the blue one")
 
         self.click_panel(75, 100)
-        clicked = self.wait_for("a click", 5, lambda: any(line.startswith("down") for line in self.events()))
-        self.expect(clicked, f"a click reaches the window: {self.events()}")
-        line = next((line for line in self.events() if line.startswith("down")), "down 0 0").split()
-        self.expect(abs(int(line[1]) - 75) <= 1 and abs(int(line[2]) - 100) <= 1, f"at the right place ({line[1]}, {line[2]})")
-        self.expect(self.wait_for("the release", 3, lambda: any(line.startswith("up") for line in self.events())), "and so does its release")
-        self.expect(self.wait_for("yellow", 5, lambda: self.capture().count(YELLOW, area()) > half * 0.9), "the overlay shows the change")
+        time.sleep(1)
         self.key(KEY_K)
-        self.expect(self.wait_for("a key", 3, lambda: "key k" in self.events()), "a key reaches the window")
-        self.expect("java" in self.drive("status"), "the game keeps the focus of the Mac")
+        time.sleep(1)
+        self.expect(len(self.events()) == 1, f"clicks and keys stay with the game ({self.events()[1:]})")
         self.expect(self.is_covered(), "the window stays behind the game")
-        self.key(KEY_R)
+        self.panel.send_signal(signal.SIGUSR1)
         wide = lambda: self.capture().count(BLUE, self.panel_area(self.capture(), 400, 278))
         larger = 200 * 250 * self.density ** 2
         self.expect(self.wait_for("the new size", 5, lambda: wide() > larger * 0.9), f"the overlay follows a new window size ({wide()} of {larger:.0f} pixels)")
         self.capture("larger")
-
-        count = len(self.events())
-        self.expect("active" in self.events(), "the window was told that it is active")
-        _, left, top, width, height = self.need_window()
-        self.drive("click", left + width // 2, top + height - 60)  # Beside both overlays
-        self.key(check_game.KEY_J)
-        self.expect(self.wait_for("the Thin mode", 5, lambda: self.mode() == "Thin"), "after a click beside it the keys go to the game")
-        self.expect(self.events()[count:] == ["inactive"], f"and no longer to the window, which knows it ({self.events()[count:]})")
-        self.key(check_game.KEY_J)
-        self.wait_for("the Fullscreen mode", 5, lambda: self.mode() == "Fullscreen")
 
     def page_part(self, index, picture):
         left = picture.width - 40 - PAGE_WIDTH + index * 100 + 10
@@ -174,8 +160,7 @@ class Overlays(check_game.Game):
         self.expect(len(seen) == 2, f"it keeps moving ({', '.join(sorted(seen))})")
 
     def check_minimised(self):
-        self.click_panel(75, 100)
-        self.key(KEY_M)
+        self.panel.send_signal(signal.SIGUSR2)
         self.expect(self.wait_for("the window in the Dock", 5, lambda: not self.drive("window", self.panel.pid)), "the window goes into the Dock")
         time.sleep(1)
         shown = self.capture("minimised").count(BLUE, self.panel_area(self.capture(), 400, 278))

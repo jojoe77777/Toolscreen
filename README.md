@@ -69,10 +69,11 @@ The app copies Toolscreen to `~/.config/toolscreen/macos` and adds a wrapper com
 - **Another launcher:** install Toolscreen for any instance first, then add `-agentpath:/Users/<your name>/.config/toolscreen/macos/Toolscreen.dylib` to the Java arguments. Remove the argument before you uninstall Toolscreen, or the game does not start.
 - **One start without Toolscreen:** set the environment variable `TOOLSCREEN_DISABLE=1` in the instance settings.
 - **The popup does not appear:** look for lines with `[Toolscreen]` in the launcher's log. They say why the game started without it.
-- **Window overlays** need the Screen Recording permission in System Settings under Privacy & Security. Clicking and typing in an overlay also needs the Accessibility permission. macOS asks for both in the name of your launcher.
+- **Window overlays** need the Screen Recording permission in System Settings under Privacy & Security. macOS asks for it in the name of your launcher.
 
 Not supported on macOS:
 
+- Clicking and typing in a window overlay. It only shows the window
 - A separate picture for OBS. OBS records what you see, so the settings "Only on OBS", "Only on my screen" and "Hide animations in game" are missing
 - Choosing what only the OBS Virtual Camera shows. The camera itself is meant to work with OBS 30 or newer
 - Settings for Windows itself, such as the Windows mouse speed and turning off Caps Lock

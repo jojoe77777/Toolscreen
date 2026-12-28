@@ -332,9 +332,6 @@ bool HasWindowCapturePermission() { return true; }
 
 void RequestWindowCapturePermission() {}
 
-bool HasWindowInputPermission() { return true; }
-
-void RequestWindowInputPermission() {}
 
 void GetForeignWindowContentOffset(ForeignWindowId id, int& x, int& y) {
     x = 0;

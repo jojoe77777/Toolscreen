@@ -7,6 +7,7 @@
 #include "platform/crash_handler.h"
 #include "platform/game_window.h"
 #include "platform/gl_platform.h"
+#include "platform/ui_support.h"
 #include "platform/window_capture.h"
 #include <algorithm>
 #include <cmath>
@@ -805,7 +806,7 @@ void GetCroppedWindowOverlaySize(const WindowOverlayConfig& config, int& cropped
 }
 
 std::string GetWindowOverlayAtPoint(int x, int y, int screenWidth, int screenHeight) {
-    if (!g_windowOverlaysVisible.load(std::memory_order_acquire)) { return ""; }
+    if (!platform::GetUiFeatures().windowInteraction || !g_windowOverlaysVisible.load(std::memory_order_acquire)) { return ""; }
 
     std::string currentModeId;
     {

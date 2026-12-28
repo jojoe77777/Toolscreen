@@ -4,6 +4,7 @@
 #import <AppKit/AppKit.h>
 #import <ApplicationServices/ApplicationServices.h>
 
+#include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -208,39 +209,24 @@ void WriteLine(NSString* text) {
 
 } // namespace
 
-// Red and blue halves. A click turns the left one yellow, "r" makes the window larger and "m" puts it into the Dock.
+// Red and blue halves. SIGUSR1 makes the window larger, and SIGUSR2 puts it into the Dock.
 @interface ToolscreenPanelView : NSView
 @end
 
-@implementation ToolscreenPanelView {
-    BOOL _clicked;
-}
+@implementation ToolscreenPanelView
 - (BOOL)isFlipped { return YES; }
 - (BOOL)acceptsFirstResponder { return YES; }
 - (void)drawRect:(NSRect)area {
     NSRect left, right;
     NSDivideRect(self.bounds, &left, &right, self.bounds.size.width / 2, NSMinXEdge);
-    [(_clicked ? [NSColor colorWithSRGBRed:0.95 green:0.8 blue:0.1 alpha:1] : [NSColor colorWithSRGBRed:0.9 green:0.2 blue:0.2 alpha:1]) setFill];
+    [[NSColor colorWithSRGBRed:0.9 green:0.2 blue:0.2 alpha:1] setFill];
     NSRectFill(left);
     [[NSColor colorWithSRGBRed:0.2 green:0.2 blue:0.9 alpha:1] setFill];
     NSRectFill(right);
 }
-- (void)write:(NSString*)what event:(NSEvent*)event {
-    const NSPoint point = [self convertPoint:event.locationInWindow fromView:nil];
-    WriteLine([NSString stringWithFormat:@"%@ %.0f %.0f", what, point.x, point.y]);
-}
-- (void)mouseDown:(NSEvent*)event {
-    _clicked = YES;
-    self.needsDisplay = YES;
-    [self write:@"down" event:event];
-}
-- (void)mouseUp:(NSEvent*)event { [self write:@"up" event:event]; }
-- (void)rightMouseDown:(NSEvent*)event { [self write:@"right" event:event]; }
-- (void)keyDown:(NSEvent*)event {
-    WriteLine([@"key " stringByAppendingString:event.characters]);
-    if ([event.characters isEqualToString:@"r"]) [self.window setContentSize:NSMakeSize(400, 250)];
-    if ([event.characters isEqualToString:@"m"]) [self.window miniaturize:nil];
-}
+- (BOOL)acceptsFirstMouse:(NSEvent*)event { return YES; }
+- (void)mouseDown:(NSEvent*)event { WriteLine(@"click"); }
+- (void)keyDown:(NSEvent*)event { WriteLine([@"key " stringByAppendingString:event.characters]); }
 @end
 
 namespace {
@@ -259,6 +245,14 @@ int ShowPanel(NSString* title) {
         [NSNotificationCenter.defaultCenter addObserverForName:name object:nil queue:nil usingBlock:^(NSNotification* change) {
             WriteLine([change.name isEqualToString:NSApplicationDidBecomeActiveNotification] ? @"active" : @"inactive");
         }];
+    }
+    NSMutableArray* const sources = [NSMutableArray array];
+    for (const int number : { SIGUSR1, SIGUSR2 }) {
+        signal(number, SIG_IGN);
+        const dispatch_source_t source = dispatch_source_create(DISPATCH_SOURCE_TYPE_SIGNAL, static_cast<uintptr_t>(number), 0, dispatch_get_main_queue());
+        dispatch_source_set_event_handler(source, ^{ number == SIGUSR1 ? [window setContentSize:NSMakeSize(400, 250)] : [window miniaturize:nil]; });
+        dispatch_resume(source);
+        [sources addObject:source];
     }
     [window orderFrontRegardless];
     WriteLine([NSString stringWithFormat:@"window %ld", static_cast<long>(window.windowNumber)]);

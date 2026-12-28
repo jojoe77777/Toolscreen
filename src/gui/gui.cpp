@@ -462,7 +462,7 @@ void SetNextSettingsModalCentered(ImGuiCond condition = ImGuiCond_Always) {
 
     bool MatchesConfigNestedTabSearch(ConfigNestedTabId nestedTab, std::string_view query) {
         const platform::UiFeatures& ui = platform::GetUiFeatures();
-        const bool windowInteraction = ShowOption(ui.windowInteraction, IsOnForAny(g_config.windowOverlays, &WindowOverlayConfig::enableInteraction));
+        const bool windowInteraction = ui.windowInteraction;
         switch (nestedTab) {
         case ConfigNestedTabId::None:
             return false;

@@ -4,7 +4,6 @@ namespace platform {
 
 const UiFeatures& GetUiFeatures() {
     static constexpr UiFeatures kFeatures{
-        .windowInteraction = true,
         .superInHotkeys = true,
     };
     return kFeatures;
@@ -25,7 +24,6 @@ std::span<const TextOverride> GetTextOverrides() {
         { "settings.virtual.camera_not_installed", "settings.virtual.camera_not_installed.macos" },
         { "tooltip.font", "tooltip.font.macos" },
         { "tooltip.fps_limit.advanced", "tooltip.fps_limit.advanced.macos" },
-        { "window.overlays_enable_interaction", "window.overlays_enable_interaction.macos" },
         { "window.overlays_match_priority_title_executable", "window.overlays_match_priority_title_executable.macos" },
         { "window.status_failed", "window.status_failed.macos" },
         { "window.tooltip_match_priority", "window.tooltip_match_priority.macos" },

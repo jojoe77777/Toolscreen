@@ -77,11 +77,8 @@ std::unique_ptr<WindowCapturer> CreateWindowCapturer();
 // frame. A request can open a window of the system, so make it for a click in the settings only.
 bool HasWindowCapturePermission();
 void RequestWindowCapturePermission();
-// For the input functions below
-bool HasWindowInputPermission();
-void RequestWindowInputPermission();
 
-// Input for a focused overlay. Best effort on macOS. contentX and contentY are pixels of the captured window's content.
+// Input for a focused overlay. Does nothing on macOS. contentX and contentY are pixels of the captured window's content.
 void GetForeignWindowContentOffset(ForeignWindowId id, int& x, int& y);
 void NotifyForeignWindowFocus(ForeignWindowId id, bool focused);
 bool ForwardMouseToWindow(ForeignWindowId id, const InputEvent& event, int contentX, int contentY);

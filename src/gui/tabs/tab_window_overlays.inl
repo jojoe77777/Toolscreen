@@ -358,18 +358,11 @@ if (BeginSelectableSettingsNestedTabItem(trc("tabs.window_overlays"))) {
                 }
             }
 
-            if (ShowOption(platform::GetUiFeatures().windowInteraction, overlay.enableInteraction)) {
+            if (platform::GetUiFeatures().windowInteraction) {
                 ImGui::SeparatorText(trc("window.overlays_interaction"));
-                if (ImGui::Checkbox(trc("window.overlays_enable_interaction"), &overlay.enableInteraction)) {
-                    g_configIsDirty = true;
-                    if (overlay.enableInteraction) { platform::RequestWindowInputPermission(); }
-                }
+                if (ImGui::Checkbox(trc("window.overlays_enable_interaction"), &overlay.enableInteraction)) g_configIsDirty = true;
                 if (ImGui::IsItemHovered()) {
                     ImGui::SetTooltip(trc("tooltip.capture_interaction"));
-                }
-                if (overlay.enableInteraction && !platform::HasWindowInputPermission()) {
-                    ImGui::TextWrapped("%s", trc("window.interaction_not_allowed"));
-                    if (ImGui::Button(trc("window.allow_interaction"))) { platform::RequestWindowInputPermission(); }
                 }
             }
 

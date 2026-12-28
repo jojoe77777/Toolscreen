@@ -173,7 +173,7 @@ void RunSettingsHideUnsupportedOptionsTest(TestRunMode runMode = TestRunMode::Au
         { "window.overlays_only_on_my_screen", "label.overlays", "tabs.window_overlays", true },
         { "window.overlays_capture_method", "label.overlays", "tabs.window_overlays", false },
         { "window.overlays_force_update", "label.overlays", "tabs.window_overlays", true },
-        { "window.overlays_enable_interaction", "label.overlays", "tabs.window_overlays", true },
+        { "window.overlays_enable_interaction", "label.overlays", "tabs.window_overlays", false },
         { "browser.overlays_only_on_my_screen", "label.overlays", "tabs.browser_overlays", true },
         { "browser.overlays_hardware_acceleration", "label.overlays", "tabs.browser_overlays", false },
         { "browser.overlays_allow_system_media_keys", "label.overlays", "tabs.browser_overlays", false },
