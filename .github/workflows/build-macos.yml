@@ -167,6 +167,36 @@ jobs:
           python3 -u scripts/macos/check_game.py arm64 out/package-macos/Toolscreen-*-macos "${{ steps.java_arm64.outputs.path }}" \
             out/build-macos/bin/Release out/game/arm64 2>&1 | tee out/ci/game-arm64.log
 
+      - name: Compare with and without Toolscreen (temporary)
+        if: ${{ !cancelled() && steps.package.outcome == 'success' }}
+        timeout-minutes: 15
+        shell: bash
+        run: python3 -u scripts/macos/compare_game.py out/package-macos/Toolscreen-*-macos "${{ steps.java_arm64.outputs.path }}" out/build-macos/bin/Release out/game/compare 2>&1 | tee out/ci/compare.log
+
+      - name: Compare pictures (plain, temporary)
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          for picture in out/game/compare/plain/[0-9]*.png; do
+            for quality in 45 35 25 15; do
+              sips -Z 260 -s format jpeg -s formatOptions $quality "$picture" --out /tmp/small.jpg >/dev/null
+              [[ $(stat -f %z /tmp/small.jpg) -lt 2900 ]] && break
+            done
+            echo "::notice title=arm64 plain-$(basename "$picture" .png) 1::$(base64 -i /tmp/small.jpg | tr -d '\n')"
+          done
+
+      - name: Compare pictures (toolscreen, temporary)
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          for picture in out/game/compare/toolscreen/[0-9]*.png; do
+            for quality in 45 35 25 15; do
+              sips -Z 260 -s format jpeg -s formatOptions $quality "$picture" --out /tmp/small.jpg >/dev/null
+              [[ $(stat -f %z /tmp/small.jpg) -lt 2900 ]] && break
+            done
+            echo "::notice title=arm64 toolscreen-$(basename "$picture" .png) 1::$(base64 -i /tmp/small.jpg | tr -d '\n')"
+          done
+
       - name: Upload the pictures
         if: ${{ !cancelled() && steps.package.outcome == 'success' }}
         uses: actions/upload-artifact@v4
