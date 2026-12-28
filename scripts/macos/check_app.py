@@ -96,10 +96,15 @@ class Check:
 
     def describe(self, process):
         """In one line, which the summary of the run shows"""
+        report = self.output / "sample.txt"  # Where each thread is
+        subprocess.run(["/usr/bin/sample", str(process.pid), "1", "-mayDie", "-file", report], capture_output=True, timeout=60, check=False)
+        if report.is_file():
+            stack = [line.strip(" +!:|") for line in report.read_text(errors="replace").splitlines() if line.startswith("    ")]
+            print("FAILED: main thread: " + " / ".join(stack[:45])[:3300], flush=True)
         ended = process.poll() if process in self.processes else None
         logs = " | ".join(log.read_text(errors="replace")[-600:] for log in sorted(self.output.glob("program-*.log"))[-1:])
         reports = Path.home().glob("Library/Logs/DiagnosticReports/Toolscreen*")
-        text = f"It shows: {self.drive('texts', process.pid)}; exit code: {ended}; output: {logs}; crash reports: {[report.name for report in reports]}"
+        text = f"It shows: {self.drive('texts', process.pid)}; exit code: {ended}; window: {self.drive('window', process.pid)}; output: {logs}; crash reports: {[report.name for report in reports]}"
         return " / ".join(text.splitlines())
 
     def need_text(self, process, text, seconds=20):

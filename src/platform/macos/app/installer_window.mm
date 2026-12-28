@@ -11,6 +11,7 @@ using namespace installer;
 namespace {
 
 constexpr CGFloat kMargin = 20.0;
+constexpr CGFloat kMinWidth = 480.0;
 
 struct Row {
     Instance instance;
@@ -144,7 +145,7 @@ NSString* InstallUpdateWithProgress(const Release& release) {
                                                            backing:NSBackingStoreBuffered
                                                              defer:NO];
     window.title = @"Toolscreen";
-    window.minSize = NSMakeSize(480, 420);
+    window.minSize = NSMakeSize(kMinWidth, 420);
     self = [super initWithWindow:window];
     if (!self) { return nil; }
     window.delegate = self;
@@ -212,6 +213,9 @@ NSString* InstallUpdateWithProgress(const Release& release) {
     for (NSView* view in @[ head, list, buttons ]) {
         [view.widthAnchor constraintEqualToAnchor:all.widthAnchor constant:-2 * kMargin].active = YES;
     }
+    // Long texts continue on a second line. A constant fits, because a stack view drops other constraints of a hidden view.
+    for (NSTextField* text in @[ _noInstances, warning ]) { [text.widthAnchor constraintLessThanOrEqualToConstant:kMinWidth - 2 * kMargin].active = YES; }
+    [_status.widthAnchor constraintLessThanOrEqualToConstant:kMinWidth - 2 * kMargin - 110.0].active = YES;
 }
 
 // --- State ---

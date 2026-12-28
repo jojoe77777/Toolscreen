@@ -60,6 +60,12 @@ NSMenu* MakeMenu() {
 
 void Say(NSString* text) { std::fprintf(stderr, "[Toolscreen] %s\n", text.UTF8String); }
 
+// macOS looks for the icon only when a dialog needs it. That is too late before a launch, and after the app has deleted itself.
+void LoadIcon() {
+    NSString* const path = [NSBundle.mainBundle pathForResource:@"AppIcon" ofType:@"icns"];
+    if (NSImage* const icon = path ? [[NSImage alloc] initWithContentsOfFile:path] : nil) { NSApp.applicationIconImage = icon; }
+}
+
 int UpdateBeforeLaunch() {
     alarm(kLaunchLimitSeconds);
     NSString* const version = GetAppVersion();
@@ -70,6 +76,7 @@ int UpdateBeforeLaunch() {
 
     [NSApplication sharedApplication];
     [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
+    LoadIcon();
     [NSApp finishLaunching];
     [NSApp activateIgnoringOtherApps:YES];
     NSAlert* const alert = [[NSAlert alloc] init];
@@ -97,6 +104,7 @@ int main(int argc, char** argv) {
     @autoreleasepool {
         if (argc > 1 && std::strcmp(argv[1], "--before-launch") == 0) { return UpdateBeforeLaunch(); }
         NSApplication* const application = [NSApplication sharedApplication];
+        LoadIcon();
         static ToolscreenAppDelegate* const s_delegate = [[ToolscreenAppDelegate alloc] init];
         application.delegate = s_delegate;
         application.mainMenu = MakeMenu();

@@ -199,7 +199,7 @@ jobs:
         if: ${{ !cancelled() }}
         shell: bash
         run: |
-          for picture in $(ls out/game/app/[0-9]*-installed.png 2>/dev/null); do
+          for picture in $(ls out/game/app/[0-9]*[0-9]-installed.png 2>/dev/null); do
             sips -Z 600 -s format jpeg -s formatOptions 35 "$picture" --out /tmp/small.jpg >/dev/null
             base64 -i /tmp/small.jpg | tr -d '\n' | fold -w 3900 | awk '{ print "::notice title=arm64 installed " NR "::" $0 }'
           done
@@ -226,7 +226,7 @@ jobs:
         if: ${{ !cancelled() }}
         shell: bash
         run: |
-          for picture in $(ls out/game/app/[0-9]*-removed.png 2>/dev/null); do
+          for picture in $(ls out/game/app/[0-9]*-removed.png out/game/app/screen.png 2>/dev/null | tail -1); do
             sips -Z 600 -s format jpeg -s formatOptions 35 "$picture" --out /tmp/small.jpg >/dev/null
             base64 -i /tmp/small.jpg | tr -d '\n' | fold -w 3900 | awk '{ print "::notice title=arm64 removed " NR "::" $0 }'
           done

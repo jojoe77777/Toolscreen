@@ -154,6 +154,13 @@ bool VisitWindows(pid_t process, const std::function<bool(AXUIElementRef)>& visi
 
 // One line for each text, button and checkbox. "[x]" is a checkbox that is on, and "-" a button that is off.
 int PrintTexts(pid_t process) {
+    const AXUIElementRef application = AXUIElementCreateApplication(process);
+    CFTypeRef windows = nullptr;
+    if (const AXError problem = AXUIElementCopyAttributeValue(application, kAXWindowsAttribute, &windows); problem != kAXErrorSuccess) {
+        std::printf("(error %d instead of windows)\n", static_cast<int>(problem));
+    }
+    if (windows) CFRelease(windows);
+    CFRelease(application);
     VisitWindows(process, [](AXUIElementRef element) {
         NSString* const role = GetText(element, kAXRoleAttribute);
         CFTypeRef value = nullptr;
