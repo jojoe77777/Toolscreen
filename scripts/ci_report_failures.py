@@ -2,6 +2,7 @@
 """Shows why a GitHub Actions run failed on the page of the run, which needs no login and no log download.
 
 ci_report_failures.py <log or CTest build folder>...
+ci_report_failures.py --skipped <CTest build folder>
 A log is reported from its first error on. A build folder is reported with the output of each failed test.
 """
 import re
@@ -10,7 +11,9 @@ from pathlib import Path
 
 LIMIT = 3900  # the runner cuts a message at 4096 characters
 MAX_ANNOTATIONS = 10  # GitHub drops more errors than this in one step
-ERROR = re.compile(r"\berror\b|^FAIL|Undefined symbols|duplicate symbol|\*\*\*", re.IGNORECASE)
+# The lines that our own tests and scripts print
+FAILURE = re.compile(r"FAIL(ED)?\b|error: ")
+ERROR = re.compile(r"\berror\b|Undefined symbols|duplicate symbol|\*\*\*", re.IGNORECASE)
 
 
 def chunks(title, text, count):
@@ -22,6 +25,11 @@ def chunks(title, text, count):
 def from_log(path):
     data = path.read_bytes()
     lines = data.decode("utf-16" if data[:2] == b"\xff\xfe" else "utf-8", errors="replace").splitlines()
+    failures = [number for number, line in enumerate(lines) if FAILURE.match(line)]
+    if failures:
+        wanted = sorted({near for number in failures for near in range(max(0, number - 4), min(len(lines), number + 3))})
+        yield from chunks(path.name, "\n".join(lines[number] for number in wanted if lines[number].strip()), 5)
+        return
     first = next((number for number, line in enumerate(lines) if ERROR.search(line)), max(0, len(lines) - 60))
     yield from chunks(path.name, "\n".join(lines[max(0, first - 12):]), 3)
 
@@ -42,7 +50,17 @@ def from_ctest(folder):
     yield from chunks("Test output", text, 6)
 
 
+def show_skipped(folder):
+    log = (folder / "Testing" / "Temporary" / "LastTest.log").read_text(errors="replace")
+    parts = re.split(r"(?m)^(?=\d+/\d+ Testing: )", log)
+    names = [re.search(r"Testing: (\S+)", part).group(1) for part in parts if re.search(r"(?m)^Test Skipped", part)]
+    print(f"::notice title=Skipped tests ({len(names)})::" + ("%0A".join(names) or "none"))
+
+
 def main():
+    if sys.argv[1] == "--skipped":
+        show_skipped(Path(sys.argv[2]))
+        return
     shown = 0
     for argument in sys.argv[1:]:
         path = Path(argument)

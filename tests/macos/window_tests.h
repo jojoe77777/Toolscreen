@@ -23,6 +23,7 @@ extern std::vector<std::string> g_events; // What reached the game and the stand
 // window_tests_native.mm
 bool HasWindowServer();
 void* MakeNativeWindow(int width, int height);
+void ShowNativeWindow(void* window, bool show);
 void BorderlessWindow();
 void Lwjgl2Window();
 

@@ -22,6 +22,7 @@ EXPORT GLFWwindow* glfwCreateWindow(int width, int height, const char*, GLFWmoni
     window->framebufferWidth = width * g_glfw.density;
     window->framebufferHeight = height * g_glfw.density;
     window->visible = window->focused = g_glfw.nextVisible;
+    g_glfw.showNativeWindow(window->native, window->visible);
     window->openGl = g_glfw.nextOpenGl;
     window->monitor = monitor;
     return window;
@@ -29,7 +30,12 @@ EXPORT GLFWwindow* glfwCreateWindow(int width, int height, const char*, GLFWmoni
 
 EXPORT void glfwDestroyWindow(GLFWwindow* window) {
     window->alive = false; // The test looks at it later
+    g_glfw.showNativeWindow(window->native, false);
     g_glfw.calls.push_back("destroy");
+}
+EXPORT void glfwShowWindow(GLFWwindow* window) {
+    window->visible = true;
+    g_glfw.showNativeWindow(window->native, true);
 }
 EXPORT void glfwTerminate() { g_glfw.calls.push_back("terminate"); }
 

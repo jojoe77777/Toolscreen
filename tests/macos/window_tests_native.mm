@@ -55,6 +55,15 @@ void* MakeNativeWindow(int width, int height) {
     return (__bridge void*)window;
 }
 
+void ShowNativeWindow(void* window, bool show) {
+    NSWindow* const native = (__bridge NSWindow*)window;
+    if (show) {
+        [native orderFrontRegardless];
+    } else {
+        [native orderOut:nil];
+    }
+}
+
 static void RunMainLoopUntil(const std::function<bool()>& done, double seconds) {
     NSDate* const end = [NSDate dateWithTimeIntervalSinceNow:seconds];
     while (!done() && end.timeIntervalSinceNow > 0) {

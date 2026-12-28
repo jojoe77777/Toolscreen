@@ -253,7 +253,12 @@ struct GlfwGame {
     glfw::SwapBuffersFn swap = Glfw<glfw::SwapBuffersFn>("glfwSwapBuffers");
     void (*resizeByPlayer)(GLFWwindow*, int, int) = Glfw<void (*)(GLFWwindow*, int, int)>("FakeGlfwResize");
 
-    GlfwGame() { fake->makeNativeWindow = MakeNativeWindow; }
+    void (*show)(GLFWwindow*) = Glfw<void (*)(GLFWwindow*)>("glfwShowWindow");
+
+    GlfwGame() {
+        fake->makeNativeWindow = MakeNativeWindow;
+        fake->showNativeWindow = ShowNativeWindow;
+    }
 
     static void OnWindowSize(GLFWwindow*, int width, int height) { Event("window " + Size(width, height)); }
     static void OnFramebufferSize(GLFWwindow*, int width, int height) { Event("framebuffer " + Size(width, height)); }
@@ -344,7 +349,7 @@ void CallbacksBeforeTheFirstPump() {
     Check(!g_gameWindowHooksReady && g_heldConfigRetries == 1, "a hidden window does not start Toolscreen");
     Check(!platform::GetGameWindow(), "no game window before the first frame");
 
-    window->visible = true;
+    game.show(window);
     game.poll();
     Check(g_gameWindowHooksReady, "a visible window does");
     CheckEvents({ "config" }, "the config is loaded once before that");
@@ -410,7 +415,7 @@ void RequestBeforeReadyIsKept() {
     Check(platform::RequestGameResize(window->native, 700, 400, "test"), "and a second one");
     game.poll();
     CheckEvents({}, "it waits for the hooks");
-    window->visible = true;
+    game.show(window);
     game.poll();
     CheckEvents({ "config", "framebuffer 700x400", "window 350x200" }, "then the last one arrives");
 }

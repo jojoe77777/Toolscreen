@@ -36,6 +36,7 @@ struct SDL_Window : FakeWindow {
 
 struct FakeGlfw {
     void* (*makeNativeWindow)(int width, int height) = nullptr;
+    void (*showNativeWindow)(void* window, bool show) = nullptr; // GLFW has no flag of its own, it asks the NSWindow
     int density = 2;
     bool nextVisible = true;  // What the hints say
     bool nextOpenGl = true;

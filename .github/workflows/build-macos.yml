@@ -87,6 +87,10 @@ jobs:
         shell: bash
         run: ctest --preset macos-release
 
+      - name: List the skipped tests
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: python3 scripts/ci_report_failures.py --skipped out/build-macos
+
       - name: Run the tests as x86_64
         id: tests_x64
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
