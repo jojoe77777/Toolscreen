@@ -126,10 +126,16 @@ jobs:
         run: ctest --preset ${{ matrix.build_preset }} --exclude-regex "^toolscreen_integration_"
 
       - name: Run GUI integration tests in parallel
+        id: gui_tests
         if: ${{ matrix.run_tests }}
         shell: pwsh
         run: |
-          & "$env:GITHUB_WORKSPACE\$env:TOOLSCREEN_ARTIFACT_DIR\toolscreen_gui_integration_tests.exe" --run-groups-parallel
+          & "$env:GITHUB_WORKSPACE\$env:TOOLSCREEN_ARTIFACT_DIR\toolscreen_gui_integration_tests.exe" --run-groups-parallel 2>&1 | Tee-Object -FilePath gui-tests.log
+          exit $LASTEXITCODE
+
+      - name: Show what failed (GUI integration tests)
+        if: ${{ !cancelled() && steps.gui_tests.outcome == 'failure' }}
+        run: python scripts/ci_report_failures.py gui-tests.log
 
       - name: Stage DLLs and PDBs
         shell: pwsh

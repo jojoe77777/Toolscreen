@@ -1,0 +1,58 @@
+#!/usr/bin/env python3
+"""Shows why a GitHub Actions run failed on the page of the run, which needs no login and no log download.
+
+ci_report_failures.py <log or CTest build folder>...
+A log is reported from its first error on. A build folder is reported with the output of each failed test.
+"""
+import re
+import sys
+from pathlib import Path
+
+LIMIT = 3900  # the runner cuts a message at 4096 characters
+MAX_ANNOTATIONS = 10  # GitHub drops more errors than this in one step
+ERROR = re.compile(r"\berror\b|^FAIL|Undefined symbols|duplicate symbol|\*\*\*", re.IGNORECASE)
+
+
+def chunks(title, text, count):
+    text = re.sub(r"\x1b\[[0-9;]*m", "", text).strip()
+    for index in range(0, min(len(text), LIMIT * count), LIMIT):
+        yield title, text[index:index + LIMIT]
+
+
+def from_log(path):
+    data = path.read_bytes()
+    lines = data.decode("utf-16" if data[:2] == b"\xff\xfe" else "utf-8", errors="replace").splitlines()
+    first = next((number for number, line in enumerate(lines) if ERROR.search(line)), max(0, len(lines) - 60))
+    yield from chunks(path.name, "\n".join(lines[max(0, first - 12):]), 3)
+
+
+def from_ctest(folder):
+    log = folder / "Testing" / "Temporary" / "LastTest.log"
+    if not log.is_file():
+        return
+    parts = re.split(r"(?m)^-{58}$\n\n(?=\d+/\d+ Testing: )", log.read_text(errors="replace"))
+    failed = [part for part in parts if re.search(r"(?m)^Test (Failed|Timeout)|\*\*\*", part)]
+    if len(failed) > 6:
+        names = [match.group(1) for part in failed if (match := re.search(r"Testing: (\S+)", part))]
+        yield from chunks("Failed tests", "\n".join(names), 1)
+    share = max(400, LIMIT * 5 // max(1, len(failed)))
+    text = ""
+    for part in failed:
+        text += (part if len(part) <= share else part[:share // 2] + "\n[...]\n" + part[-share // 2:]) + "\n"
+    yield from chunks("Test output", text, 6)
+
+
+def main():
+    shown = 0
+    for argument in sys.argv[1:]:
+        path = Path(argument)
+        source = from_ctest(path) if path.is_dir() else from_log(path) if path.is_file() else ()
+        for title, text in source:
+            if shown == MAX_ANNOTATIONS:
+                return
+            shown += 1
+            text = text.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+            sys.stdout.buffer.write(f"::error title={title}::{text}\n".encode())
+
+
+main()

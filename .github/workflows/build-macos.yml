@@ -73,27 +73,56 @@ jobs:
         shell: bash
         run: arch -x86_64 /usr/bin/true 2>/dev/null || sudo softwareupdate --install-rosetta --agree-to-license
 
-      - name: Build, test and package
+      # Tests, x86_64 tests and the package run even when an earlier one fails, so that one run shows every problem.
+      - name: Build
+        id: build
         shell: bash
-        run: bash ./build-macos.sh release --test --package
+        run: |
+          set -o pipefail
+          mkdir -p out/ci
+          bash ./build-macos.sh release 2>&1 | tee out/ci/build.log
+
+      - name: Run the tests
+        id: tests
+        shell: bash
+        run: ctest --preset macos-release
 
       - name: Run the tests as x86_64
+        id: tests_x64
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         shell: bash
         run: |
-          set -euo pipefail
+          set +e
           for tests in out/build-macos/bin/Release/toolscreen_*_tests; do
-            arch -x86_64 "$tests" --list | while IFS= read -r test_case; do
+            for test_case in $(arch -x86_64 "$tests" --list); do
               echo "$(basename "$tests") $test_case"
+              arch -x86_64 "$tests" --run "$test_case" < /dev/null
+              result=$?
               # 77 is a skipped test: no GPU
-              arch -x86_64 "$tests" --run "$test_case" < /dev/null || [[ $? == 77 ]]
+              if [[ $result != 0 && $result != 77 ]]; then
+                echo "error: $(basename "$tests") $test_case ended with $result"
+              fi
             done
-          done
+          done 2>&1 | tee out/ci/tests-x86_64.log
+          ! grep -q '^error: ' out/ci/tests-x86_64.log
+
+      - name: Package
+        id: package
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        shell: bash
+        run: |
+          set -o pipefail
+          bash ./build-macos.sh release --package 2>&1 | tee out/ci/package.log
 
       - name: Load Toolscreen into Java
+        id: java
+        if: ${{ !cancelled() && steps.package.outcome == 'success' }}
         shell: bash
         run: |
+          set -o pipefail
           bash scripts/macos/check_package.sh out/package-macos/Toolscreen-*-macos \
-            "${{ steps.java_arm64.outputs.path }}" "${{ steps.java_arm64_new.outputs.path }}" "${{ steps.java_x64.outputs.path }}"
+            "${{ steps.java_arm64.outputs.path }}" "${{ steps.java_arm64_new.outputs.path }}" "${{ steps.java_x64.outputs.path }}" \
+            2>&1 | tee out/ci/java.log
 
       - name: Prepare the upload
         shell: bash
@@ -112,3 +141,23 @@ jobs:
           if-no-files-found: error
           retention-days: 7
           path: out/upload/
+
+      - name: Show what failed (build)
+        if: ${{ !cancelled() && steps.build.outcome == 'failure' }}
+        run: python3 scripts/ci_report_failures.py out/ci/build.log
+
+      - name: Show what failed (tests)
+        if: ${{ !cancelled() && steps.tests.outcome == 'failure' }}
+        run: python3 scripts/ci_report_failures.py out/build-macos
+
+      - name: Show what failed (x86_64 tests)
+        if: ${{ !cancelled() && steps.tests_x64.outcome == 'failure' }}
+        run: python3 scripts/ci_report_failures.py out/ci/tests-x86_64.log
+
+      - name: Show what failed (package)
+        if: ${{ !cancelled() && steps.package.outcome == 'failure' }}
+        run: python3 scripts/ci_report_failures.py out/ci/package.log
+
+      - name: Show what failed (Java)
+        if: ${{ !cancelled() && steps.java.outcome == 'failure' }}
+        run: python3 scripts/ci_report_failures.py out/ci/java.log
