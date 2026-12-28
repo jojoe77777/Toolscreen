@@ -29,6 +29,11 @@ def from_log(path):
     if failures:
         wanted = sorted({near for number in failures for near in range(max(0, number - 4), min(len(lines), number + 3))})
         yield from chunks(path.name, "\n".join(lines[number] for number in wanted if lines[number].strip()), 5)
+        # A group of the GUI tests that crashed has no such line, so show how each failed group ended.
+        for name in re.findall(r"[\w-]+", "".join(re.findall(r"groups failed: (.*)", "\n".join(lines)))):
+            end = next((number for number, line in enumerate(lines) if f"END GROUP {name} " in line), None)
+            if end is not None:
+                yield from chunks(f"End of group {name}", "\n".join([line for line in lines[:end + 1] if line.strip()][-25:]), 1)
         return
     first = next((number for number, line in enumerate(lines) if ERROR.search(line)), max(0, len(lines) - 60))
     yield from chunks(path.name, "\n".join(lines[max(0, first - 12):]), 3)
@@ -51,9 +56,9 @@ def from_ctest(folder):
 
 
 def show_skipped(folder):
-    log = (folder / "Testing" / "Temporary" / "LastTest.log").read_text(errors="replace")
-    parts = re.split(r"(?m)^(?=\d+/\d+ Testing: )", log)
-    names = [re.search(r"Testing: (\S+)", part).group(1) for part in parts if re.search(r"(?m)^Test Skipped", part)]
+    # LastTest.log calls a skipped test passed. This file exists only when there are skipped or disabled tests.
+    log = folder / "Testing" / "Temporary" / "LastTestsDisabled.log"
+    names = [line.split(":", 1)[-1] for line in log.read_text().split()] if log.is_file() else []
     print(f"::notice title=Skipped tests ({len(names)})::" + ("%0A".join(names) or "none"))
 
 

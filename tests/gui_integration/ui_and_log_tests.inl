@@ -2932,14 +2932,24 @@ void RunLogHeldLatestLogStaysTest(TestRunMode runMode = TestRunMode::Automated) 
     uint64_t ticks = 0;
     Expect(!platform::GetSettledFileWriteTicks((logsDirectory / "latest.log").wstring(), ticks), "A file that is being written is not settled.");
 
-    // Several tries, since a busy disk can slow one down. Waiting for the file would slow down all of them.
-    auto fastest = std::chrono::steady_clock::duration::max();
-    for (int i = 0; i < 5; ++i) {
-        const auto start = std::chrono::steady_clock::now();
-        ScopedLogSessionClaim claim(logsDirectory);
-        fastest = (std::min)(fastest, std::chrono::steady_clock::now() - start);
-    }
-    Expect(fastest < std::chrono::milliseconds(100), "A log that another program holds must not hold up the start of the game.");
+    // Waiting for the held file would take 300 ms or more on top of the same work without one, which is slow by itself on a
+    // busy disk.
+    const std::filesystem::path freeDirectory = root / "free_logs";
+    const auto fastestClaim = [](const std::filesystem::path& directory) {
+        auto fastest = std::chrono::steady_clock::duration::max();
+        for (int i = 0; i < 5; ++i) {
+            const auto start = std::chrono::steady_clock::now();
+            ScopedLogSessionClaim claim(directory);
+            fastest = (std::min)(fastest, std::chrono::steady_clock::now() - start);
+        }
+        return fastest;
+    };
+    const auto withoutOtherGame = fastestClaim(freeDirectory);
+    const auto withOtherGame = fastestClaim(logsDirectory);
+    const auto toMs = [](auto duration) { return std::to_string(std::chrono::duration_cast<std::chrono::milliseconds>(duration).count()); };
+    Expect(withOtherGame < withoutOtherGame + std::chrono::milliseconds(200),
+           "A log that another program holds must not hold up the start of the game: " + toMs(withOtherGame) + " ms, and " +
+               toMs(withoutOtherGame) + " ms without it.");
 
     ProcessQueuedArchivedLogCompressions();
     const std::vector<std::string> fileNames = ListDirectoryFileNamesSorted(logsDirectory);
