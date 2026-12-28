@@ -14,10 +14,11 @@
 #include <unordered_map>
 #include <string>
 #include <vector>
-#include <windows.h>
 
 #include "gui/gui.h"
 #include "mirror_thread.h"
+#include "platform/gl_platform.h"
+#include "platform/platform_types.h"
 
 #ifdef _DEBUG
 #define GL_CALL(call)                                                                                                                      \
@@ -178,7 +179,7 @@ extern std::atomic<bool> g_showTextureGrid;
 extern std::atomic<int> g_textureGridModeWidth;
 extern std::atomic<int> g_textureGridModeHeight;
 
-// Used by dllmain.cpp to pass the snapshot texture to OBS capture.
+// Used by RenderSameThreadObsFrame and RenderModeInternal to pass the snapshot texture to the overlays.
 GLuint GetEyeZoomSnapshotTexture();
 int GetEyeZoomSnapshotWidth();
 int GetEyeZoomSnapshotHeight();
@@ -329,18 +330,18 @@ void SetOverlayTextFontSize(int sizePixels);
 bool GetImageSourceDimensions(const std::string& name, int& outW, int& outH);
 void SetImageKeepAspectRatioForTests(bool keep);
 // The mouse edits of the visual editor. Corners are 0 top left, 1 top right, 2 bottom left and 3 bottom right.
-void PinOverlayCorner(const std::string& relativeTo, const RECT& rect, int draggedCorner, POINT anchor, int& x, int& y);
+void PinOverlayCorner(const std::string& relativeTo, const ScreenRect& rect, int draggedCorner, ScreenPoint anchor, int& x, int& y);
 ResolvedCrop DragCropCorner(ResolvedCrop crop, int corner, int deltaX, int deltaY, bool cropToWidth, bool cropToHeight, int sourceW,
                             int sourceH);
 float ResizeRelativeImageScale(float initialScale, float ratio);
 bool RestoreImageAspectRatio(ImageConfig& image, int croppedW, int croppedH);
 // Where the info panel of a selected overlay goes, away from the overlay's resize handles.
-POINT GetSelectionPanelPosition(const RECT& overlay, int panelW, int panelH, int screenW, int screenH);
+ScreenPoint GetSelectionPanelPosition(const ScreenRect& overlay, int panelW, int panelH, int screenW, int screenH);
 // Where the active renderer draws an image or browser overlay whose source is sourceW x sourceH before cropping.
-RECT GetImageScreenRect(const ImageConfig& image, const ModeConfig& mode, const GameViewportGeometry& geo, int sourceW, int sourceH,
-                        int fullW, int fullH);
-RECT GetBrowserOverlayScreenRect(const BrowserOverlayConfig& overlay, const ModeConfig& mode, const GameViewportGeometry& geo,
-                                 int sourceW, int sourceH, int fullW, int fullH);
+ScreenRect GetImageScreenRect(const ImageConfig& image, const ModeConfig& mode, const GameViewportGeometry& geo, int sourceW, int sourceH,
+                              int fullW, int fullH);
+ScreenRect GetBrowserOverlayScreenRect(const BrowserOverlayConfig& overlay, const ModeConfig& mode, const GameViewportGeometry& geo,
+                                       int sourceW, int sourceH, int fullW, int fullH);
 void PublishNativeImageSourceDimensions(
     const std::string& name, int width, int height);
 void PublishNativeMirrorGeometry(
@@ -355,9 +356,6 @@ void ResizeCaptureZone(MirrorCaptureConfig& zone, int& width, int& height, int c
 
 void SaveGLState(GLState* s);
 void RestoreGLState(const GLState& s);
-
-typedef void(WINAPI* GLVIEWPORTPROC)(GLint x, GLint y, GLsizei width, GLsizei height);
-extern GLVIEWPORTPROC oglViewport;
 
 struct ModeConfig;
 

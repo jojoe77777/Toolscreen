@@ -1,7 +1,9 @@
 #include "font_assets.h"
 
 #include "common/utils.h"
-#include "platform/resource.h"
+#include "platform/file_system.h"
+#include "platform/log_names.h"
+#include "platform/resources.h"
 
 #include <algorithm>
 #include <cctype>
@@ -383,16 +385,6 @@ std::string NormalizePathForComparison(const std::string& path) {
     return normalized;
 }
 
-std::wstring GetWindowsFontsDirectory() {
-    wchar_t windowsDirectory[MAX_PATH] = {};
-    const UINT length = GetWindowsDirectoryW(windowsDirectory, MAX_PATH);
-    if (length == 0 || length >= MAX_PATH) {
-        return L"C:\\Windows\\Fonts";
-    }
-
-    return (std::filesystem::path(windowsDirectory) / "Fonts").wstring();
-}
-
 bool HasTtfExtension(const std::filesystem::path& path) {
     return EqualsIgnoreCase(WideToUtf8(path.extension().wstring()), ".ttf");
 }
@@ -420,27 +412,32 @@ std::string ToLowerAscii(std::string value) {
 }
 
 void PopulateSystemFontAssets() {
-    const std::filesystem::path fontsDirectory(GetWindowsFontsDirectory());
-    std::error_code iteratorError;
     std::vector<SystemFontAsset> assets;
+    std::string directoryNames;
 
-    for (std::filesystem::directory_iterator it(fontsDirectory, iteratorError), end; !iteratorError && it != end; it.increment(iteratorError)) {
-        const std::filesystem::directory_entry& entry = *it;
-        std::error_code statusError;
-        if (!entry.is_regular_file(statusError) || statusError) {
-            continue;
+    for (const std::wstring& directory : platform::GetSystemFontDirectories()) {
+        const std::filesystem::path fontsDirectory(directory);
+        std::error_code iteratorError;
+
+        for (std::filesystem::directory_iterator it(fontsDirectory, iteratorError), end; !iteratorError && it != end; it.increment(iteratorError)) {
+            const std::filesystem::directory_entry& entry = *it;
+            std::error_code statusError;
+            if (!entry.is_regular_file(statusError) || statusError) {
+                continue;
+            }
+
+            if (!HasTtfExtension(entry.path())) {
+                continue;
+            }
+
+            assets.push_back({ BuildSystemFontDisplayName(entry.path()), WideToUtf8(entry.path().wstring()) });
         }
 
-        if (!HasTtfExtension(entry.path())) {
-            continue;
+        if (iteratorError) {
+            Log(std::string("WARNING: Failed to enumerate ") + platform::GetLogNames().fonts + " fonts from " + WideToUtf8(fontsDirectory.wstring()) + ": error " +
+                std::to_string(iteratorError.value()) + " (" + platform::GetSystemErrorText(iteratorError.value()) + ")");
         }
-
-        assets.push_back({ BuildSystemFontDisplayName(entry.path()), WideToUtf8(entry.path().wstring()) });
-    }
-
-    if (iteratorError) {
-        Log("WARNING: Failed to enumerate Windows fonts from " + WideToUtf8(fontsDirectory.wstring()) + ": error " +
-            std::to_string(iteratorError.value()) + " (" + WindowsErrorText(iteratorError.value()) + ")");
+        directoryNames += (directoryNames.empty() ? "" : ", ") + WideToUtf8(fontsDirectory.wstring());
     }
 
     std::sort(assets.begin(), assets.end(), [](const SystemFontAsset& left, const SystemFontAsset& right) {
@@ -459,7 +456,7 @@ void PopulateSystemFontAssets() {
                  assets.end());
 
     s_systemFontAssets = std::move(assets);
-    Log("Loaded " + std::to_string(s_systemFontAssets.size()) + " system .ttf fonts from " + WideToUtf8(fontsDirectory.wstring()) + ".");
+    Log("Loaded " + std::to_string(s_systemFontAssets.size()) + " system .ttf fonts from " + directoryNames + ".");
 }
 
 void EnsureSystemFontAssetsLoaded() {
@@ -528,12 +525,7 @@ bool NeedsBundledFont(const std::filesystem::path& path, const void* fontData, s
            std::equal(bytes.begin(), bytes.end(), static_cast<const uint8_t*>(fontData));
 }
 
-bool WriteEmbeddedResourceToFile(WORD resourceId, const std::filesystem::path& destination, const void* moduleAnchor,
-                                 bool overwriteExisting) {
-    if (moduleAnchor == nullptr) {
-        return false;
-    }
-
+bool WriteEmbeddedResourceToFile(int resourceId, const std::filesystem::path& destination, bool overwriteExisting) {
     std::error_code directoryError;
     std::filesystem::create_directories(destination.parent_path(), directoryError);
     if (directoryError) {
@@ -541,53 +533,29 @@ bool WriteEmbeddedResourceToFile(WORD resourceId, const std::filesystem::path& d
         return false;
     }
 
-    HMODULE moduleHandle = nullptr;
-    const BOOL gotModule = GetModuleHandleExW(
-        GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-        reinterpret_cast<LPCWSTR>(moduleAnchor), &moduleHandle);
-    if (gotModule != TRUE || moduleHandle == nullptr) {
-        Log("WARNING: Failed to resolve module handle while staging bundled font resource " + std::to_string(resourceId) + ".");
-        return false;
-    }
-
-    HRSRC resourceHandle = FindResourceW(moduleHandle, MAKEINTRESOURCEW(resourceId), RT_RCDATA);
-    if (resourceHandle == nullptr) {
+    const std::span<const unsigned char> resource = platform::GetEmbeddedResource(resourceId);
+    if (resource.empty()) {
         Log("WARNING: Failed to find bundled font resource " + std::to_string(resourceId) + ".");
         return false;
     }
 
-    HGLOBAL resourceDataHandle = LoadResource(moduleHandle, resourceHandle);
-    if (resourceDataHandle == nullptr) {
-        Log("WARNING: Failed to load bundled font resource " + std::to_string(resourceId) + ".");
-        return false;
-    }
-
-    const DWORD resourceSize = SizeofResource(moduleHandle, resourceHandle);
-    const void* resourceData = LockResource(resourceDataHandle);
-    if (resourceData == nullptr || resourceSize == 0) {
-        Log("WARNING: Bundled font resource was empty: " + std::to_string(resourceId) + ".");
-        return false;
-    }
-
-    if (!overwriteExisting && !NeedsBundledFont(destination, resourceData, resourceSize)) {
+    if (!overwriteExisting && !NeedsBundledFont(destination, resource.data(), resource.size())) {
         return true;
     }
 
     // Written under another name first, so an interrupted write cannot leave half a font behind.
     const std::filesystem::path temporaryPath = destination.wstring() + L".tmp";
-    HANDLE fileHandle = CreateFileW(temporaryPath.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (fileHandle == INVALID_HANDLE_VALUE) {
+    const platform::FileWriteResult written =
+        platform::OverwriteFile(temporaryPath.wstring(), std::string(resource.begin(), resource.end()));
+    if (written == platform::FileWriteResult::NotOpened) {
         Log("WARNING: Failed to open bundled font path for writing: " + WideToUtf8(temporaryPath.wstring()) +
-            " (error " + std::to_string(GetLastError()) + ").");
+            " (error " + std::to_string(platform::GetLastFileError()) + ").");
         return false;
     }
 
-    DWORD written = 0;
-    const BOOL wroteFile = WriteFile(fileHandle, resourceData, resourceSize, &written, nullptr);
-    CloseHandle(fileHandle);
-    if (wroteFile != TRUE || written != resourceSize ||
-        !MoveFileExW(temporaryPath.c_str(), destination.c_str(), MOVEFILE_REPLACE_EXISTING)) {
-        DeleteFileW(temporaryPath.c_str());
+    if (written != platform::FileWriteResult::Ok ||
+        !platform::TryMovePath(temporaryPath.wstring(), destination.wstring(), true)) {
+        platform::RemoveFile(temporaryPath.wstring());
         Log("WARNING: Failed to stage bundled font resource to: " + WideToUtf8(destination.wstring()));
         return false;
     }
@@ -668,17 +636,16 @@ bool NormalizeBundledFontPathInPlace(std::string& path, const std::wstring& tool
     return true;
 }
 
-bool ExtractBundledFontAsset(const BundledFontAsset& asset, const std::filesystem::path& rootPath, const void* moduleAnchor,
-                             bool overwriteExisting) {
+bool ExtractBundledFontAsset(const BundledFontAsset& asset, const std::filesystem::path& rootPath, bool overwriteExisting) {
     if (rootPath.empty()) {
         return false;
     }
 
-    return WriteEmbeddedResourceToFile(asset.resourceId, rootPath / Utf8Path(asset.relativePath), moduleAnchor, overwriteExisting);
+    return WriteEmbeddedResourceToFile(asset.resourceId, rootPath / Utf8Path(asset.relativePath), overwriteExisting);
 }
 
-void ExtractBundledFontAssets(const std::filesystem::path& rootPath, const void* moduleAnchor, bool overwriteExisting) {
+void ExtractBundledFontAssets(const std::filesystem::path& rootPath, bool overwriteExisting) {
     for (const BundledFontAsset& asset : GetBundledFontAssets()) {
-        ExtractBundledFontAsset(asset, rootPath, moduleAnchor, overwriteExisting);
+        ExtractBundledFontAsset(asset, rootPath, overwriteExisting);
     }
 }

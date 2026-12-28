@@ -6,12 +6,12 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.general"))) {
 
     ImGui::SeparatorText(trc("label.window"));
     {
-        HWND hwnd = g_minecraftHwnd.load(std::memory_order_relaxed);
-        const bool canToggleBorderless = (hwnd != NULL && IsWindow(hwnd));
+        const platform::WindowHandle window = platform::GetGameWindow();
+        const bool canToggleBorderless = platform::IsWindowUsable(window);
 
         if (!canToggleBorderless) { ImGui::BeginDisabled(); }
         if (ImGui::Button(trc("general.go_borderless"), ImVec2(150, 0))) {
-            ToggleBorderlessWindowedFullscreen(hwnd);
+            platform::ToggleBorderless(window);
         }
         if (!canToggleBorderless) { ImGui::EndDisabled(); }
 
@@ -40,7 +40,7 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.general"))) {
             }
         }
         HotkeyConfig newHotkey;
-        newHotkey.keys = std::vector<DWORD>();
+        newHotkey.keys = std::vector<KeyCode>();
         newHotkey.mainMode = "Fullscreen";
         newHotkey.secondaryMode = targetModeId;
         newHotkey.debounce = 100;
@@ -189,8 +189,8 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.general"))) {
         // Preemptive copies the EyeZoom size, so an EyeZoom edit resizes it too.
         const bool editedModeActive = EqualsIgnoreCase(g_currentModeId, editedModeId) ||
                                       (EqualsIgnoreCase(editedModeId, "EyeZoom") && EqualsIgnoreCase(g_currentModeId, "Preemptive"));
-        HWND hwnd = g_minecraftHwnd.load();
-        if (editedModeActive && hwnd) { PublishConfigAndResizeActiveMode(hwnd, resizeSource); }
+        const platform::WindowHandle window = platform::GetGameWindow();
+        if (editedModeActive && window) { PublishConfigAndResizeActiveMode(window, resizeSource); }
     };
 
     auto RenderModeTableRow = [&](const std::string& modeId, const char* label, const char* hotkeyLabel, int defaultWidth,
@@ -456,9 +456,9 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.general"))) {
         };
 
         auto CreateNinjabrainBotImage = [&]() {
-            WCHAR tempPath[MAX_PATH];
-            if (GetTempPathW(MAX_PATH, tempPath) > 0) {
-                std::wstring nbImagePath = std::wstring(tempPath) + L"nb-overlay.png";
+            const std::wstring tempPath = platform::GetTempDirectory();
+            if (!tempPath.empty()) {
+                std::wstring nbImagePath = tempPath + L"nb-overlay.png";
                 ImageConfig ninjabrainBot;
                 ninjabrainBot.name = "Ninjabrain Bot";
                 ninjabrainBot.path = WideToUtf8(nbImagePath);

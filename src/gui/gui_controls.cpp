@@ -329,110 +329,103 @@ static std::string& ToUpper(std::string& s) {
     return s;
 }
 
-std::string GetKeyNameUtf8(LONG keyLParam, bool upperCase) {
-    wchar_t keyName[128] = {};
-    const int length = GetKeyNameTextW(keyLParam, keyName, static_cast<int>(std::size(keyName)));
-    if (length <= 0) return std::string();
-    if (upperCase) { CharUpperBuffW(keyName, static_cast<DWORD>(length)); }
-    return WideToUtf8(std::wstring(keyName, static_cast<size_t>(length)));
-}
-
-std::string VkToString(DWORD vk) {
+std::string VkToString(KeyCode vk) {
     if (vk == 0) return "[None]";
+    if (const char* name = platform::GetKeyNameOverride(vk)) { return name; }
 
-    static std::map<DWORD, std::string> specialKeys = { { VK_LBUTTON, "MOUSE1" },
-                                                        { VK_RBUTTON, "MOUSE2" },
-                                                        { VK_MBUTTON, "MOUSE3" },
-                                                        { VK_XBUTTON1, "MOUSE4" },
-                                                        { VK_XBUTTON2, "MOUSE5" },
-                                                        { VK_TOOLSCREEN_SCROLL_UP, "SCROLL UP" },
-                                                        { VK_TOOLSCREEN_SCROLL_DOWN, "SCROLL DOWN" },
-                                                        { VK_SHIFT, "SHIFT" },
-                                                        { VK_LSHIFT, "LSHIFT" },
-                                                        { VK_RSHIFT, "RSHIFT" },
-                                                        { VK_CONTROL, "CTRL" },
-                                                        { VK_LCONTROL, "LCTRL" },
-                                                        { VK_RCONTROL, "RCTRL" },
-                                                        { VK_MENU, "ALT" },
-                                                        { VK_LMENU, "LALT" },
-                                                        { VK_RMENU, "RALT" },
-                                                        { VK_LWIN, "LWIN" },
-                                                        { VK_RWIN, "RWIN" },
-                                                        { VK_F1, "F1" },
-                                                        { VK_F2, "F2" },
-                                                        { VK_F3, "F3" },
-                                                        { VK_F4, "F4" },
-                                                        { VK_F5, "F5" },
-                                                        { VK_F6, "F6" },
-                                                        { VK_F7, "F7" },
-                                                        { VK_F8, "F8" },
-                                                        { VK_F9, "F9" },
-                                                        { VK_F10, "F10" },
-                                                        { VK_F11, "F11" },
-                                                        { VK_F12, "F12" },
-                                                        { VK_F13, "F13" },
-                                                        { VK_F14, "F14" },
-                                                        { VK_F15, "F15" },
-                                                        { VK_F16, "F16" },
-                                                        { VK_F17, "F17" },
-                                                        { VK_F18, "F18" },
-                                                        { VK_F19, "F19" },
-                                                        { VK_F20, "F20" },
-                                                        { VK_F21, "F21" },
-                                                        { VK_F22, "F22" },
-                                                        { VK_F23, "F23" },
-                                                        { VK_F24, "F24" },
-                                                        { VK_BACK, "BACKSPACE" },
-                                                        { VK_TAB, "TAB" },
-                                                        { VK_RETURN, "ENTER" },
-                                                        { VK_CAPITAL, "CAPS LOCK" },
-                                                        { VK_ESCAPE, "ESC" },
-                                                        { VK_SPACE, "SPACE" },
-                                                        { VK_PRIOR, "PAGE UP" },
-                                                        { VK_NEXT, "PAGE DOWN" },
-                                                        { VK_END, "END" },
-                                                        { VK_HOME, "HOME" },
-                                                        { VK_LEFT, "LEFT" },
-                                                        { VK_UP, "UP" },
-                                                        { VK_RIGHT, "RIGHT" },
-                                                        { VK_DOWN, "DOWN" },
-                                                        { VK_INSERT, "INSERT" },
-                                                        { VK_DELETE, "DELETE" },
-                                                        { VK_NUMLOCK, "NUM LOCK" },
-                                                        { VK_PAUSE, "PAUSE" },
-                                                        { VK_SNAPSHOT, "PRINT SCREEN" },
-                                                        { VK_NUMPAD0, "NUM 0" },
-                                                        { VK_NUMPAD1, "NUM 1" },
-                                                        { VK_NUMPAD2, "NUM 2" },
-                                                        { VK_NUMPAD3, "NUM 3" },
-                                                        { VK_NUMPAD4, "NUM 4" },
-                                                        { VK_NUMPAD5, "NUM 5" },
-                                                        { VK_NUMPAD6, "NUM 6" },
-                                                        { VK_NUMPAD7, "NUM 7" },
-                                                        { VK_NUMPAD8, "NUM 8" },
-                                                        { VK_NUMPAD9, "NUM 9" },
-                                                        { VK_MULTIPLY, "NUM *" },
-                                                        { VK_ADD, "NUM +" },
-                                                        { VK_SEPARATOR, "NUM SEP" },
-                                                        { VK_SUBTRACT, "NUM -" },
-                                                        { VK_DECIMAL, "NUM ." },
-                                                        { VK_DIVIDE, "NUM /" },
-                                                        { VK_OEM_1, ";" },
-                                                        { VK_OEM_PLUS, "=" },
-                                                        { VK_OEM_COMMA, "," },
-                                                        { VK_OEM_MINUS, "-" },
-                                                        { VK_OEM_PERIOD, "." },
-                                                        { VK_OEM_2, "/" },
-                                                        { VK_OEM_3, "`" },
-                                                        { VK_OEM_4, "[" },
-                                                        { VK_OEM_5, "\\" },
-                                                        { VK_OEM_6, "]" },
-                                                        { VK_OEM_7, "'" } };
+    static std::map<KeyCode, std::string> specialKeys = { { Key::MouseLeft, "MOUSE1" },
+                                                        { Key::MouseRight, "MOUSE2" },
+                                                        { Key::MouseMiddle, "MOUSE3" },
+                                                        { Key::MouseX1, "MOUSE4" },
+                                                        { Key::MouseX2, "MOUSE5" },
+                                                        { Key::ScrollUp, "SCROLL UP" },
+                                                        { Key::ScrollDown, "SCROLL DOWN" },
+                                                        { Key::Shift, "SHIFT" },
+                                                        { Key::LeftShift, "LSHIFT" },
+                                                        { Key::RightShift, "RSHIFT" },
+                                                        { Key::Control, "CTRL" },
+                                                        { Key::LeftControl, "LCTRL" },
+                                                        { Key::RightControl, "RCTRL" },
+                                                        { Key::Alt, "ALT" },
+                                                        { Key::LeftAlt, "LALT" },
+                                                        { Key::RightAlt, "RALT" },
+                                                        { Key::LeftSuper, "LWIN" },
+                                                        { Key::RightSuper, "RWIN" },
+                                                        { Key::F1, "F1" },
+                                                        { Key::F2, "F2" },
+                                                        { Key::F3, "F3" },
+                                                        { Key::F4, "F4" },
+                                                        { Key::F5, "F5" },
+                                                        { Key::F6, "F6" },
+                                                        { Key::F7, "F7" },
+                                                        { Key::F8, "F8" },
+                                                        { Key::F9, "F9" },
+                                                        { Key::F10, "F10" },
+                                                        { Key::F11, "F11" },
+                                                        { Key::F12, "F12" },
+                                                        { Key::F13, "F13" },
+                                                        { Key::F14, "F14" },
+                                                        { Key::F15, "F15" },
+                                                        { Key::F16, "F16" },
+                                                        { Key::F17, "F17" },
+                                                        { Key::F18, "F18" },
+                                                        { Key::F19, "F19" },
+                                                        { Key::F20, "F20" },
+                                                        { Key::F21, "F21" },
+                                                        { Key::F22, "F22" },
+                                                        { Key::F23, "F23" },
+                                                        { Key::F24, "F24" },
+                                                        { Key::Backspace, "BACKSPACE" },
+                                                        { Key::Tab, "TAB" },
+                                                        { Key::Enter, "ENTER" },
+                                                        { Key::CapsLock, "CAPS LOCK" },
+                                                        { Key::Escape, "ESC" },
+                                                        { Key::Space, "SPACE" },
+                                                        { Key::PageUp, "PAGE UP" },
+                                                        { Key::PageDown, "PAGE DOWN" },
+                                                        { Key::End, "END" },
+                                                        { Key::Home, "HOME" },
+                                                        { Key::Left, "LEFT" },
+                                                        { Key::Up, "UP" },
+                                                        { Key::Right, "RIGHT" },
+                                                        { Key::Down, "DOWN" },
+                                                        { Key::Insert, "INSERT" },
+                                                        { Key::Delete, "DELETE" },
+                                                        { Key::NumLock, "NUM LOCK" },
+                                                        { Key::Pause, "PAUSE" },
+                                                        { Key::PrintScreen, "PRINT SCREEN" },
+                                                        { Key::Numpad0, "NUM 0" },
+                                                        { Key::Numpad1, "NUM 1" },
+                                                        { Key::Numpad2, "NUM 2" },
+                                                        { Key::Numpad3, "NUM 3" },
+                                                        { Key::Numpad4, "NUM 4" },
+                                                        { Key::Numpad5, "NUM 5" },
+                                                        { Key::Numpad6, "NUM 6" },
+                                                        { Key::Numpad7, "NUM 7" },
+                                                        { Key::Numpad8, "NUM 8" },
+                                                        { Key::Numpad9, "NUM 9" },
+                                                        { Key::NumpadMultiply, "NUM *" },
+                                                        { Key::NumpadAdd, "NUM +" },
+                                                        { Key::NumpadSeparator, "NUM SEP" },
+                                                        { Key::NumpadSubtract, "NUM -" },
+                                                        { Key::NumpadDecimal, "NUM ." },
+                                                        { Key::NumpadDivide, "NUM /" },
+                                                        { Key::Semicolon, ";" },
+                                                        { Key::Equal, "=" },
+                                                        { Key::Comma, "," },
+                                                        { Key::Minus, "-" },
+                                                        { Key::Period, "." },
+                                                        { Key::Slash, "/" },
+                                                        { Key::Grave, "`" },
+                                                        { Key::LeftBracket, "[" },
+                                                        { Key::Backslash, "\\" },
+                                                        { Key::RightBracket, "]" },
+                                                        { Key::Quote, "'" } };
     if (specialKeys.count(vk)) { return specialKeys.at(vk); }
 
     if ((vk >= 'A' && vk <= 'Z') || (vk >= '0' && vk <= '9')) { return std::string(1, (char)vk); }
 
-    const std::string keyName = GetKeyNameUtf8(static_cast<LONG>(MapVirtualKeyW(vk, MAPVK_VK_TO_VSC) << 16), true);
+    const std::string keyName = platform::GetScanCodeName(platform::KeyToScanCode(vk) & 0xFF, true);
     if (!keyName.empty()) { return keyName; }
 
     std::stringstream ss;
@@ -440,7 +433,7 @@ std::string VkToString(DWORD vk) {
     return ss.str();
 }
 
-DWORD StringToVk(const std::string& keyStr) {
+KeyCode StringToVk(const std::string& keyStr) {
     std::string cleanKey = keyStr;
 
     cleanKey.erase(0, cleanKey.find_first_not_of(" \t\r\n"));
@@ -450,91 +443,91 @@ DWORD StringToVk(const std::string& keyStr) {
 
     if (cleanKey.empty()) return 0;
 
-    static std::map<std::string, DWORD> keyMap = {
-        {"MOUSE1", VK_LBUTTON}, {"LBUTTON", VK_LBUTTON}, {"LEFTMOUSE", VK_LBUTTON},
-        {"MOUSE2", VK_RBUTTON}, {"RBUTTON", VK_RBUTTON}, {"RIGHTMOUSE", VK_RBUTTON},
-        {"MOUSE3", VK_MBUTTON}, {"MBUTTON", VK_MBUTTON}, {"MIDDLEMOUSE", VK_MBUTTON},
-        {"MOUSE4", VK_XBUTTON1}, {"XBUTTON1", VK_XBUTTON1}, {"MOUSE BUTTON 4", VK_XBUTTON1}, {"MOUSEBUTTON4", VK_XBUTTON1},
-        {"MOUSE5", VK_XBUTTON2}, {"XBUTTON2", VK_XBUTTON2}, {"MOUSE BUTTON 5", VK_XBUTTON2}, {"MOUSEBUTTON5", VK_XBUTTON2},
-        {"SCROLL UP", VK_TOOLSCREEN_SCROLL_UP}, {"SCROLLUP", VK_TOOLSCREEN_SCROLL_UP}, {"WHEEL UP", VK_TOOLSCREEN_SCROLL_UP},
-        {"WHEELUP", VK_TOOLSCREEN_SCROLL_UP}, {"MOUSE WHEEL UP", VK_TOOLSCREEN_SCROLL_UP},
-        {"MOUSEWHEELUP", VK_TOOLSCREEN_SCROLL_UP}, {"SCROLL DOWN", VK_TOOLSCREEN_SCROLL_DOWN},
-        {"SCROLLDOWN", VK_TOOLSCREEN_SCROLL_DOWN}, {"WHEEL DOWN", VK_TOOLSCREEN_SCROLL_DOWN},
-        {"WHEELDOWN", VK_TOOLSCREEN_SCROLL_DOWN}, {"MOUSE WHEEL DOWN", VK_TOOLSCREEN_SCROLL_DOWN},
-        {"MOUSEWHEELDOWN", VK_TOOLSCREEN_SCROLL_DOWN},
+    static std::map<std::string, KeyCode> keyMap = {
+        {"MOUSE1", Key::MouseLeft}, {"LBUTTON", Key::MouseLeft}, {"LEFTMOUSE", Key::MouseLeft},
+        {"MOUSE2", Key::MouseRight}, {"RBUTTON", Key::MouseRight}, {"RIGHTMOUSE", Key::MouseRight},
+        {"MOUSE3", Key::MouseMiddle}, {"MBUTTON", Key::MouseMiddle}, {"MIDDLEMOUSE", Key::MouseMiddle},
+        {"MOUSE4", Key::MouseX1}, {"XBUTTON1", Key::MouseX1}, {"MOUSE BUTTON 4", Key::MouseX1}, {"MOUSEBUTTON4", Key::MouseX1},
+        {"MOUSE5", Key::MouseX2}, {"XBUTTON2", Key::MouseX2}, {"MOUSE BUTTON 5", Key::MouseX2}, {"MOUSEBUTTON5", Key::MouseX2},
+        {"SCROLL UP", Key::ScrollUp}, {"SCROLLUP", Key::ScrollUp}, {"WHEEL UP", Key::ScrollUp},
+        {"WHEELUP", Key::ScrollUp}, {"MOUSE WHEEL UP", Key::ScrollUp},
+        {"MOUSEWHEELUP", Key::ScrollUp}, {"SCROLL DOWN", Key::ScrollDown},
+        {"SCROLLDOWN", Key::ScrollDown}, {"WHEEL DOWN", Key::ScrollDown},
+        {"WHEELDOWN", Key::ScrollDown}, {"MOUSE WHEEL DOWN", Key::ScrollDown},
+        {"MOUSEWHEELDOWN", Key::ScrollDown},
 
-        {"SHIFT", VK_SHIFT}, {"LSHIFT", VK_LSHIFT}, {"RSHIFT", VK_RSHIFT},
-        {"CTRL", VK_CONTROL}, {"CONTROL", VK_CONTROL}, {"LCTRL", VK_LCONTROL}, {"RCTRL", VK_RCONTROL},
-        {"LCONTROL", VK_LCONTROL}, {"RCONTROL", VK_RCONTROL},
-        {"ALT", VK_MENU}, {"MENU", VK_MENU}, {"LALT", VK_LMENU}, {"RALT", VK_RMENU}, {"LMENU", VK_LMENU}, {"RMENU", VK_RMENU},
-        {"WIN", VK_LWIN}, {"WINDOWS", VK_LWIN}, {"LWIN", VK_LWIN}, {"RWIN", VK_RWIN}, {"WINKEY", VK_LWIN}, {"WINDOWSKEY", VK_LWIN},
+        {"SHIFT", Key::Shift}, {"LSHIFT", Key::LeftShift}, {"RSHIFT", Key::RightShift},
+        {"CTRL", Key::Control}, {"CONTROL", Key::Control}, {"LCTRL", Key::LeftControl}, {"RCTRL", Key::RightControl},
+        {"LCONTROL", Key::LeftControl}, {"RCONTROL", Key::RightControl},
+        {"ALT", Key::Alt}, {"MENU", Key::Alt}, {"LALT", Key::LeftAlt}, {"RALT", Key::RightAlt}, {"LMENU", Key::LeftAlt}, {"RMENU", Key::RightAlt},
+        {"WIN", Key::LeftSuper}, {"WINDOWS", Key::LeftSuper}, {"LWIN", Key::LeftSuper}, {"RWIN", Key::RightSuper}, {"WINKEY", Key::LeftSuper}, {"WINDOWSKEY", Key::LeftSuper},
 
-        {"F1", VK_F1}, {"F2", VK_F2}, {"F3", VK_F3}, {"F4", VK_F4}, {"F5", VK_F5}, {"F6", VK_F6},
-        {"F7", VK_F7}, {"F8", VK_F8}, {"F9", VK_F9}, {"F10", VK_F10}, {"F11", VK_F11}, {"F12", VK_F12},
-        {"F13", VK_F13}, {"F14", VK_F14}, {"F15", VK_F15}, {"F16", VK_F16}, {"F17", VK_F17}, {"F18", VK_F18},
-        {"F19", VK_F19}, {"F20", VK_F20}, {"F21", VK_F21}, {"F22", VK_F22}, {"F23", VK_F23}, {"F24", VK_F24},
+        {"F1", Key::F1}, {"F2", Key::F2}, {"F3", Key::F3}, {"F4", Key::F4}, {"F5", Key::F5}, {"F6", Key::F6},
+        {"F7", Key::F7}, {"F8", Key::F8}, {"F9", Key::F9}, {"F10", Key::F10}, {"F11", Key::F11}, {"F12", Key::F12},
+        {"F13", Key::F13}, {"F14", Key::F14}, {"F15", Key::F15}, {"F16", Key::F16}, {"F17", Key::F17}, {"F18", Key::F18},
+        {"F19", Key::F19}, {"F20", Key::F20}, {"F21", Key::F21}, {"F22", Key::F22}, {"F23", Key::F23}, {"F24", Key::F24},
 
-        {"BACKSPACE", VK_BACK}, {"BACK", VK_BACK}, {"BKSP", VK_BACK},
-        {"TAB", VK_TAB}, {"TABULATOR", VK_TAB},
-        {"ENTER", VK_RETURN}, {"RETURN", VK_RETURN}, {"CR", VK_RETURN},
-        {"CAPS LOCK", VK_CAPITAL}, {"CAPSLOCK", VK_CAPITAL}, {"CAPS", VK_CAPITAL}, {"CAPITAL", VK_CAPITAL},
-        {"ESCAPE", VK_ESCAPE}, {"ESC", VK_ESCAPE},
-        {"SPACE", VK_SPACE}, {"SPACEBAR", VK_SPACE}, {"SPC", VK_SPACE},
+        {"BACKSPACE", Key::Backspace}, {"BACK", Key::Backspace}, {"BKSP", Key::Backspace},
+        {"TAB", Key::Tab}, {"TABULATOR", Key::Tab},
+        {"ENTER", Key::Enter}, {"RETURN", Key::Enter}, {"CR", Key::Enter},
+        {"CAPS LOCK", Key::CapsLock}, {"CAPSLOCK", Key::CapsLock}, {"CAPS", Key::CapsLock}, {"CAPITAL", Key::CapsLock},
+        {"ESCAPE", Key::Escape}, {"ESC", Key::Escape},
+        {"SPACE", Key::Space}, {"SPACEBAR", Key::Space}, {"SPC", Key::Space},
 
-        {"PAGE UP", VK_PRIOR}, {"PAGEUP", VK_PRIOR}, {"PGUP", VK_PRIOR}, {"PRIOR", VK_PRIOR},
-        {"PAGE DOWN", VK_NEXT}, {"PAGEDOWN", VK_NEXT}, {"PGDN", VK_NEXT}, {"NEXT", VK_NEXT},
-        {"END", VK_END}, {"HOME", VK_HOME},
-        {"LEFT", VK_LEFT}, {"RIGHT", VK_RIGHT}, {"UP", VK_UP}, {"DOWN", VK_DOWN},
-        {"ARROW LEFT", VK_LEFT}, {"ARROWLEFT", VK_LEFT}, {"LEFT ARROW", VK_LEFT}, {"LEFTARROW", VK_LEFT},
-        {"ARROW RIGHT", VK_RIGHT}, {"ARROWRIGHT", VK_RIGHT}, {"RIGHT ARROW", VK_RIGHT}, {"RIGHTARROW", VK_RIGHT},
-        {"ARROW UP", VK_UP}, {"ARROWUP", VK_UP}, {"UP ARROW", VK_UP}, {"UPARROW", VK_UP},
-        {"ARROW DOWN", VK_DOWN}, {"ARROWDOWN", VK_DOWN}, {"DOWN ARROW", VK_DOWN}, {"DOWNARROW", VK_DOWN},
-        {"INSERT", VK_INSERT}, {"INS", VK_INSERT},
-        {"DELETE", VK_DELETE}, {"DEL", VK_DELETE},
+        {"PAGE UP", Key::PageUp}, {"PAGEUP", Key::PageUp}, {"PGUP", Key::PageUp}, {"PRIOR", Key::PageUp},
+        {"PAGE DOWN", Key::PageDown}, {"PAGEDOWN", Key::PageDown}, {"PGDN", Key::PageDown}, {"NEXT", Key::PageDown},
+        {"END", Key::End}, {"HOME", Key::Home},
+        {"LEFT", Key::Left}, {"RIGHT", Key::Right}, {"UP", Key::Up}, {"DOWN", Key::Down},
+        {"ARROW LEFT", Key::Left}, {"ARROWLEFT", Key::Left}, {"LEFT ARROW", Key::Left}, {"LEFTARROW", Key::Left},
+        {"ARROW RIGHT", Key::Right}, {"ARROWRIGHT", Key::Right}, {"RIGHT ARROW", Key::Right}, {"RIGHTARROW", Key::Right},
+        {"ARROW UP", Key::Up}, {"ARROWUP", Key::Up}, {"UP ARROW", Key::Up}, {"UPARROW", Key::Up},
+        {"ARROW DOWN", Key::Down}, {"ARROWDOWN", Key::Down}, {"DOWN ARROW", Key::Down}, {"DOWNARROW", Key::Down},
+        {"INSERT", Key::Insert}, {"INS", Key::Insert},
+        {"DELETE", Key::Delete}, {"DEL", Key::Delete},
 
-        {"NUMPAD 0", VK_NUMPAD0}, {"NUMPAD0", VK_NUMPAD0}, {"NUM 0", VK_NUMPAD0}, {"NUM0", VK_NUMPAD0},
-        {"NUMPAD 1", VK_NUMPAD1}, {"NUMPAD1", VK_NUMPAD1}, {"NUM 1", VK_NUMPAD1}, {"NUM1", VK_NUMPAD1},
-        {"NUMPAD 2", VK_NUMPAD2}, {"NUMPAD2", VK_NUMPAD2}, {"NUM 2", VK_NUMPAD2}, {"NUM2", VK_NUMPAD2},
-        {"NUMPAD 3", VK_NUMPAD3}, {"NUMPAD3", VK_NUMPAD3}, {"NUM 3", VK_NUMPAD3}, {"NUM3", VK_NUMPAD3},
-        {"NUMPAD 4", VK_NUMPAD4}, {"NUMPAD4", VK_NUMPAD4}, {"NUM 4", VK_NUMPAD4}, {"NUM4", VK_NUMPAD4},
-        {"NUMPAD 5", VK_NUMPAD5}, {"NUMPAD5", VK_NUMPAD5}, {"NUM 5", VK_NUMPAD5}, {"NUM5", VK_NUMPAD5},
-        {"NUMPAD 6", VK_NUMPAD6}, {"NUMPAD6", VK_NUMPAD6}, {"NUM 6", VK_NUMPAD6}, {"NUM6", VK_NUMPAD6},
-        {"NUMPAD 7", VK_NUMPAD7}, {"NUMPAD7", VK_NUMPAD7}, {"NUM 7", VK_NUMPAD7}, {"NUM7", VK_NUMPAD7},
-        {"NUMPAD 8", VK_NUMPAD8}, {"NUMPAD8", VK_NUMPAD8}, {"NUM 8", VK_NUMPAD8}, {"NUM8", VK_NUMPAD8},
-        {"NUMPAD 9", VK_NUMPAD9}, {"NUMPAD9", VK_NUMPAD9}, {"NUM 9", VK_NUMPAD9}, {"NUM9", VK_NUMPAD9},
-        {"NUMPAD *", VK_MULTIPLY}, {"NUMPAD*", VK_MULTIPLY}, {"NUM *", VK_MULTIPLY}, {"NUM*", VK_MULTIPLY},
-        {"NUMPAD +", VK_ADD}, {"NUMPAD+", VK_ADD}, {"NUM +", VK_ADD}, {"NUM+", VK_ADD},
-        {"NUMPAD -", VK_SUBTRACT}, {"NUMPAD-", VK_SUBTRACT}, {"NUM -", VK_SUBTRACT}, {"NUM-", VK_SUBTRACT},
-        {"NUMPAD .", VK_DECIMAL}, {"NUMPAD.", VK_DECIMAL}, {"NUM .", VK_DECIMAL}, {"NUM.", VK_DECIMAL},
-        {"NUMPAD /", VK_DIVIDE}, {"NUMPAD/", VK_DIVIDE}, {"NUM /", VK_DIVIDE}, {"NUM/", VK_DIVIDE},
-        {"NUMPAD SEP", VK_SEPARATOR}, {"NUMPADSEP", VK_SEPARATOR}, {"NUM SEP", VK_SEPARATOR}, {"NUMSEP", VK_SEPARATOR},
+        {"NUMPAD 0", Key::Numpad0}, {"NUMPAD0", Key::Numpad0}, {"NUM 0", Key::Numpad0}, {"NUM0", Key::Numpad0},
+        {"NUMPAD 1", Key::Numpad1}, {"NUMPAD1", Key::Numpad1}, {"NUM 1", Key::Numpad1}, {"NUM1", Key::Numpad1},
+        {"NUMPAD 2", Key::Numpad2}, {"NUMPAD2", Key::Numpad2}, {"NUM 2", Key::Numpad2}, {"NUM2", Key::Numpad2},
+        {"NUMPAD 3", Key::Numpad3}, {"NUMPAD3", Key::Numpad3}, {"NUM 3", Key::Numpad3}, {"NUM3", Key::Numpad3},
+        {"NUMPAD 4", Key::Numpad4}, {"NUMPAD4", Key::Numpad4}, {"NUM 4", Key::Numpad4}, {"NUM4", Key::Numpad4},
+        {"NUMPAD 5", Key::Numpad5}, {"NUMPAD5", Key::Numpad5}, {"NUM 5", Key::Numpad5}, {"NUM5", Key::Numpad5},
+        {"NUMPAD 6", Key::Numpad6}, {"NUMPAD6", Key::Numpad6}, {"NUM 6", Key::Numpad6}, {"NUM6", Key::Numpad6},
+        {"NUMPAD 7", Key::Numpad7}, {"NUMPAD7", Key::Numpad7}, {"NUM 7", Key::Numpad7}, {"NUM7", Key::Numpad7},
+        {"NUMPAD 8", Key::Numpad8}, {"NUMPAD8", Key::Numpad8}, {"NUM 8", Key::Numpad8}, {"NUM8", Key::Numpad8},
+        {"NUMPAD 9", Key::Numpad9}, {"NUMPAD9", Key::Numpad9}, {"NUM 9", Key::Numpad9}, {"NUM9", Key::Numpad9},
+        {"NUMPAD *", Key::NumpadMultiply}, {"NUMPAD*", Key::NumpadMultiply}, {"NUM *", Key::NumpadMultiply}, {"NUM*", Key::NumpadMultiply},
+        {"NUMPAD +", Key::NumpadAdd}, {"NUMPAD+", Key::NumpadAdd}, {"NUM +", Key::NumpadAdd}, {"NUM+", Key::NumpadAdd},
+        {"NUMPAD -", Key::NumpadSubtract}, {"NUMPAD-", Key::NumpadSubtract}, {"NUM -", Key::NumpadSubtract}, {"NUM-", Key::NumpadSubtract},
+        {"NUMPAD .", Key::NumpadDecimal}, {"NUMPAD.", Key::NumpadDecimal}, {"NUM .", Key::NumpadDecimal}, {"NUM.", Key::NumpadDecimal},
+        {"NUMPAD /", Key::NumpadDivide}, {"NUMPAD/", Key::NumpadDivide}, {"NUM /", Key::NumpadDivide}, {"NUM/", Key::NumpadDivide},
+        {"NUMPAD SEP", Key::NumpadSeparator}, {"NUMPADSEP", Key::NumpadSeparator}, {"NUM SEP", Key::NumpadSeparator}, {"NUMSEP", Key::NumpadSeparator},
 
-        {";", VK_OEM_1}, {"SEMICOLON", VK_OEM_1},
-        {"=", VK_OEM_PLUS}, {"EQUALS", VK_OEM_PLUS}, {"PLUS", VK_OEM_PLUS},
-        {",", VK_OEM_COMMA}, {"COMMA", VK_OEM_COMMA},
-        {"-", VK_OEM_MINUS}, {"MINUS", VK_OEM_MINUS}, {"DASH", VK_OEM_MINUS}, {"HYPHEN", VK_OEM_MINUS},
-        {".", VK_OEM_PERIOD}, {"PERIOD", VK_OEM_PERIOD}, {"DOT", VK_OEM_PERIOD},
-        {"/", VK_OEM_2}, {"SLASH", VK_OEM_2}, {"FORWARDSLASH", VK_OEM_2},
-        {"`", VK_OEM_3}, {"GRAVE", VK_OEM_3}, {"BACKTICK", VK_OEM_3}, {"TILDE", VK_OEM_3},
-        {"[", VK_OEM_4}, {"LEFTBRACKET", VK_OEM_4}, {"OPENBRACKET", VK_OEM_4},
-        {"\\", VK_OEM_5}, {"BACKSLASH", VK_OEM_5},
-        {"]", VK_OEM_6}, {"RIGHTBRACKET", VK_OEM_6}, {"CLOSEBRACKET", VK_OEM_6},
-        {"'", VK_OEM_7}, {"QUOTE", VK_OEM_7}, {"APOSTROPHE", VK_OEM_7}, {"SINGLEQUOTE", VK_OEM_7},
+        {";", Key::Semicolon}, {"SEMICOLON", Key::Semicolon},
+        {"=", Key::Equal}, {"EQUALS", Key::Equal}, {"PLUS", Key::Equal},
+        {",", Key::Comma}, {"COMMA", Key::Comma},
+        {"-", Key::Minus}, {"MINUS", Key::Minus}, {"DASH", Key::Minus}, {"HYPHEN", Key::Minus},
+        {".", Key::Period}, {"PERIOD", Key::Period}, {"DOT", Key::Period},
+        {"/", Key::Slash}, {"SLASH", Key::Slash}, {"FORWARDSLASH", Key::Slash},
+        {"`", Key::Grave}, {"GRAVE", Key::Grave}, {"BACKTICK", Key::Grave}, {"TILDE", Key::Grave},
+        {"[", Key::LeftBracket}, {"LEFTBRACKET", Key::LeftBracket}, {"OPENBRACKET", Key::LeftBracket},
+        {"\\", Key::Backslash}, {"BACKSLASH", Key::Backslash},
+        {"]", Key::RightBracket}, {"RIGHTBRACKET", Key::RightBracket}, {"CLOSEBRACKET", Key::RightBracket},
+        {"'", Key::Quote}, {"QUOTE", Key::Quote}, {"APOSTROPHE", Key::Quote}, {"SINGLEQUOTE", Key::Quote},
 
-        {"SCROLL LOCK", VK_SCROLL}, {"SCROLLLOCK", VK_SCROLL}, {"SCROLL", VK_SCROLL},
-        {"NUM LOCK", VK_NUMLOCK}, {"NUMLOCK", VK_NUMLOCK},
+        {"SCROLL LOCK", Key::ScrollLock}, {"SCROLLLOCK", Key::ScrollLock}, {"SCROLL", Key::ScrollLock},
+        {"NUM LOCK", Key::NumLock}, {"NUMLOCK", Key::NumLock},
 
-        {"PRINT SCREEN", VK_SNAPSHOT}, {"PRINTSCREEN", VK_SNAPSHOT}, {"PRTSC", VK_SNAPSHOT}, {"SNAPSHOT", VK_SNAPSHOT},
-        {"PAUSE", VK_PAUSE}, {"BREAK", VK_PAUSE}, {"PAUSE BREAK", VK_PAUSE}, {"PAUSEBREAK", VK_PAUSE},
-        {"APPS", VK_APPS}, {"APPLICATION", VK_APPS}, {"CONTEXT", VK_APPS}, {"CONTEXTMENU", VK_APPS}
+        {"PRINT SCREEN", Key::PrintScreen}, {"PRINTSCREEN", Key::PrintScreen}, {"PRTSC", Key::PrintScreen}, {"SNAPSHOT", Key::PrintScreen},
+        {"PAUSE", Key::Pause}, {"BREAK", Key::Pause}, {"PAUSE BREAK", Key::Pause}, {"PAUSEBREAK", Key::Pause},
+        {"APPS", Key::ContextMenu}, {"APPLICATION", Key::ContextMenu}, {"CONTEXT", Key::ContextMenu}, {"CONTEXTMENU", Key::ContextMenu}
     };
 
     if (keyMap.count(cleanKey)) { return keyMap[cleanKey]; }
 
     if (cleanKey.length() == 1) {
         char c = cleanKey[0];
-        if ((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')) { return (DWORD)c; }
-        return VkKeyScanA(c) & 0xFF;
+        if ((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')) { return (KeyCode)c; }
+        return platform::CharacterToKey(c);
     }
 
     if (cleanKey.rfind("0X", 0) == 0 && cleanKey.length() > 2) {
@@ -545,7 +538,7 @@ DWORD StringToVk(const std::string& keyStr) {
 
     if (std::all_of(cleanKey.begin(), cleanKey.end(), ::isdigit)) {
         try {
-            DWORD val = std::stoul(cleanKey);
+            KeyCode val = std::stoul(cleanKey);
             return (val > 0 && val < 256) ? val : 0;
         } catch (...) { return 0; }
     }
@@ -553,8 +546,8 @@ DWORD StringToVk(const std::string& keyStr) {
     return 0;
 }
 
-std::vector<DWORD> ParseHotkeyString(const std::string& hotkeyStr) {
-    std::vector<DWORD> keys;
+std::vector<KeyCode> ParseHotkeyString(const std::string& hotkeyStr) {
+    std::vector<KeyCode> keys;
 
     if (hotkeyStr.empty()) return keys;
 
@@ -588,7 +581,7 @@ std::vector<DWORD> ParseHotkeyString(const std::string& hotkeyStr) {
 
             while (ss >> word) {
                 if (!current_key.empty()) {
-                    DWORD testVk = StringToVk(current_key);
+                    KeyCode testVk = StringToVk(current_key);
                     if (testVk != 0) {
                         keyParts.push_back(current_key);
                         current_key = word;
@@ -607,7 +600,7 @@ std::vector<DWORD> ParseHotkeyString(const std::string& hotkeyStr) {
     }
 
     for (const std::string& keyPart : keyParts) {
-        DWORD vk = StringToVk(keyPart);
+        KeyCode vk = StringToVk(keyPart);
         if (vk != 0) { keys.push_back(vk); }
     }
 
@@ -616,139 +609,139 @@ std::vector<DWORD> ParseHotkeyString(const std::string& hotkeyStr) {
 
 ImGuiKey VkToImGuiKey(int vk) {
     switch (vk) {
-    case VK_TAB:
+    case Key::Tab:
         return ImGuiKey_Tab;
-    case VK_LEFT:
+    case Key::Left:
         return ImGuiKey_LeftArrow;
-    case VK_RIGHT:
+    case Key::Right:
         return ImGuiKey_RightArrow;
-    case VK_UP:
+    case Key::Up:
         return ImGuiKey_UpArrow;
-    case VK_DOWN:
+    case Key::Down:
         return ImGuiKey_DownArrow;
-    case VK_PRIOR:
+    case Key::PageUp:
         return ImGuiKey_PageUp;
-    case VK_NEXT:
+    case Key::PageDown:
         return ImGuiKey_PageDown;
-    case VK_HOME:
+    case Key::Home:
         return ImGuiKey_Home;
-    case VK_END:
+    case Key::End:
         return ImGuiKey_End;
-    case VK_INSERT:
+    case Key::Insert:
         return ImGuiKey_Insert;
-    case VK_DELETE:
+    case Key::Delete:
         return ImGuiKey_Delete;
-    case VK_BACK:
+    case Key::Backspace:
         return ImGuiKey_Backspace;
-    case VK_SPACE:
+    case Key::Space:
         return ImGuiKey_Space;
-    case VK_RETURN:
+    case Key::Enter:
         return ImGuiKey_Enter;
-    case VK_ESCAPE:
+    case Key::Escape:
         return ImGuiKey_Escape;
-    case VK_OEM_7:
+    case Key::Quote:
         return ImGuiKey_Apostrophe;
-    case VK_OEM_COMMA:
+    case Key::Comma:
         return ImGuiKey_Comma;
-    case VK_OEM_MINUS:
+    case Key::Minus:
         return ImGuiKey_Minus;
-    case VK_OEM_PERIOD:
+    case Key::Period:
         return ImGuiKey_Period;
-    case VK_OEM_2:
+    case Key::Slash:
         return ImGuiKey_Slash;
-    case VK_OEM_1:
+    case Key::Semicolon:
         return ImGuiKey_Semicolon;
-    case VK_OEM_PLUS:
+    case Key::Equal:
         return ImGuiKey_Equal;
-    case VK_OEM_4:
+    case Key::LeftBracket:
         return ImGuiKey_LeftBracket;
-    case VK_OEM_5:
+    case Key::Backslash:
         return ImGuiKey_Backslash;
-    case VK_OEM_6:
+    case Key::RightBracket:
         return ImGuiKey_RightBracket;
-    case VK_OEM_3:
+    case Key::Grave:
         return ImGuiKey_GraveAccent;
-    case VK_CAPITAL:
+    case Key::CapsLock:
         return ImGuiKey_CapsLock;
-    case VK_SCROLL:
+    case Key::ScrollLock:
         return ImGuiKey_ScrollLock;
-    case VK_NUMLOCK:
+    case Key::NumLock:
         return ImGuiKey_NumLock;
-    case VK_SNAPSHOT:
+    case Key::PrintScreen:
         return ImGuiKey_PrintScreen;
-    case VK_PAUSE:
+    case Key::Pause:
         return ImGuiKey_Pause;
-    case VK_NUMPAD0:
+    case Key::Numpad0:
         return ImGuiKey_Keypad0;
-    case VK_NUMPAD1:
+    case Key::Numpad1:
         return ImGuiKey_Keypad1;
-    case VK_NUMPAD2:
+    case Key::Numpad2:
         return ImGuiKey_Keypad2;
-    case VK_NUMPAD3:
+    case Key::Numpad3:
         return ImGuiKey_Keypad3;
-    case VK_NUMPAD4:
+    case Key::Numpad4:
         return ImGuiKey_Keypad4;
-    case VK_NUMPAD5:
+    case Key::Numpad5:
         return ImGuiKey_Keypad5;
-    case VK_NUMPAD6:
+    case Key::Numpad6:
         return ImGuiKey_Keypad6;
-    case VK_NUMPAD7:
+    case Key::Numpad7:
         return ImGuiKey_Keypad7;
-    case VK_NUMPAD8:
+    case Key::Numpad8:
         return ImGuiKey_Keypad8;
-    case VK_NUMPAD9:
+    case Key::Numpad9:
         return ImGuiKey_Keypad9;
-    case VK_DECIMAL:
+    case Key::NumpadDecimal:
         return ImGuiKey_KeypadDecimal;
-    case VK_DIVIDE:
+    case Key::NumpadDivide:
         return ImGuiKey_KeypadDivide;
-    case VK_MULTIPLY:
+    case Key::NumpadMultiply:
         return ImGuiKey_KeypadMultiply;
-    case VK_SUBTRACT:
+    case Key::NumpadSubtract:
         return ImGuiKey_KeypadSubtract;
-    case VK_ADD:
+    case Key::NumpadAdd:
         return ImGuiKey_KeypadAdd;
-    case VK_LSHIFT:
+    case Key::LeftShift:
         return ImGuiKey_LeftShift;
-    case VK_LCONTROL:
+    case Key::LeftControl:
         return ImGuiKey_LeftCtrl;
-    case VK_LMENU:
+    case Key::LeftAlt:
         return ImGuiKey_LeftAlt;
-    case VK_LWIN:
+    case Key::LeftSuper:
         return ImGuiKey_LeftSuper;
-    case VK_RSHIFT:
+    case Key::RightShift:
         return ImGuiKey_RightShift;
-    case VK_RCONTROL:
+    case Key::RightControl:
         return ImGuiKey_RightCtrl;
-    case VK_RMENU:
+    case Key::RightAlt:
         return ImGuiKey_RightAlt;
-    case VK_RWIN:
+    case Key::RightSuper:
         return ImGuiKey_RightSuper;
-    case VK_APPS:
+    case Key::ContextMenu:
         return ImGuiKey_Menu;
-    case VK_F1:
+    case Key::F1:
         return ImGuiKey_F1;
-    case VK_F2:
+    case Key::F2:
         return ImGuiKey_F2;
-    case VK_F3:
+    case Key::F3:
         return ImGuiKey_F3;
-    case VK_F4:
+    case Key::F4:
         return ImGuiKey_F4;
-    case VK_F5:
+    case Key::F5:
         return ImGuiKey_F5;
-    case VK_F6:
+    case Key::F6:
         return ImGuiKey_F6;
-    case VK_F7:
+    case Key::F7:
         return ImGuiKey_F7;
-    case VK_F8:
+    case Key::F8:
         return ImGuiKey_F8;
-    case VK_F9:
+    case Key::F9:
         return ImGuiKey_F9;
-    case VK_F10:
+    case Key::F10:
         return ImGuiKey_F10;
-    case VK_F11:
+    case Key::F11:
         return ImGuiKey_F11;
-    case VK_F12:
+    case Key::F12:
         return ImGuiKey_F12;
     }
     if (vk >= '0' && vk <= '9') return (ImGuiKey)(ImGuiKey_0 + (vk - '0'));

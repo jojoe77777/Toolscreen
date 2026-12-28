@@ -3198,12 +3198,13 @@ void RunKeyRebindBindingEventKeepsMessageKeyTest(TestRunMode runMode = TestRunMo
         RegisterBindingInputEvent(WM_KEYDOWN, testCase.messageVk, BuildTestKeyboardMessageLParamFromScan(testCase.scan, true));
 
         DWORD capturedVk = 0;
-        LPARAM capturedLParam = 0;
+        ScanCode capturedScanCode = 0;
         bool capturedIsMouse = false;
-        Expect(ConsumeBindingInputEventSince(sequence, capturedVk, capturedLParam, capturedIsMouse),
+        Expect(ConsumeBindingInputEventSince(sequence, capturedVk, capturedScanCode, capturedIsMouse),
                std::string("Expected a binding event for ") + testCase.label + ".");
         Expect(capturedVk == testCase.expectedVk, std::string(testCase.label) + " was captured as VK " + std::to_string(capturedVk) +
                                                       " instead of " + std::to_string(testCase.expectedVk) + ".");
+        Expect(capturedScanCode == testCase.scan, std::string("Expected the scan code of ") + testCase.label + " to be recorded.");
     }
 
     // Keys pressed together arrive between two frames.
@@ -4130,6 +4131,24 @@ void RunKeyRebindRuntimeOldPauseOutputTest(TestRunMode runMode = TestRunMode::Au
     ExpectCapturedScanCode(capture, 1, 0x45, "Pause rebind release");
 }
 
+void RunKeyRebindPauseScanCodeTest(TestRunMode runMode = TestRunMode::Automated) {
+    (void)runMode;
+    Expect(platform::KeyToScanCode(Key::Pause) == 0x45, "Expected Pause to have the scan code of its key messages.");
+    Expect(platform::KeyToScanCode(Key::NumLock) == 0xE045, "Expected Num Lock to have the extended scan code.");
+    Expect(platform::ScanCodeToKey(kLegacyPauseScanCode) == Key::Pause, "Expected E1 1D to name Pause.");
+
+    const auto cannotType = [](DWORD toKey, DWORD scanCode) {
+        KeyRebind rebind = MakeEnabledRebind('A', toKey);
+        rebind.customOutputScanCode = scanCode;
+        rebind.useCustomOutput = scanCode != 0;
+        return DoesKeyRebindTriggerCannotType(rebind);
+    };
+    for (const DWORD scanCode : { 0x0u, 0x45u, 0x1Du, kLegacyPauseScanCode }) {
+        Expect(!cannotType(VK_PAUSE, scanCode), "Expected a rebind to Pause to keep its text with scan code " + std::to_string(scanCode) + ".");
+    }
+    Expect(cannotType('B', 0x1D), "Expected a rebind that sends the scan code of Ctrl not to type.");
+}
+
 void RunKeyRebindRuntimeScrollOutputTest(TestRunMode runMode = TestRunMode::Automated) {
     DummyWindow window(kWindowWidth, kWindowHeight, runMode == TestRunMode::Visual);
     PrepareRebindRuntimeCase("key_rebind_runtime_scroll_output", { MakeEnabledRebind('A', VK_TOOLSCREEN_SCROLL_UP) });
@@ -4766,7 +4785,7 @@ void RunHotkeyRuntimeOverlayFocusReleasesHeldInputTest(TestRunMode runMode = Tes
         std::lock_guard<std::mutex> lock(g_windowOverlayCacheMutex);
         auto& entry = g_windowOverlayCache["Held"];
         entry = std::make_shared<WindowOverlayCacheEntry>();
-        entry->targetWindow.store(overlayWindow);
+        entry->targetWindow.store(reinterpret_cast<platform::ForeignWindowId>(overlayWindow));
     }
     const bool previousVisible = g_windowOverlaysVisible.exchange(true, std::memory_order_acq_rel);
 
@@ -4832,6 +4851,88 @@ void RunHotkeyRuntimeOverlayFocusReleasesHeldInputTest(TestRunMode runMode = Tes
     Expect(mode == "Fullscreen", "Expected releasing the hold hotkey to end its mode while an overlay has the focus.");
     Expect(!overlayTookSettingsMouse, "Expected the mouse to belong to the settings while it is over them.");
     Expect(!focusedAfterSettingsClick, "Expected a click in the settings to take the focus from the overlay.");
+}
+
+// The kinds of messages that the shared input code tells apart only by their event.
+void RunKeyRebindRuntimeWindowProcedureMessageKindsTest(TestRunMode runMode = TestRunMode::Automated) {
+    DummyWindow window(kWindowWidth, kWindowHeight, runMode == TestRunMode::Visual);
+    PrepareRebindRuntimeCase("key_rebind_runtime_window_procedure_message_kinds",
+                             { MakeEnabledRebind(VK_LBUTTON, VK_RBUTTON), MakeEnabledRebind(VK_TOOLSCREEN_SCROLL_UP, 'B'),
+                               MakeEnabledRebind(VK_XBUTTON1, 'G') });
+    InputPlayer input(window.hwnd());
+    const LPARAM point = MAKELPARAM(20, 30);
+
+    input.Send(WM_LBUTTONDBLCLK, MK_LBUTTON, point);
+    Expect(input.Take(WM_LBUTTONDBLCLK, MK_LBUTTON) == 1, "Expected a double click to be no press for rebinds.");
+    input.Send(WM_MOUSEHWHEEL, MAKEWPARAM(0, WHEEL_DELTA), point);
+    Expect(input.Take(WM_MOUSEHWHEEL, MAKEWPARAM(0, WHEEL_DELTA)) == 1, "Expected a rebound wheel to leave sideways scrolling alone.");
+    input.Send(WM_MOUSEWHEEL, MAKEWPARAM(0, WHEEL_DELTA), point);
+    Expect(input.Take(WM_KEYDOWN, 'B') == 1 && input.Take(WM_KEYUP, 'B') == 1, "Expected one wheel notch to press and release its key.");
+    input.Send(WM_MOUSEWHEEL, 0, point);
+    Expect(input.Take(WM_MOUSEWHEEL, 0) == 1, "Expected a wheel message without a direction to reach the game.");
+    // Injected keyboard input can carry the code of a mouse button.
+    input.Down(VK_XBUTTON1);
+    input.Up(VK_XBUTTON1);
+    Expect(input.Take(WM_KEYDOWN, 'G') == 1 && input.Take(WM_KEYUP, 'G') == 1, "Expected a key-up with a mouse button code to be a release.");
+
+    g_showGui.store(true, std::memory_order_release);
+    ScopeExit closeSettings([] {
+        g_showGui.store(false, std::memory_order_release);
+        ImGuiInputQueue_Clear();
+    });
+    Expect(SubclassedWndProc(window.hwnd(), WM_INPUT, 0, 0) == 1 && input.Take(WM_INPUT, 0) == 0, "Expected the settings to keep raw input.");
+    input.Send(WM_CHAR, 'x', 1);
+    input.Send(WM_MOUSEMOVE, 0, point);
+    Expect(input.Take(WM_CHAR, 'x') == 0 && input.Take(WM_MOUSEMOVE, 0) == 0, "Expected the settings to keep text and mouse moves.");
+    input.Send(WM_SYSCHAR, 'x', 1);
+    input.Send(WM_DEADCHAR, 'x', 1);
+    Expect(input.Take(WM_SYSCHAR, 'x') == 1 && input.Take(WM_DEADCHAR, 'x') == 1, "Expected Alt text and dead keys to pass the settings.");
+    input.Up('C');
+    input.Up(VK_XBUTTON2);
+    Expect(input.Take(WM_KEYUP, 'C') == 1 && input.Take(WM_KEYUP, VK_XBUTTON2) == 1, "Expected every key-up to pass the settings.");
+}
+
+void RunHotkeyRuntimeSettingsOpenShowsCursorTest(TestRunMode runMode = TestRunMode::Automated) {
+    DummyWindow window(kWindowWidth, kWindowHeight, runMode == TestRunMode::Visual);
+    PrepareRebindRuntimeCase("hotkey_runtime_settings_open_shows_cursor", {});
+    g_config.guiHotkey = { 'I' };
+    PublishTestHotkeys({});
+    InputPlayer input(window.hwnd());
+    const bool previousGlInitialized = g_glInitialized.exchange(true, std::memory_order_acq_rel);
+    const GameVersion previousVersion = g_gameVersion;
+
+    struct Result {
+        bool opened, forcesCursor, wasFree, takesSetCursor;
+    };
+    const auto open = [&](const GameVersion& version, bool cursorVisible) {
+        ScopedCursorVisibilityOverride cursor(cursorVisible);
+        g_gameVersion = version;
+        g_forceVisibleCursorWhileGuiOpen.store(cursorVisible, std::memory_order_release);
+        g_wasCursorVisible.store(!cursorVisible, std::memory_order_release);
+        g_lastGuiToggleTimeMs.store(0, std::memory_order_relaxed);
+        input.Down('I');
+        input.Up('I');
+        const Result result{ g_showGui.load(std::memory_order_acquire), g_forceVisibleCursorWhileGuiOpen.load(std::memory_order_acquire),
+                             g_wasCursorVisible.load(std::memory_order_acquire),
+                             HandleSetCursor(window.hwnd(), WM_SETCURSOR, 0, MAKELPARAM(HTCAPTION, WM_MOUSEMOVE), "title").consumed };
+        g_showGui.store(false, std::memory_order_release);
+        ImGuiInputQueue_Clear();
+        return result;
+    };
+    const Result grabbed = open(GameVersion(1, 16, 1), false);
+    const Result free = open(GameVersion(1, 16, 1), true);
+    const Result oldGame = open(GameVersion(1, 12, 2), false);
+
+    g_forceVisibleCursorWhileGuiOpen.store(false, std::memory_order_release);
+    g_wasCursorVisible.store(true, std::memory_order_release);
+    g_gameVersion = previousVersion;
+    g_glInitialized.store(previousGlInitialized, std::memory_order_release);
+
+    Expect(grabbed.opened && free.opened && oldGame.opened, "Expected the hotkey to open the settings.");
+    Expect(grabbed.forcesCursor && grabbed.takesSetCursor, "Expected the settings to show the cursor that the game had hidden.");
+    Expect(!free.forcesCursor && !free.takesSetCursor, "Expected the settings to leave a visible cursor alone.");
+    Expect(!oldGame.forcesCursor, "Expected no forced cursor before 1.13.");
+    Expect(!grabbed.wasFree && free.wasFree, "Expected the settings to remember whether the game had shown the cursor.");
 }
 
 void RunVulkanGuiHotkeyPressCountsOnceTest(TestRunMode runMode = TestRunMode::Automated) {

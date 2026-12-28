@@ -1,6 +1,8 @@
 #include "gui_internal.h"
 
 #include "common/utils.h"
+#include "platform/gl_platform.h"
+#include "platform/http_client.h"
 #include "render/render.h"
 #include "render/render_backend.h"
 #include "render/vulkan/vulkan_renderer.h"
@@ -14,9 +16,6 @@
 #include <nlohmann/json.hpp>
 #include <thread>
 #include <unordered_map>
-#include <winhttp.h>
-
-#pragma comment(lib, "Winhttp.lib")
 
 struct SupporterTierTextureEntry {
     GLuint textureId = 0;
@@ -47,114 +46,19 @@ constexpr size_t kMaxSupportersMetadataBytes = 4ull * 1024ull * 1024ull;
 constexpr size_t kMaxSupporterIconDownloadBytes = 16ull * 1024ull * 1024ull;
 constexpr size_t kMaxSupporterIconDecodedBytes = 64ull * 1024ull * 1024ull;
 
-static bool HttpGetToString(const std::wstring& url, size_t maxBodyBytes, std::string& outBody, std::string& outError) {
-    URL_COMPONENTS urlComp{};
-    urlComp.dwStructSize = sizeof(urlComp);
-    urlComp.dwSchemeLength = (DWORD)-1;
-    urlComp.dwHostNameLength = (DWORD)-1;
-    urlComp.dwUrlPathLength = (DWORD)-1;
-    urlComp.dwExtraInfoLength = (DWORD)-1;
-
-    if (!WinHttpCrackUrl(url.c_str(), 0, 0, &urlComp)) {
-        outError = "WinHttpCrackUrl failed";
+static bool HttpGetToString(const std::string& url, size_t maxBodyBytes, std::string& outBody, std::string& outError) {
+    platform::HttpRequest request;
+    request.url = url;
+    request.maxResponseBytes = maxBodyBytes;
+    platform::HttpResponse response;
+    const bool completed = platform::SendHttpRequest(request, response, outError);
+    if (response.statusCode != 0 && response.statusCode != 200) {
+        outError = "HTTP status " + std::to_string(response.statusCode);
         return false;
     }
-    if (!urlComp.lpszHostName || urlComp.dwHostNameLength == 0 ||
-        (urlComp.nScheme != INTERNET_SCHEME_HTTP && urlComp.nScheme != INTERNET_SCHEME_HTTPS)) {
-        outError = "URL must contain an HTTP or HTTPS host";
-        return false;
-    }
-
-    std::wstring host(urlComp.lpszHostName, urlComp.dwHostNameLength);
-    std::wstring path(urlComp.lpszUrlPath ? std::wstring(urlComp.lpszUrlPath, urlComp.dwUrlPathLength) : L"/");
-    if (urlComp.lpszExtraInfo && urlComp.dwExtraInfoLength > 0) { path.append(urlComp.lpszExtraInfo, urlComp.dwExtraInfoLength); }
-
-    HINTERNET hSession = WinHttpOpen(L"Toolscreen/1.0", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_NO_PROXY_NAME,
-                                     WINHTTP_NO_PROXY_BYPASS, 0);
-    if (!hSession) {
-        outError = "WinHttpOpen failed";
-        return false;
-    }
-
-    WinHttpSetTimeouts(hSession, 5000, 5000, 10000, 10000);
-
-    HINTERNET hConnect = WinHttpConnect(hSession, host.c_str(), urlComp.nPort, 0);
-    if (!hConnect) {
-        WinHttpCloseHandle(hSession);
-        outError = "WinHttpConnect failed";
-        return false;
-    }
-
-    DWORD requestFlags = 0;
-    if (urlComp.nScheme == INTERNET_SCHEME_HTTPS) { requestFlags |= WINHTTP_FLAG_SECURE; }
-
-    HINTERNET hRequest = WinHttpOpenRequest(hConnect, L"GET", path.c_str(), nullptr, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES,
-                                            requestFlags);
-    if (!hRequest) {
-        WinHttpCloseHandle(hConnect);
-        WinHttpCloseHandle(hSession);
-        outError = "WinHttpOpenRequest failed";
-        return false;
-    }
-
-    bool ok = false;
-    do {
-        if (!WinHttpSendRequest(hRequest, WINHTTP_NO_ADDITIONAL_HEADERS, 0, WINHTTP_NO_REQUEST_DATA, 0, 0, 0)) {
-            outError = "WinHttpSendRequest failed";
-            break;
-        }
-
-        if (!WinHttpReceiveResponse(hRequest, nullptr)) {
-            outError = "WinHttpReceiveResponse failed";
-            break;
-        }
-
-        DWORD statusCode = 0;
-        DWORD statusCodeSize = sizeof(statusCode);
-        if (!WinHttpQueryHeaders(hRequest, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_HEADER_NAME_BY_INDEX, &statusCode,
-                                 &statusCodeSize, WINHTTP_NO_HEADER_INDEX)) {
-            outError = "WinHttpQueryHeaders(status) failed";
-            break;
-        }
-
-        if (statusCode != 200) {
-            outError = "HTTP status " + std::to_string(statusCode);
-            break;
-        }
-
-        outBody.clear();
-        while (true) {
-            DWORD bytesAvailable = 0;
-            if (!WinHttpQueryDataAvailable(hRequest, &bytesAvailable)) {
-                outError = "WinHttpQueryDataAvailable failed";
-                break;
-            }
-            if (bytesAvailable == 0) {
-                ok = true;
-                break;
-            }
-            if (outBody.size() > maxBodyBytes ||
-                static_cast<size_t>(bytesAvailable) > maxBodyBytes - outBody.size()) {
-                outError = "HTTP response exceeded the allowed size of " + std::to_string(maxBodyBytes) + " bytes";
-                break;
-            }
-
-            std::string chunk;
-            chunk.resize(bytesAvailable);
-            DWORD bytesRead = 0;
-            if (!WinHttpReadData(hRequest, chunk.data(), bytesAvailable, &bytesRead)) {
-                outError = "WinHttpReadData failed";
-                break;
-            }
-            chunk.resize(bytesRead);
-            outBody += chunk;
-        }
-    } while (false);
-
-    WinHttpCloseHandle(hRequest);
-    WinHttpCloseHandle(hConnect);
-    WinHttpCloseHandle(hSession);
-    return ok;
+    if (!completed) { return false; }
+    outBody = std::move(response.body);
+    return true;
 }
 
 static bool ParseSupportersJson(const std::string& body, std::vector<SupporterRoleEntry>& outRoles, std::string& outError) {
@@ -267,7 +171,7 @@ static void PopulateSupporterTierImages(std::vector<SupporterRoleEntry>& roles) 
 
         std::string imageBody;
         std::string fetchError;
-        if (!HttpGetToString(Utf8ToWide(role.imageUrl), kMaxSupporterIconDownloadBytes, imageBody, fetchError)) {
+        if (!HttpGetToString(role.imageUrl, kMaxSupporterIconDownloadBytes, imageBody, fetchError)) {
             Log("Supporters metadata: failed to fetch tier image '" + role.imageUrl + "': " + fetchError);
             decodeCache.emplace(role.imageUrl, DecodedSupporterTierImage{});
             continue;
@@ -325,7 +229,7 @@ bool EnsureSupporterTierTexture(const SupporterRoleEntry& role, uintptr_t& outTe
         return true;
     }
 
-    if (wglGetCurrentContext() == nullptr) { return false; }
+    if (!platform::gl::HasCurrentContext()) { return false; }
 
     SupporterTierTextureEntry entry;
     glGenTextures(1, &entry.textureId);
@@ -358,7 +262,7 @@ bool EnsureSupporterTierTexture(const SupporterRoleEntry& role, uintptr_t& outTe
 void ClearSupporterTierTextureCache() {
     std::lock_guard<std::mutex> lock(g_supporterTierTexturesMutex);
 
-    if (wglGetCurrentContext() != nullptr) {
+    if (platform::gl::HasCurrentContext()) {
         for (auto& it : g_supporterTierTextures) {
             if (it.second.textureId != 0) {
                 glDeleteTextures(1, &it.second.textureId);
@@ -378,8 +282,8 @@ void StartSupportersFetch() {
     g_supportersFetchStopRequested.store(false, std::memory_order_release);
     try {
         g_supportersFetchThread = std::thread([]() {
-            static const std::wstring kMembershipUrl =
-                L"https://raw.githubusercontent.com/jojoe77777/toolscreen-meta/refs/heads/main/membership.json";
+            static const std::string kMembershipUrl =
+                "https://raw.githubusercontent.com/jojoe77777/toolscreen-meta/refs/heads/main/membership.json";
             static constexpr int kMinRetryDelaySeconds = 30;
             static constexpr int kMaxRetryDelaySeconds = 3600;
 

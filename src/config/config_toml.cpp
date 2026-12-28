@@ -1,7 +1,14 @@
 #include "config_toml.h"
 #include "config_defaults.h"
 #include "common/expression_parser.h"
+#include "common/number_text.h"
 #include "gui/gui.h"
+#include "input/hotkey_match.h"
+#include "platform/file_system.h"
+#include "platform/imgui_platform.h"
+#include "platform/input_settings.h"
+#include "platform/resources.h"
+#include "platform/ui_support.h"
 #include "runtime/logic_thread.h"
 #include "common/utils.h"
 #include "render/background_fit_layout.h"
@@ -118,9 +125,9 @@ bool IsLiteralZeroOrOneString(const std::string& value) {
     const size_t end = value.find_last_not_of(" \t\r\n");
     const std::string trimmed = value.substr(start, end - start + 1);
 
-    char* parseEnd = nullptr;
-    const double parsed = std::strtod(trimmed.c_str(), &parseEnd);
-    if (!parseEnd || *parseEnd != '\0') {
+    size_t length = 0;
+    const double parsed = ReadDouble(trimmed, length);
+    if (trimmed.c_str()[length] != '\0') {
         return false;
     }
 
@@ -1575,7 +1582,7 @@ void HotkeyConditionsFromToml(const toml::table& tbl, HotkeyConditions& cfg) {
     cfg.exclusions.clear();
     if (auto arr = GetArray(tbl, "exclusions")) {
         for (const auto& elem : *arr) {
-            if (auto val = elem.value<int64_t>()) { cfg.exclusions.push_back(static_cast<DWORD>(*val)); }
+            if (auto val = elem.value<int64_t>()) { cfg.exclusions.push_back(static_cast<KeyCode>(*val)); }
         }
     }
 }
@@ -1591,7 +1598,7 @@ void AltSecondaryModeFromToml(const toml::table& tbl, AltSecondaryMode& cfg) {
     cfg.keys.clear();
     if (auto arr = GetArray(tbl, "keys")) {
         for (const auto& elem : *arr) {
-            if (auto val = elem.value<int64_t>()) { cfg.keys.push_back(static_cast<DWORD>(*val)); }
+            if (auto val = elem.value<int64_t>()) { cfg.keys.push_back(static_cast<KeyCode>(*val)); }
         }
     }
     cfg.mode = GetStringOr(tbl, "mode", "");
@@ -1636,7 +1643,7 @@ void HotkeyConfigFromToml(const toml::table& tbl, HotkeyConfig& cfg) {
     cfg.keys.clear();
     if (auto arr = GetArray(tbl, "keys")) {
         for (const auto& elem : *arr) {
-            if (auto val = elem.value<int64_t>()) { cfg.keys.push_back(static_cast<DWORD>(*val)); }
+            if (auto val = elem.value<int64_t>()) { cfg.keys.push_back(static_cast<KeyCode>(*val)); }
         }
     }
 
@@ -1690,7 +1697,7 @@ void SensitivityHotkeyConfigFromToml(const toml::table& tbl, SensitivityHotkeyCo
     cfg.keys.clear();
     if (auto arr = GetArray(tbl, "keys")) {
         for (const auto& elem : *arr) {
-            if (auto val = elem.value<int64_t>()) { cfg.keys.push_back(static_cast<DWORD>(*val)); }
+            if (auto val = elem.value<int64_t>()) { cfg.keys.push_back(static_cast<KeyCode>(*val)); }
         }
     }
 
@@ -2113,19 +2120,19 @@ static bool TryParseUnicodeCodepointString(const std::string& in, uint32_t& outC
     return false;
 }
 
-static bool IsModifierVk(DWORD vk) {
+static bool IsModifierVk(KeyCode vk) {
     switch (vk) {
-    case VK_SHIFT:
-    case VK_LSHIFT:
-    case VK_RSHIFT:
-    case VK_CONTROL:
-    case VK_LCONTROL:
-    case VK_RCONTROL:
-    case VK_MENU:
-    case VK_LMENU:
-    case VK_RMENU:
-    case VK_LWIN:
-    case VK_RWIN:
+    case Key::Shift:
+    case Key::LeftShift:
+    case Key::RightShift:
+    case Key::Control:
+    case Key::LeftControl:
+    case Key::RightControl:
+    case Key::Alt:
+    case Key::LeftAlt:
+    case Key::RightAlt:
+    case Key::LeftSuper:
+    case Key::RightSuper:
         return true;
     default:
         return false;
@@ -2133,30 +2140,30 @@ static bool IsModifierVk(DWORD vk) {
 }
 
 void KeyRebindFromToml(const toml::table& tbl, KeyRebind& cfg) {
-    cfg.fromKey = static_cast<DWORD>(GetOr<int64_t>(tbl, "fromKey", 0));
-    cfg.toKey = static_cast<DWORD>(GetOr<int64_t>(tbl, "toKey", 0));
+    cfg.fromKey = static_cast<KeyCode>(GetOr<int64_t>(tbl, "fromKey", 0));
+    cfg.toKey = static_cast<KeyCode>(GetOr<int64_t>(tbl, "toKey", 0));
     cfg.enabled = GetOr(tbl, "enabled", ConfigDefaults::KEY_REBIND_ENABLED);
     cfg.cursorState = NormalizeKeyRebindCursorStateId(GetStringOr(tbl, "cursorState", kKeyRebindCursorStateAny));
     cfg.triggerOutputDisabled = GetOr(tbl, "triggerOutputDisabled", ConfigDefaults::KEY_REBIND_TRIGGER_OUTPUT_DISABLED);
     cfg.useCustomOutput = GetOr(tbl, "useCustomOutput", ConfigDefaults::KEY_REBIND_USE_CUSTOM_OUTPUT);
     cfg.baseOutputDisabled = GetOr(tbl, "baseOutputDisabled", ConfigDefaults::KEY_REBIND_BASE_OUTPUT_DISABLED);
-    cfg.customOutputVK = static_cast<DWORD>(GetOr<int64_t>(tbl, "customOutputVK", ConfigDefaults::KEY_REBIND_CUSTOM_OUTPUT_VK));
+    cfg.customOutputVK = static_cast<KeyCode>(GetOr<int64_t>(tbl, "customOutputVK", ConfigDefaults::KEY_REBIND_CUSTOM_OUTPUT_VK));
     cfg.customOutputUnicode = ConfigDefaults::KEY_REBIND_CUSTOM_OUTPUT_UNICODE;
     if (auto u = tbl["customOutputUnicode"]) {
         if (auto v = u.value<int64_t>()) {
             uint64_t vv = (uint64_t)*v;
             if (vv <= 0x10FFFFull && vv != 0 && !(vv >= 0xD800ull && vv <= 0xDFFFull)) {
-                cfg.customOutputUnicode = (DWORD)vv;
+                cfg.customOutputUnicode = (KeyCode)vv;
             }
         } else if (auto s = u.value<std::string>()) {
             uint32_t cp = 0;
             if (TryParseUnicodeCodepointString(*s, cp)) {
-                cfg.customOutputUnicode = (DWORD)cp;
+                cfg.customOutputUnicode = (KeyCode)cp;
             }
         }
     }
     cfg.customOutputScanCode =
-        static_cast<DWORD>(GetOr<int64_t>(tbl, "customOutputScanCode", ConfigDefaults::KEY_REBIND_CUSTOM_OUTPUT_SCANCODE));
+        static_cast<KeyCode>(GetOr<int64_t>(tbl, "customOutputScanCode", ConfigDefaults::KEY_REBIND_CUSTOM_OUTPUT_SCANCODE));
     cfg.baseOutputShifted = GetOr(tbl, "baseOutputShifted", ConfigDefaults::KEY_REBIND_BASE_OUTPUT_SHIFTED);
     cfg.shiftLayerEnabled = GetOr(tbl, "shiftLayerEnabled", ConfigDefaults::KEY_REBIND_SHIFT_LAYER_ENABLED);
     cfg.shiftLayerUsesCapsLock =
@@ -2164,18 +2171,18 @@ void KeyRebindFromToml(const toml::table& tbl, KeyRebind& cfg) {
     cfg.shiftLayerOutputDisabled =
         GetOr(tbl, "shiftLayerOutputDisabled", ConfigDefaults::KEY_REBIND_SHIFT_LAYER_OUTPUT_DISABLED);
     cfg.shiftLayerOutputVK =
-        static_cast<DWORD>(GetOr<int64_t>(tbl, "shiftLayerOutputVK", ConfigDefaults::KEY_REBIND_SHIFT_LAYER_OUTPUT_VK));
+        static_cast<KeyCode>(GetOr<int64_t>(tbl, "shiftLayerOutputVK", ConfigDefaults::KEY_REBIND_SHIFT_LAYER_OUTPUT_VK));
     cfg.shiftLayerOutputUnicode = ConfigDefaults::KEY_REBIND_SHIFT_LAYER_OUTPUT_UNICODE;
     if (auto su = tbl["shiftLayerOutputUnicode"]) {
         if (auto v = su.value<int64_t>()) {
             uint64_t vv = (uint64_t)*v;
             if (vv <= 0x10FFFFull && vv != 0 && !(vv >= 0xD800ull && vv <= 0xDFFFull)) {
-                cfg.shiftLayerOutputUnicode = (DWORD)vv;
+                cfg.shiftLayerOutputUnicode = (KeyCode)vv;
             }
         } else if (auto s = su.value<std::string>()) {
             uint32_t cp = 0;
             if (TryParseUnicodeCodepointString(*s, cp)) {
-                cfg.shiftLayerOutputUnicode = (DWORD)cp;
+                cfg.shiftLayerOutputUnicode = (KeyCode)cp;
             }
         }
     }
@@ -2184,7 +2191,7 @@ void KeyRebindFromToml(const toml::table& tbl, KeyRebind& cfg) {
     cfg.sourceCountsForHotkeys = GetOr(tbl, "sourceCountsForHotkeys", !IsModifierVk(cfg.fromKey));
     cfg.legacyPauseScanCode =
         GetOr(tbl, "legacyPauseScanCode",
-              cfg.toKey == VK_PAUSE || cfg.customOutputVK == VK_PAUSE || cfg.shiftLayerOutputVK == VK_PAUSE);
+              cfg.toKey == Key::Pause || cfg.customOutputVK == Key::Pause || cfg.shiftLayerOutputVK == Key::Pause);
     cfg.scrollsAgainOnRelease =
         GetOr(tbl, "scrollsAgainOnRelease",
               IsKeyRebindMouseWheelPseudoVk(cfg.toKey) || IsKeyRebindMouseWheelPseudoVk(cfg.customOutputVK) ||
@@ -2249,7 +2256,7 @@ void KeyRebindsConfigFromToml(const toml::table& tbl, KeyRebindsConfig& cfg) {
     const bool hasToggleHotkey = tbl.contains("toggleHotkey");
     if (auto arr = GetArray(tbl, "toggleHotkey")) {
         for (const auto& elem : *arr) {
-            if (auto val = elem.value<int64_t>()) { cfg.toggleHotkey.push_back(static_cast<DWORD>(*val)); }
+            if (auto val = elem.value<int64_t>()) { cfg.toggleHotkey.push_back(static_cast<KeyCode>(*val)); }
         }
     }
     if (!hasToggleHotkey) { cfg.toggleHotkey = ConfigDefaults::GetDefaultKeyRebindsToggleHotkey(); }
@@ -2265,7 +2272,7 @@ void KeyRebindsConfigFromToml(const toml::table& tbl, KeyRebindsConfig& cfg) {
     if (auto arr = GetArray(tbl, "layoutExtraKeys")) {
         for (const auto& elem : *arr) {
             if (auto val = elem.value<int64_t>()) {
-                const DWORD vk = static_cast<DWORD>(*val);
+                const KeyCode vk = static_cast<KeyCode>(*val);
                 if (vk == 0) continue;
                 if (std::find(cfg.layoutExtraKeys.begin(), cfg.layoutExtraKeys.end(), vk) != cfg.layoutExtraKeys.end()) continue;
                 cfg.layoutExtraKeys.push_back(vk);
@@ -2639,11 +2646,11 @@ void ConfigToToml(const Config& config, toml::table& out) {
 // Older versions took a held or excluded mouse button for the physical one, even while Windows swaps the buttons. This names
 // the button they meant. The last key of a hotkey comes from window messages, so its name was always right.
 static void RenameSwappedMouseButtonsInHotkeys(Config& config) {
-    const auto renameHeldKeys = [](std::vector<DWORD>& keys) {
+    const auto renameHeldKeys = [](std::vector<KeyCode>& keys) {
         for (size_t i = 0; i + 1 < keys.size(); ++i) { keys[i] = SwapLeftRightMouseButton(keys[i]); }
     };
-    const auto renameExclusions = [](std::vector<DWORD>& keys) {
-        for (DWORD& key : keys) { key = SwapLeftRightMouseButton(key); }
+    const auto renameExclusions = [](std::vector<KeyCode>& keys) {
+        for (KeyCode& key : keys) { key = SwapLeftRightMouseButton(key); }
     };
     for (HotkeyConfig& hotkey : config.hotkeys) {
         renameHeldKeys(hotkey.keys);
@@ -2667,7 +2674,7 @@ void ConfigFromToml(const toml::table& tbl, Config& config) {
     const int originalConfigVersion = config.configVersion;
     config.disableHookChaining = GetOr(tbl, "disableHookChaining", ConfigDefaults::CONFIG_DISABLE_HOOK_CHAINING);
     config.defaultMode = GetStringOr(tbl, "defaultMode", ConfigDefaults::CONFIG_DEFAULT_MODE);
-    config.fontPath = GetStringOr(tbl, "fontPath", ConfigDefaults::CONFIG_DEFAULT_GUI_FONT_PATH);
+    config.fontPath = GetStringOr(tbl, "fontPath", platform::GetDefaultFontPath());
     config.lang = GetStringOr(tbl, "lang", ConfigDefaults::CONFIG_LANG);
     config.fpsLimit = GetOr(tbl, "fpsLimit", ConfigDefaults::CONFIG_FPS_LIMIT);
     config.fpsLimitOnVulkan = GetOr(tbl, "fpsLimitOnVulkan", config.fpsLimit == 0);
@@ -2714,7 +2721,7 @@ void ConfigFromToml(const toml::table& tbl, Config& config) {
     config.guiHotkey.clear();
     if (auto arr = GetArray(tbl, "guiHotkey")) {
         for (const auto& elem : *arr) {
-            if (auto val = elem.value<int64_t>()) { config.guiHotkey.push_back(static_cast<DWORD>(*val)); }
+            if (auto val = elem.value<int64_t>()) { config.guiHotkey.push_back(static_cast<KeyCode>(*val)); }
         }
     }
     if (config.guiHotkey.empty()) { config.guiHotkey = ConfigDefaults::GetDefaultGuiHotkey(); }
@@ -2723,7 +2730,7 @@ void ConfigFromToml(const toml::table& tbl, Config& config) {
     const bool hasBorderlessHotkey = tbl.contains("borderlessHotkey");
     if (auto arr = GetArray(tbl, "borderlessHotkey")) {
         for (const auto& elem : *arr) {
-            if (auto val = elem.value<int64_t>()) { config.borderlessHotkey.push_back(static_cast<DWORD>(*val)); }
+            if (auto val = elem.value<int64_t>()) { config.borderlessHotkey.push_back(static_cast<KeyCode>(*val)); }
         }
     }
     if (!hasBorderlessHotkey) { config.borderlessHotkey = ConfigDefaults::GetDefaultBorderlessHotkey(); }
@@ -2733,7 +2740,7 @@ void ConfigFromToml(const toml::table& tbl, Config& config) {
     const bool hasImageOverlaysHotkey = tbl.contains("imageOverlaysHotkey");
     if (auto arr = GetArray(tbl, "imageOverlaysHotkey")) {
         for (const auto& elem : *arr) {
-            if (auto val = elem.value<int64_t>()) { config.imageOverlaysHotkey.push_back(static_cast<DWORD>(*val)); }
+            if (auto val = elem.value<int64_t>()) { config.imageOverlaysHotkey.push_back(static_cast<KeyCode>(*val)); }
         }
     }
     if (!hasImageOverlaysHotkey) { config.imageOverlaysHotkey = ConfigDefaults::GetDefaultImageOverlaysHotkey(); }
@@ -2742,7 +2749,7 @@ void ConfigFromToml(const toml::table& tbl, Config& config) {
     const bool hasWindowOverlaysHotkey = tbl.contains("windowOverlaysHotkey");
     if (auto arr = GetArray(tbl, "windowOverlaysHotkey")) {
         for (const auto& elem : *arr) {
-            if (auto val = elem.value<int64_t>()) { config.windowOverlaysHotkey.push_back(static_cast<DWORD>(*val)); }
+            if (auto val = elem.value<int64_t>()) { config.windowOverlaysHotkey.push_back(static_cast<KeyCode>(*val)); }
         }
     }
     if (!hasWindowOverlaysHotkey) { config.windowOverlaysHotkey = ConfigDefaults::GetDefaultWindowOverlaysHotkey(); }
@@ -2751,7 +2758,7 @@ void ConfigFromToml(const toml::table& tbl, Config& config) {
     const bool hasNinjabrainOverlayHotkey = tbl.contains("ninjabrainOverlayHotkey");
     if (auto arr = GetArray(tbl, "ninjabrainOverlayHotkey")) {
         for (const auto& elem : *arr) {
-            if (auto val = elem.value<int64_t>()) { config.ninjabrainOverlayHotkey.push_back(static_cast<DWORD>(*val)); }
+            if (auto val = elem.value<int64_t>()) { config.ninjabrainOverlayHotkey.push_back(static_cast<KeyCode>(*val)); }
         }
     }
     if (!hasNinjabrainOverlayHotkey) { config.ninjabrainOverlayHotkey = ConfigDefaults::GetDefaultNinjabrainOverlayHotkey(); }
@@ -3134,7 +3141,7 @@ void ConfigFromToml(const toml::table& tbl, Config& config) {
             }
         }
     }
-    if (!GetOr(tbl, "hotkeysFollowSwappedMouseButtons", false) && GetSystemMetrics(SM_SWAPBUTTON) != 0) {
+    if (!GetOr(tbl, "hotkeysFollowSwappedMouseButtons", false) && platform::AreMouseButtonsSwapped()) {
         RenameSwappedMouseButtonsInHotkeys(config);
     }
 
@@ -3743,42 +3750,19 @@ bool LoadConfigFromTomlFile(const std::wstring& path, Config& config) {
     return status != TomlFileLoadStatus::Unrecoverable;
 }
 
-
-#include "platform/resource.h"
-
 static std::string s_embeddedConfigCache;
 static bool s_embeddedConfigLoaded = false;
 static std::vector<NinjabrainPresetDefinition> s_embeddedNinjabrainPresetsCache;
 static bool s_embeddedNinjabrainPresetsLoaded = false;
 
 static std::string LoadEmbeddedRcDataString(int resourceId, const char* debugName) {
-    HMODULE hModule = nullptr;
-    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                            reinterpret_cast<LPCWSTR>(&LoadEmbeddedRcDataString), &hModule)) {
-        Log(std::string("ERROR: Failed to get module handle for ") + debugName);
+    const std::span<const unsigned char> data = platform::GetEmbeddedResource(resourceId);
+    if (data.empty()) {
+        Log(std::string("ERROR: Failed to find ") + debugName + " resource. Error: " + std::to_string(platform::GetLastFileError()));
         return "";
     }
 
-    HRSRC hResource = FindResourceW(hModule, MAKEINTRESOURCEW(resourceId), RT_RCDATA);
-    if (!hResource) {
-        Log(std::string("ERROR: Failed to find ") + debugName + " resource. Error: " + std::to_string(GetLastError()));
-        return "";
-    }
-
-    HGLOBAL hData = LoadResource(hModule, hResource);
-    if (!hData) {
-        Log(std::string("ERROR: Failed to load ") + debugName + " resource. Error: " + std::to_string(GetLastError()));
-        return "";
-    }
-
-    const DWORD size = SizeofResource(hModule, hResource);
-    const char* data = static_cast<const char*>(LockResource(hData));
-    if (!data || size == 0) {
-        Log(std::string("ERROR: Failed to lock ") + debugName + " resource or resource is empty");
-        return "";
-    }
-
-    return std::string(data, size);
+    return std::string(reinterpret_cast<const char*>(data.data()), data.size());
 }
 
 std::string GetEmbeddedDefaultConfigString() {
@@ -3856,6 +3840,8 @@ bool LoadEmbeddedDefaultConfig(Config& config) {
     try {
         toml::table tbl = toml::parse(configStr);
         ConfigFromToml(tbl, config);
+        // Nothing would show the animations then.
+        if (!platform::GetUiFeatures().separateCaptureImage) { config.hideAnimationsInGame = false; }
         return true;
     } catch (const toml::parse_error& e) {
         Log("ERROR: Failed to parse embedded default.toml: " + std::string(e.what()));
@@ -4017,9 +4003,9 @@ std::vector<ImageConfig> GetDefaultImagesFromEmbedded() {
 
         for (auto& image : images) {
             if (image.name == "Ninjabrain Bot" && image.path.empty()) {
-                WCHAR tempPath[MAX_PATH];
-                if (GetTempPathW(MAX_PATH, tempPath) > 0) {
-                    std::wstring nbImagePath = std::wstring(tempPath) + L"nb-overlay.png";
+                const std::wstring tempPath = platform::GetTempDirectory();
+                if (!tempPath.empty()) {
+                    std::wstring nbImagePath = tempPath + L"nb-overlay.png";
                     image.path = WideToUtf8(nbImagePath);
                 }
             }
@@ -4044,11 +4030,7 @@ CursorsConfig GetDefaultCursorsFromEmbedded() {
 
         if (auto t = GetTable(tbl, "cursors")) { CursorsConfigFromToml(*t, cursors); }
 
-        HDC hdc = GetDC(NULL);
-        int dpi = GetDeviceCaps(hdc, LOGPIXELSY);
-        ReleaseDC(NULL, hdc);
-
-        int systemCursorSize = GetSystemMetricsForDpi(SM_CYCURSOR, dpi);
+        int systemCursorSize = platform::imgui::GetDefaultCursorSize();
         systemCursorSize = std::clamp(systemCursorSize, ConfigDefaults::CURSOR_MIN_SIZE, ConfigDefaults::CURSOR_MAX_SIZE);
 
         cursors.title.cursorSize = systemCursorSize;

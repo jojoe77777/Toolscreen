@@ -1,3 +1,6 @@
+#include "platform/paths.h"
+#include "platform/text.h"
+
 namespace {
 
 wchar_t NormalizeSlash(wchar_t ch) { return ch == L'/' ? L'\\' : ch; }
@@ -14,36 +17,13 @@ bool MatchesPrefixFolded(const std::wstring& path, size_t at, const std::wstring
     return true;
 }
 
-std::wstring ResolveUserHomeDir() {
-    std::wstring home;
-
-    size_t required = 0;
-    wchar_t envValue[MAX_PATH];
-    if (_wgetenv_s(&required, envValue, MAX_PATH, L"USERPROFILE") == 0 && required > 1) {
-        home.assign(envValue, required - 1);
-    }
-
-    if (home.empty()) {
-        PWSTR profilePath = nullptr;
-        if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_Profile, 0, nullptr, &profilePath)) && profilePath) {
-            home.assign(profilePath);
-        }
-        if (profilePath) { CoTaskMemFree(profilePath); }
-    }
-
-    while (!home.empty() && (home.back() == L'\\' || home.back() == L'/')) { home.pop_back(); }
-    return home;
-}
-
 const std::wstring& CachedUserHomeDir() {
-    static const std::wstring home = ResolveUserHomeDir();
+    static const std::wstring home = platform::GetHomeDirectory();
     return home;
 }
 
 std::wstring SanitizePathForDisplayImpl(const std::wstring& path, const std::wstring& homeDir) {
     if (path.empty()) { return path; }
-
-    static const std::wstring kUsersSegment = L"\\Users\\";
 
     std::wstring result;
     result.reserve(path.size());
@@ -59,12 +39,9 @@ std::wstring SanitizePathForDisplayImpl(const std::wstring& path, const std::wst
             }
         }
 
-        if (i + 1 < path.size() && path[i + 1] == L':' && iswalpha(path[i]) &&
-            MatchesPrefixFolded(path, i + 2, kUsersSegment)) {
-            size_t cursor = i + 2 + kUsersSegment.size();
-            while (cursor < path.size() && path[cursor] != L'\\' && path[cursor] != L'/') { ++cursor; }
+        if (const size_t length = platform::MatchUserHomePrefix(path, i); length > 0) {
             result.push_back(L'~');
-            i = cursor;
+            i += length;
             continue;
         }
 
@@ -73,6 +50,11 @@ std::wstring SanitizePathForDisplayImpl(const std::wstring& path, const std::wst
     }
 
     return result;
+}
+
+bool EqualsAsciiIgnoreCase(const std::string& text, std::string_view lowerCase) {
+    return std::equal(text.begin(), text.end(), lowerCase.begin(), lowerCase.end(),
+                      [](char a, char b) { return (a >= 'A' && a <= 'Z' ? static_cast<char>(a + ('a' - 'A')) : a) == b; });
 }
 
 // Launcher and game arguments that hold a login token or identify the account.
@@ -288,8 +270,8 @@ void FindPlayer(const std::string& text, std::set<std::string>& names, std::set<
 
     // Mod loaders print the arguments before that line.
     HideAccountArgumentsImpl(text.substr(0, userAt), [&](const std::string& argument, const std::string& value) {
-        if (_stricmp(argument.c_str(), "username") == 0) { addName(value); }
-        if (_stricmp(argument.c_str(), "uuid") == 0) { addUuid(0, value); }
+        if (EqualsAsciiIgnoreCase(argument, "username")) { addName(value); }
+        if (EqualsAsciiIgnoreCase(argument, "uuid")) { addUuid(0, value); }
     });
 
     // "Steve[local:E:1a2b3c4d] logged in with entity id 1 ...": the player whose own game runs the world.

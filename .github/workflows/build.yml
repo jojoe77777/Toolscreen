@@ -45,7 +45,7 @@ jobs:
             artifact_dir: out/build-ci/bin/Release
             # The test runners only run on x64 hosts, so only this leg builds them.
             run_tests: true
-            build_targets: Toolscreen toolscreen_gui_integration_tests toolscreen_interactive_create_tests toolscreen_game_state_source_tests toolscreen_path_sanitize_tests toolscreen_background_fit_layout_tests toolscreen_startup_lifecycle_tests toolscreen_expression_parser_tests toolscreen_base64_tests toolscreen_mirror_content_scan_tests
+            build_targets: Toolscreen toolscreen_gui_integration_tests toolscreen_interactive_create_tests toolscreen_game_state_source_tests toolscreen_path_sanitize_tests toolscreen_background_fit_layout_tests toolscreen_startup_lifecycle_tests toolscreen_expression_parser_tests toolscreen_base64_tests toolscreen_cursor_decoder_tests toolscreen_mirror_content_scan_tests toolscreen_glsl_legacy_tests toolscreen_input_tests toolscreen_macos_input_tests
           - arch: arm64
             vs_arch: amd64_arm64
             configure_preset: ci-ninja-arm64
@@ -83,7 +83,7 @@ jobs:
               path: |
                 ${{ env.TOOLSCREEN_BUILD_DIR }}/_deps
                 ${{ env.TOOLSCREEN_BUILD_DIR }}/downloads
-              key: windows-${{ matrix.arch }}-build-deps-v4-${{ hashFiles('CMakeLists.txt', 'CMakePresets.json', 'src/vcpkg.json') }}
+              key: windows-${{ matrix.arch }}-build-deps-v4-${{ hashFiles('CMakeLists.txt', 'cmake/**', 'CMakePresets.json', 'src/vcpkg.json') }}
               restore-keys: |
                 windows-${{ matrix.arch }}-build-deps-v4-
 
@@ -260,7 +260,7 @@ jobs:
               path: |
                 ${{ env.TOOLSCREEN_PACKAGING_BUILD_DIR }}/_deps
                 ${{ env.TOOLSCREEN_PACKAGING_BUILD_DIR }}/downloads
-              key: windows-x64-package-deps-v2-${{ hashFiles('CMakeLists.txt', 'CMakePresets.json', 'src/vcpkg.json') }}
+              key: windows-x64-package-deps-v2-${{ hashFiles('CMakeLists.txt', 'cmake/**', 'CMakePresets.json', 'src/vcpkg.json') }}
               restore-keys: |
                 windows-x64-package-deps-v2-
 
@@ -276,7 +276,7 @@ jobs:
             uses: actions/cache@v4
             with:
               path: ~/.m2/repository
-              key: windows-maven-v2-${{ hashFiles('CMakeLists.txt') }}
+              key: windows-maven-v2-${{ hashFiles('CMakeLists.txt', 'cmake/**') }}
               restore-keys: |
                 windows-maven-v2-
 

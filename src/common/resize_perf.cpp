@@ -2,8 +2,7 @@
 
 #include "common/utils.h"
 #include "features/virtual_camera.h"
-
-#include <Windows.h>
+#include "runtime/app_state.h"
 
 #include <algorithm>
 #include <atomic>
@@ -11,8 +10,6 @@
 #include <cstdio>
 #include <cstring>
 #include <mutex>
-
-extern std::atomic<bool> g_graphicsHookDetected;
 
 namespace ResizePerf {
 namespace {
@@ -42,20 +39,7 @@ int64_t g_slowestLoadUs = 0;
 std::string g_slowestLoadName;
 unsigned g_slowestMessage = 0;
 int64_t g_slowestMessageUs = 0;
-
-const char* MessageName(unsigned message) {
-    switch (message) {
-    case WM_SIZE: return "WM_SIZE";
-    case WM_WINDOWPOSCHANGING: return "WM_WINDOWPOSCHANGING";
-    case WM_WINDOWPOSCHANGED: return "WM_WINDOWPOSCHANGED";
-    case WM_STYLECHANGED: return "WM_STYLECHANGED";
-    case WM_DISPLAYCHANGE: return "WM_DISPLAYCHANGE";
-    case WM_NCCALCSIZE: return "WM_NCCALCSIZE";
-    case WM_KEYDOWN: return "WM_KEYDOWN";
-    case WM_SYSKEYDOWN: return "WM_SYSKEYDOWN";
-    }
-    return nullptr;
-}
+std::atomic<const char* (*)(unsigned)> g_messageNamer{ nullptr };
 
 double ToMs(int64_t microseconds) { return static_cast<double>(microseconds) / kMicrosecondsPerMillisecond; }
 
@@ -94,18 +78,27 @@ void WriteReport(const char* source) {
         messageUs = g_slowestMessageUs;
     }
 
-    char messageText[16];
-    const char* messageName = MessageName(message);
-    if (!messageName) {
-        std::snprintf(messageText, sizeof(messageText), "0x%04X", message);
-        messageName = messageText;
-    }
-
     char countText[16] = "";
     const int triggerCount = g_watchTriggerCount.load(std::memory_order_acquire);
     if (triggerCount > 1) { std::snprintf(countText, sizeof(countText), " x%d", triggerCount); }
 
     char line[256];
+    const auto messageNamer = g_messageNamer.load(std::memory_order_acquire);
+    if (!messageNamer) {
+        // Only Windows measures library loads and window messages.
+        std::snprintf(line, sizeof(line), "[PERF] resize stall %.0fms after %s%s (obs=%d vcam=%d)", ToMs(g_maxFrameGapUs), source, countText,
+                      g_graphicsHookDetected.load(std::memory_order_relaxed) ? 1 : 0, IsVirtualCameraActive() ? 1 : 0);
+        Log(line);
+        return;
+    }
+
+    char messageText[16];
+    const char* messageName = messageNamer(message);
+    if (!messageName) {
+        std::snprintf(messageText, sizeof(messageText), "0x%04X", message);
+        messageName = messageText;
+    }
+
     std::snprintf(line, sizeof(line),
                   "[PERF] resize stall %.0fms after %s%s (obs=%d vcam=%d): LoadLibrary %d calls %.1fms (%d already loaded), slowest ",
                   ToMs(g_maxFrameGapUs), source, countText, g_graphicsHookDetected.load(std::memory_order_relaxed) ? 1 : 0,
@@ -120,6 +113,8 @@ void WriteReport(const char* source) {
 int64_t NowUs() {
     return std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
+
+void SetMessageNamer(const char* (*namer)(unsigned message)) { g_messageNamer.store(namer, std::memory_order_release); }
 
 bool Watching() {
     const int64_t until = g_watchUntilUs.load(std::memory_order_acquire);

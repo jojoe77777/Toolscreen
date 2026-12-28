@@ -70,7 +70,7 @@ AnimatedTextureResolveResult<TextureInstance> ResolveAnimatedTexture(TextureInst
     const auto now = std::chrono::steady_clock::now();
     const auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(now - inst.lastFrameTime).count();
     const uint64_t cyclePositionMs = inst.totalAnimationDurationMs > 0
-                                         ? static_cast<uint64_t>((std::max)(int64_t{ 0 }, elapsedMs)) % inst.totalAnimationDurationMs
+                                         ? static_cast<uint64_t>((std::max)(int64_t{ 0 }, int64_t{ elapsedMs })) % inst.totalAnimationDurationMs
                                          : 0;
     auto frameIt = std::upper_bound(inst.frameEndTimesMs.begin(), inst.frameEndTimesMs.end(), cyclePositionMs);
     size_t resolvedFrame = static_cast<size_t>(std::distance(inst.frameEndTimesMs.begin(), frameIt));

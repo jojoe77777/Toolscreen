@@ -6,14 +6,12 @@
 #include "common/mode_dimensions.h"
 #include "features/fake_cursor.h"
 #include "imgui_cache.h"
-#include "imgui_impl_opengl3.h"
-#include "imgui_impl_win32.h"
 #include "imgui_input_queue.h"
 #include "imgui_stdlib.h"
+#include "runtime/app_state.h"
 #include "runtime/logic_thread.h"
 #include "render/mirror_thread.h"
 #include "common/profiler.h"
-#include "render/obs_thread.h"
 #include "render/render.h"
 #include "render/render_backend.h"
 #include "render/vulkan/vulkan_renderer.h"
@@ -27,18 +25,27 @@
 #include "features/ninjabrain_client.h"
 #include "features/virtual_camera.h"
 #include "features/window_overlay.h"
-#include "hooks/input_hook.h"
+#include "input/hotkey_match.h"
+#include "input/rebinds.h"
+#include "platform/browser_backend.h"
+#include "platform/cursor.h"
+#include "platform/game_window.h"
+#include "platform/gl_platform.h"
+#include "platform/http_client.h"
+#include "platform/imgui_input.h"
+#include "platform/input_settings.h"
+#include "platform/keyboard.h"
+#include "platform/paths.h"
+#include "platform/process.h"
+#include "platform/shell.h"
+#include "platform/ui_support.h"
 
 #include <GL/glew.h>
-#include <ShlObj.h>
-#include <shellapi.h>
-#include <Shlwapi.h>
 #include <algorithm>
 #include <atomic>
 #include <cctype>
 #include <chrono>
 #include <cmath>
-#include <commdlg.h>
 #include <cstring>
 #include <cstdint>
 #include <cstdlib>
@@ -57,23 +64,15 @@
 #include <thread>
 #include <unordered_set>
 #include <unordered_map>
-#include <winhttp.h>
-#include <windowsx.h>
 
-#pragma comment(lib, "Shlwapi.lib")
-#pragma comment(lib, "Winhttp.lib")
+static constexpr const char* DISCORD_URL = "https://discord.gg/A2v6bCJg6K";
 
-static constexpr const wchar_t* DISCORD_URL = L"https://discord.gg/A2v6bCJg6K";
-
-void ApplyKeyRepeatSettings();
 bool ContainsTextIgnoreCase(std::string_view haystack, std::string_view needle);
 void RecordConfigSearchSectionInteractionRect(const char* id);
 
 #ifdef TOOLSCREEN_GUI_INTEGRATION_TESTS
 bool ConsumeGuiTestConfigSearchQueryRequest(std::string& outQuery);
 #endif
-
-extern std::atomic<bool> g_gameWindowActive;
 
 static constexpr float spinnerHoldDelay = 0.2f;
 static constexpr float spinnerHoldInterval = 0.01f;
@@ -280,6 +279,25 @@ void SetNextSettingsModalCentered(ImGuiCond condition = ImGuiCond_Always) {
         return value;
     }
 
+    // The options that the pages and the search show.
+    bool ShowSeparateCapture(bool storedValueIsOn) { return ShowOption(platform::GetUiFeatures().separateCaptureImage, storedValueIsOn); }
+    bool ShowHideAnimations() { return ShowSeparateCapture(g_config.hideAnimationsInGame); }
+    bool ShowPointerSpeed() { return ShowOption(platform::GetUiFeatures().pointerSpeed, g_config.windowsMouseSpeed != 0); }
+    bool ShowCursorEscape() { return ShowOption(platform::GetUiFeatures().cursorEscape, false); }
+    bool ShowSystemAltTab() { return ShowOption(platform::GetUiFeatures().systemWindowSwitch, g_config.keyRebinds.allowSystemAltTab); }
+    bool ShowSystemAltF4() { return ShowOption(platform::GetUiFeatures().systemQuitShortcut, g_config.keyRebinds.allowSystemAltF4); }
+    bool ShowCapsLockSuppression() {
+        return ShowOption(platform::GetUiFeatures().capsLockSuppression, g_config.keyRebinds.suppressCapsLockToggle);
+    }
+    bool ShowHookChaining() { return ShowOption(platform::GetUiFeatures().hookChaining, g_config.disableHookChaining); }
+
+    template <typename Item> bool IsOnForAny(const std::vector<Item>& items, bool Item::*value) {
+        return std::any_of(items.begin(), items.end(), [value](const Item& item) { return item.*value; });
+    }
+
+    // Empty terms match nothing.
+    std::string_view SearchTerm(bool shown, const char* text) { return shown ? std::string_view(text) : std::string_view(); }
+
     // Terms after this one keep a page visible, but the search first opens a page that matches without them.
     constexpr std::string_view kSearchDetails = "\x01";
     bool s_searchDetailsCount = true;
@@ -443,6 +461,8 @@ void SetNextSettingsModalCentered(ImGuiCond condition = ImGuiCond_Always) {
     }
 
     bool MatchesConfigNestedTabSearch(ConfigNestedTabId nestedTab, std::string_view query) {
+        const platform::UiFeatures& ui = platform::GetUiFeatures();
+        const bool windowInteraction = ShowOption(ui.windowInteraction, IsOnForAny(g_config.windowOverlays, &WindowOverlayConfig::enableInteraction));
         switch (nestedTab) {
         case ConfigNestedTabId::None:
             return false;
@@ -544,7 +564,7 @@ void SetNextSettingsModalCentered(ImGuiCond condition = ImGuiCond_Always) {
                 trc("button.validate"),
                 trc("label.opacity"),
                 trc("images.pixelated_scaling"),
-                trc("images.only_on_my_screen"),
+                SearchTerm(ShowSeparateCapture(IsOnForAny(g_config.images, &ImageConfig::onlyOnMyScreen)), trc("images.only_on_my_screen")),
                 trc("label.width"),
                 trc("label.height"),
                 trc("images.relative_sizing"),
@@ -582,14 +602,14 @@ void SetNextSettingsModalCentered(ImGuiCond condition = ImGuiCond_Always) {
                 trc("window.overlays_rendering"),
                 trc("window.overlays_cropping"),
                 trc("window.overlays_capture_settings"),
-                trc("window.overlays_interaction"),
+                SearchTerm(windowInteraction, trc("window.overlays_interaction")),
                 trc("window.overlays_background"),
                 trc("window.overlays_color_keying"),
                 trc("window.overlays_border"),
                 "window overlay",
                 "window overlays",
                 "capture window",
-                "interaction",
+                SearchTerm(windowInteraction, "interaction"),
                 kSearchDetails,
                 trc("window.overlays_name"),
                 trc("window.overlays_choose_window"),
@@ -598,7 +618,8 @@ void SetNextSettingsModalCentered(ImGuiCond condition = ImGuiCond_Always) {
                 trc("window.overlays_match_priority_title_executable"),
                 trc("label.opacity"),
                 trc("window.overlays_pixelated_scaling"),
-                trc("window.overlays_only_on_my_screen"),
+                SearchTerm(ShowSeparateCapture(IsOnForAny(g_config.windowOverlays, &WindowOverlayConfig::onlyOnMyScreen)),
+                           trc("window.overlays_only_on_my_screen")),
                 trc("label.scale"),
                 trc("mirrors.separate_x_y"),
                 trc("label.relative_to"),
@@ -610,9 +631,10 @@ void SetNextSettingsModalCentered(ImGuiCond condition = ImGuiCond_Always) {
                 trc("label.crop_to_height"),
                 trc("label.fps"),
                 trc("window.overlays_search_interval"),
-                trc("window.overlays_capture_method"),
-                trc("window.overlays_force_update"),
-                trc("window.overlays_enable_interaction"),
+                SearchTerm(ui.windowCaptureMethods, trc("window.overlays_capture_method")),
+                SearchTerm(ShowOption(ui.windowForceUpdate, IsOnForAny(g_config.windowOverlays, &WindowOverlayConfig::forceUpdate)),
+                           trc("window.overlays_force_update")),
+                SearchTerm(windowInteraction, trc("window.overlays_enable_interaction")),
                 trc("window.overlays_enable_background"),
                 trc("window.overlays_bg_color"),
                 trc("window.overlays_bg_opacity"),
@@ -660,7 +682,8 @@ void SetNextSettingsModalCentered(ImGuiCond condition = ImGuiCond_Always) {
                 trc("label.height"),
                 trc("label.opacity"),
                 trc("browser.overlays_pixelated_scaling"),
-                trc("browser.overlays_only_on_my_screen"),
+                SearchTerm(ShowSeparateCapture(IsOnForAny(g_config.browserOverlays, &BrowserOverlayConfig::onlyOnMyScreen)),
+                           trc("browser.overlays_only_on_my_screen")),
                 trc("label.scale"),
                 trc("label.relative_to"),
                 trc("window.overlays_crop_top"),
@@ -674,8 +697,8 @@ void SetNextSettingsModalCentered(ImGuiCond condition = ImGuiCond_Always) {
                 trc("browser.overlays_transparent_background"),
                 trc("browser.overlays_reload_on_update"),
                 trc("browser.overlays_mute_audio"),
-                trc("browser.overlays_hardware_acceleration"),
-                trc("browser.overlays_allow_system_media_keys"),
+                SearchTerm(ui.browserHardwareAcceleration, trc("browser.overlays_hardware_acceleration")),
+                SearchTerm(ui.browserMediaKeys, trc("browser.overlays_allow_system_media_keys")),
                 trc("browser.overlays_enable_background"),
                 trc("browser.overlays_bg_color"),
                 trc("browser.overlays_bg_opacity"),
@@ -725,8 +748,8 @@ void SetNextSettingsModalCentered(ImGuiCond condition = ImGuiCond_Always) {
                 trc("ninjabrain.all_modes"),
                 trc("ninjabrain.opacity"),
                 trc("ninjabrain.bg_opacity"),
-                trc("ninjabrain.only_on_my_screen"),
-                trc("ninjabrain.only_on_obs"),
+                SearchTerm(ShowSeparateCapture(g_config.ninjabrainOverlay.onlyOnMyScreen), trc("ninjabrain.only_on_my_screen")),
+                SearchTerm(ShowSeparateCapture(g_config.ninjabrainOverlay.onlyOnObs), trc("ninjabrain.only_on_obs")),
                 trc("ninjabrain.hide_if_stale"),
                 trc("ninjabrain.hide_if_stale_delay"),
                 trc("ninjabrain.font"),
@@ -805,8 +828,8 @@ void SetNextSettingsModalCentered(ImGuiCond condition = ImGuiCond_Always) {
                 trc("inputs.mouse_settings"),
                 trc("inputs.cursor_configuration"),
                 trc("label.mouse_sensitivity"),
-                trc("label.windows_mouse_speed"),
-                trc("label.let_cursor_escape_window"),
+                SearchTerm(ShowPointerSpeed(), trc("label.windows_mouse_speed")),
+                SearchTerm(ShowCursorEscape(), trc("label.let_cursor_escape_window")),
                 trc("label.confine_cursor"),
                 trc("inputs.enable_custom_cursors"),
                 trc("inputs.cursor"),
@@ -817,7 +840,7 @@ void SetNextSettingsModalCentered(ImGuiCond condition = ImGuiCond_Always) {
                 "custom cursor",
                 "mouse sensitivity",
                 "crosshair",
-                "windows mouse speed",
+                SearchTerm(ShowPointerSpeed(), "windows mouse speed"),
                 "confine cursor",
                 kSearchDetails,
                 trc("inputs.configure_cursors_for_different_game_states"),
@@ -830,8 +853,8 @@ void SetNextSettingsModalCentered(ImGuiCond condition = ImGuiCond_Always) {
                 trc("button.reset_defaults"),
                 trc("cursor_trail.section_title"),
                 trc("cursor_trail.enabled"),
-                trc("cursor_trail.only_on_my_screen"),
-                trc("cursor_trail.only_on_obs"),
+                SearchTerm(ShowSeparateCapture(g_config.cursorTrail.onlyOnMyScreen), trc("cursor_trail.only_on_my_screen")),
+                SearchTerm(ShowSeparateCapture(g_config.cursorTrail.onlyOnObs), trc("cursor_trail.only_on_obs")),
                 trc("cursor_trail.lifetime_ms"),
                 trc("cursor_trail.stamp_spacing"),
                 trc("cursor_trail.color"),
@@ -864,8 +887,8 @@ void SetNextSettingsModalCentered(ImGuiCond condition = ImGuiCond_Always) {
                 trc("inputs.key_repeat_delay"),
                 trc("inputs.enable_key_rebinding"),
                 trc("inputs.resolve_rebind_targets_for_hotkeys"),
-                trc("inputs.allow_system_alt_tab"),
-                trc("inputs.allow_system_alt_f4"),
+                SearchTerm(ShowSystemAltTab(), trc("inputs.allow_system_alt_tab")),
+                SearchTerm(ShowSystemAltF4(), trc("inputs.allow_system_alt_f4")),
                 trc("inputs.rebind_indicator"),
                 trc("inputs.indicator_position"),
                 "keyboard",
@@ -875,7 +898,7 @@ void SetNextSettingsModalCentered(ImGuiCond condition = ImGuiCond_Always) {
                 "keybind",
                 "typing",
                 kSearchDetails,
-                trc("inputs.suppress_caps_lock_toggle"),
+                SearchTerm(ShowCapsLockSuppression(), trc("inputs.suppress_caps_lock_toggle")),
                 trc("inputs.indicator_when_active"),
                 trc("inputs.indicator_when_inactive"),
                 trc("inputs.indicator_both_states"),
@@ -973,14 +996,14 @@ void SetNextSettingsModalCentered(ImGuiCond condition = ImGuiCond_Always) {
                 trc("hotkeys.gui_hotkey"),
                 trc("label.overlay_visibility_hotkeys"),
                 trc("hotkeys.window_hotkeys"),
-                trc("label.display_settings"),
+                SearchTerm(ShowHideAnimations(), trc("label.display_settings")),
                 trc("label.font"),
                 "other",
                 "settings",
                 "hotkey",
                 "font",
-                "display",
-                "animation",
+                SearchTerm(ShowHideAnimations(), "display"),
+                SearchTerm(ShowHideAnimations(), "animation"),
                 kSearchDetails,
                 trc("hotkeys.gui_hotkey_open_close"),
                 trc("label.toggle_image_overlays"),
@@ -990,7 +1013,7 @@ void SetNextSettingsModalCentered(ImGuiCond condition = ImGuiCond_Always) {
                 trc("label.status"),
                 trc("general.go_borderless"),
                 trc("settings.auto_borderless"),
-                trc("label.hide_animations_in_game"),
+                SearchTerm(ShowHideAnimations(), trc("label.hide_animations_in_game")),
                 trc("startup_indicator.section"),
                 trc("startup_indicator.none"),
                 trc("startup_indicator.shortcut_reminder"),
@@ -1002,7 +1025,7 @@ void SetNextSettingsModalCentered(ImGuiCond condition = ImGuiCond_Always) {
                 trc("label.scale"),
                 "bind",
                 "borderless",
-                "hide animations",
+                SearchTerm(ShowHideAnimations(), "hide animations"),
                 "ninjabrain",
                 "startup indicator",
                 "launch",
@@ -1202,7 +1225,7 @@ void SetNextSettingsModalCentered(ImGuiCond condition = ImGuiCond_Always) {
                 trc("settings.debug_options"),
                 trc("settings.debug_mpeg_video_memory"),
                 trc("settings.advanced_logging"),
-                trc("settings.hide_animations_in_game"),
+                SearchTerm(ShowHideAnimations(), trc("settings.hide_animations_in_game")),
                 trc("settings.enable_virtual_camera"),
                 trc("settings.capture_fake_cursor_overlay"),
                 trc("settings.auto_borderless"),
@@ -1245,7 +1268,7 @@ void SetNextSettingsModalCentered(ImGuiCond condition = ImGuiCond_Always) {
                 trc("settings.mirrors_match_colorspace"),
                 trc("settings.mirrors_assume_srgb"),
                 trc("settings.mirrors_assume_linear"),
-                trc("settings.disable_hook_chaining"),
+                SearchTerm(ShowHookChaining(), trc("settings.disable_hook_chaining")),
                 trc("settings.debug_mpeg_video_memory_uploaded_clips"),
                 trc("settings.debug_mpeg_video_memory_uploaded_textures"),
                 trc("settings.debug_mpeg_video_memory_vram"),
@@ -1583,13 +1606,13 @@ void SetNextSettingsModalCentered(ImGuiCond condition = ImGuiCond_Always) {
         s_forcedSettingsInputsSubTabLabel = GetConfigInputsSubTabLabel(searchMatch->inputsSubTab);
     }
 
-    ImTextureID ResolveHeaderIconTexture(GLuint& glTexture, HGLRC& lastContext, int resourceId) {
+    ImTextureID ResolveHeaderIconTexture(GLuint& glTexture, platform::gl::Context& lastContext, int resourceId) {
         if (GetRenderBackend() == RenderBackend::Vulkan) {
             uintptr_t texture = 0;
             return VulkanRenderer::GetBundledGuiTexture(resourceId, texture) ? static_cast<ImTextureID>(texture) : ImTextureID(0);
         }
 
-        const HGLRC currentContext = wglGetCurrentContext();
+        const platform::gl::Context currentContext = platform::gl::GetCurrentContext();
         if (currentContext != lastContext) {
             glTexture = 0;
             lastContext = currentContext;
@@ -1693,7 +1716,7 @@ void SetNextSettingsModalCentered(ImGuiCond condition = ImGuiCond_Always) {
 
 std::vector<FontPickerOption> BuildFontPickerOptions(std::initializer_list<FontPickerOption> leadingOptions = {}) {
     const std::vector<SystemFontAsset>& systemFonts = GetSystemFontAssets();
-    const std::string& defaultGuiFontPath = ConfigDefaults::CONFIG_DEFAULT_GUI_FONT_PATH;
+    const std::string& defaultGuiFontPath = platform::GetDefaultFontPath();
 
     std::vector<FontPickerOption> options;
     options.reserve(leadingOptions.size() + 1 + GetBundledFontAssets().size() + systemFonts.size());
@@ -1868,21 +1891,6 @@ bool ApplyFontPickerPathValue(FontPickerUiState& state, const std::vector<FontPi
     return true;
 }
 
-HWND GetSafeFileDialogOwner(HWND ownerHwnd) {
-    if (ownerHwnd == nullptr || !IsWindow(ownerHwnd)) {
-        return nullptr;
-    }
-
-    HWND foreground = GetForegroundWindow();
-    DWORD ownerThreadId = GetWindowThreadProcessId(ownerHwnd, nullptr);
-    DWORD currentThreadId = GetCurrentThreadId();
-    if (foreground == ownerHwnd || ownerThreadId == currentThreadId) {
-        return ownerHwnd;
-    }
-
-    return nullptr;
-}
-
 std::optional<std::string> BrowseForFontPath(const char* dialogTitle, const std::string& currentPath, const std::string& draftPath) {
     auto resolveCandidatePath = [](const std::string& rawPath) -> std::filesystem::path {
         if (rawPath.empty()) {
@@ -1945,7 +1953,8 @@ std::optional<std::string> BrowseForFontPath(const char* dialogTitle, const std:
         tryUseCandidateAsSelectedFile(resolvedCurrentPath, selectedFile);
     }
 
-    std::wstring initialDir = L"C:\\Windows\\Fonts";
+    std::wstring initialDir;
+    if (const std::vector<std::wstring> systemDirs = platform::GetSystemFontDirectories(); !systemDirs.empty()) { initialDir = systemDirs.front(); }
     if (!g_toolscreenPath.empty()) {
         initialDir = (std::filesystem::path(g_toolscreenPath) / "fonts").wstring();
     }
@@ -1956,42 +1965,22 @@ std::optional<std::string> BrowseForFontPath(const char* dialogTitle, const std:
         initialDir = candidateInitialDir;
     }
 
-    OPENFILENAMEW ofn = {};
-    std::vector<wchar_t> selectedFileBuffer(32768, L'\0');
-    if (!selectedFile.empty() && selectedFile.size() < selectedFileBuffer.size()) {
-        wcsncpy_s(selectedFileBuffer.data(), selectedFileBuffer.size(), selectedFile.c_str(), _TRUNCATE);
-    }
+    platform::FileDialogOptions dialog;
+    dialog.title = Utf8ToWide(dialogTitle == nullptr ? "Select Font" : std::string(dialogTitle));
+    dialog.initialDirectory = initialDir;
+    dialog.selectedFile = selectedFile;
+    dialog.filters = { { L"Font Files (*.ttf;*.otf;*.ttc)", { L"ttf", L"otf", L"ttc" } }, { L"All Files (*.*)", {} } };
 
-    std::wstring dialogTitleWide = Utf8ToWide(dialogTitle == nullptr ? "Select Font" : std::string(dialogTitle));
-    static constexpr wchar_t kFilter[] = L"Font Files (*.ttf;*.otf;*.ttc)\0*.ttf;*.otf;*.ttc\0All Files (*.*)\0*.*\0";
-
-    ofn.lStructSize = sizeof(ofn);
-    ofn.hwndOwner = GetSafeFileDialogOwner(g_minecraftHwnd.load());
-    ofn.lpstrFile = selectedFileBuffer.data();
-    ofn.nMaxFile = static_cast<DWORD>(selectedFileBuffer.size());
-    ofn.lpstrFilter = kFilter;
-    ofn.nFilterIndex = 1;
-    ofn.lpstrTitle = dialogTitleWide.c_str();
-    ofn.Flags = OFN_PATHMUSTEXIST | OFN_FILEMUSTEXIST | OFN_NOCHANGEDIR;
-    ofn.lpstrInitialDir = initialDir.empty() ? nullptr : initialDir.c_str();
-
-    if (!GetOpenFileNameW(&ofn)) {
-        DWORD dialogError = CommDlgExtendedError();
-        if (dialogError == FNERR_INVALIDFILENAME && !selectedFileBuffer.empty() && selectedFileBuffer[0] != L'\0') {
-            selectedFileBuffer[0] = L'\0';
-            if (GetOpenFileNameW(&ofn)) {
-                return WideToUtf8(selectedFileBuffer.data());
-            }
-            dialogError = CommDlgExtendedError();
-        }
-        if (dialogError != 0) {
+    const platform::FileDialogResult selection = platform::ShowFileDialog(dialog);
+    if (!selection.chosen) {
+        if (selection.error != 0) {
             Log("Font picker dialog failed for '" + std::string(dialogTitle == nullptr ? "Select Font" : dialogTitle) +
-                "' with CommDlgExtendedError=" + std::to_string(dialogError));
+                "' with CommDlgExtendedError=" + std::to_string(selection.error));
         }
         return std::nullopt;
     }
 
-    return WideToUtf8(selectedFileBuffer.data());
+    return WideToUtf8(selection.path);
 }
 
 bool RenderFontPickerCombo(const char* comboId, float width, const std::vector<FontPickerOption>& options, std::string& currentPath,
@@ -2461,54 +2450,25 @@ struct UploadUiState {
 };
 
 struct MclogsUploadEndpoint {
-    const wchar_t* apiUrl = nullptr;
+    const char* apiUrl = nullptr;
     const char* serviceName = nullptr;
 };
 
 std::mutex s_uploadUiMutex;
 UploadUiState s_debugInfoUploadUiState;
 
-constexpr MclogsUploadEndpoint kPrimaryMclogsUploadEndpoint{ L"https://api.mclo.gs/1/log", "api.mclo.gs" };
-constexpr MclogsUploadEndpoint kFallbackMclogsUploadEndpoint{ L"https://api.mclogs.minestrator.com/1/log",
+constexpr MclogsUploadEndpoint kPrimaryMclogsUploadEndpoint{ "https://api.mclo.gs/1/log", "api.mclo.gs" };
+constexpr MclogsUploadEndpoint kFallbackMclogsUploadEndpoint{ "https://api.mclogs.minestrator.com/1/log",
                                                               "api.mclogs.minestrator.com" };
 constexpr size_t kMclogsMaxContentBytes = 10u * 1024u * 1024u;
 constexpr size_t kMclogsMaxContentLines = 25000u;
 constexpr size_t kMclogsMaxResponseBytes = 1u * 1024u * 1024u;
-
-struct HttpJsonResponse {
-    DWORD statusCode = 0;
-    std::string contentType;
-    std::string body;
-};
 
 size_t CountTextLines(const std::string& text) {
     if (text.empty()) {
         return 0;
     }
     return static_cast<size_t>(std::count(text.begin(), text.end(), '\n')) + 1;
-}
-
-std::string QueryWinHttpHeaderString(HINTERNET request, DWORD headerQuery) {
-    DWORD bufferSize = 0;
-    if (WinHttpQueryHeaders(request, headerQuery, WINHTTP_HEADER_NAME_BY_INDEX, WINHTTP_NO_OUTPUT_BUFFER, &bufferSize,
-                            WINHTTP_NO_HEADER_INDEX)) {
-        return std::string();
-    }
-
-    if (GetLastError() != ERROR_INSUFFICIENT_BUFFER || bufferSize == 0) {
-        return std::string();
-    }
-
-    std::wstring buffer(bufferSize / sizeof(wchar_t), L'\0');
-    if (!WinHttpQueryHeaders(request, headerQuery, WINHTTP_HEADER_NAME_BY_INDEX, buffer.data(), &bufferSize,
-                             WINHTTP_NO_HEADER_INDEX)) {
-        return std::string();
-    }
-
-    if (!buffer.empty() && buffer.back() == L'\0') {
-        buffer.pop_back();
-    }
-    return WideToUtf8(buffer);
 }
 
 std::string UrlEncodeFormField(const std::string& value) {
@@ -2538,11 +2498,11 @@ std::string FormatResponseBodyForLog(const std::string& responseBody) {
     return RedactMclogsResponse(responseBody);
 }
 
-bool IsSuccessfulHttpStatusCode(DWORD statusCode) {
+bool IsSuccessfulHttpStatusCode(unsigned int statusCode) {
     return statusCode >= 200 && statusCode < 300;
 }
 
-void LogMclogsHttpResponse(const char* serviceName, const HttpJsonResponse& response) {
+void LogMclogsHttpResponse(const char* serviceName, const platform::HttpResponse& response) {
     Log(std::string(serviceName) + " response HTTP status: " +
         (response.statusCode == 0 ? std::string("<unavailable>") : std::to_string(response.statusCode)));
     Log(std::string(serviceName) + " response content type: " +
@@ -2609,142 +2569,23 @@ std::string ExtractMclogsErrorMessage(const std::string& responseBody) {
     return responseBody.substr(0, kMaxErrorLength) + "...";
 }
 
-bool HttpPostToString(const std::wstring& url, const std::wstring& requestHeaders, const std::string& requestBody,
-                      HttpJsonResponse& outResponse, std::string& outError) {
-    outResponse = {};
-    URL_COMPONENTS urlComp{};
-    urlComp.dwStructSize = sizeof(urlComp);
-    urlComp.dwSchemeLength = static_cast<DWORD>(-1);
-    urlComp.dwHostNameLength = static_cast<DWORD>(-1);
-    urlComp.dwUrlPathLength = static_cast<DWORD>(-1);
-    urlComp.dwExtraInfoLength = static_cast<DWORD>(-1);
-
-    if (!WinHttpCrackUrl(url.c_str(), 0, 0, &urlComp)) {
-        outError = "WinHttpCrackUrl failed";
-        return false;
-    }
-    if (!urlComp.lpszHostName || urlComp.dwHostNameLength == 0 ||
-        (urlComp.nScheme != INTERNET_SCHEME_HTTP && urlComp.nScheme != INTERNET_SCHEME_HTTPS)) {
-        outError = "URL must contain an HTTP or HTTPS host";
+bool HttpPostToString(const platform::HttpRequest& request, platform::HttpResponse& outResponse, std::string& outError) {
+    if (!platform::SendHttpRequest(request, outResponse, outError)) {
         return false;
     }
 
-    const std::wstring host(urlComp.lpszHostName, urlComp.dwHostNameLength);
-    std::wstring path(urlComp.lpszUrlPath ? std::wstring(urlComp.lpszUrlPath, urlComp.dwUrlPathLength) : L"/");
-    if (urlComp.lpszExtraInfo && urlComp.dwExtraInfoLength > 0) {
-        path.append(urlComp.lpszExtraInfo, urlComp.dwExtraInfoLength);
-    }
-
-    HINTERNET hSession = WinHttpOpen(L"Toolscreen/1.0", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_NO_PROXY_NAME,
-                                     WINHTTP_NO_PROXY_BYPASS, 0);
-    if (!hSession) {
-        outError = "WinHttpOpen failed";
+    if (!IsSuccessfulHttpStatusCode(outResponse.statusCode)) {
+        const std::string responseError = ExtractMclogsErrorMessage(outResponse.body);
+        outError = "HTTP status " + std::to_string(outResponse.statusCode);
+        if (!outResponse.contentType.empty()) {
+            outError += " (" + outResponse.contentType + ")";
+        }
+        if (!responseError.empty()) {
+            outError += ": " + responseError;
+        }
         return false;
     }
-
-    WinHttpSetTimeouts(hSession, 5000, 5000, 10000, 10000);
-
-    HINTERNET hConnect = WinHttpConnect(hSession, host.c_str(), urlComp.nPort, 0);
-    if (!hConnect) {
-        WinHttpCloseHandle(hSession);
-        outError = "WinHttpConnect failed";
-        return false;
-    }
-
-    DWORD requestFlags = 0;
-    if (urlComp.nScheme == INTERNET_SCHEME_HTTPS) {
-        requestFlags |= WINHTTP_FLAG_SECURE;
-    }
-
-    HINTERNET hRequest = WinHttpOpenRequest(hConnect, L"POST", path.c_str(), nullptr, WINHTTP_NO_REFERER,
-                                            WINHTTP_DEFAULT_ACCEPT_TYPES, requestFlags);
-    if (!hRequest) {
-        WinHttpCloseHandle(hConnect);
-        WinHttpCloseHandle(hSession);
-        outError = "WinHttpOpenRequest failed";
-        return false;
-    }
-
-    bool ok = false;
-    do {
-        if (requestBody.size() > std::numeric_limits<DWORD>::max()) {
-            outError = "HTTP request body is too large";
-            break;
-        }
-        const DWORD requestSize = static_cast<DWORD>(requestBody.size());
-        if (!WinHttpSendRequest(hRequest, requestHeaders.c_str(), static_cast<DWORD>(-1L), const_cast<char*>(requestBody.data()), requestSize,
-                                requestSize, 0)) {
-            outError = "WinHttpSendRequest failed";
-            break;
-        }
-
-        if (!WinHttpReceiveResponse(hRequest, nullptr)) {
-            outError = "WinHttpReceiveResponse failed";
-            break;
-        }
-
-        DWORD statusCode = 0;
-        DWORD statusCodeSize = sizeof(statusCode);
-        if (!WinHttpQueryHeaders(hRequest, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_HEADER_NAME_BY_INDEX,
-                                 &statusCode, &statusCodeSize, WINHTTP_NO_HEADER_INDEX)) {
-            outError = "WinHttpQueryHeaders(status) failed";
-            break;
-        }
-
-        outResponse.statusCode = statusCode;
-        outResponse.contentType = QueryWinHttpHeaderString(hRequest, WINHTTP_QUERY_CONTENT_TYPE);
-
-        outResponse.body.clear();
-        while (true) {
-            DWORD bytesAvailable = 0;
-            if (!WinHttpQueryDataAvailable(hRequest, &bytesAvailable)) {
-                outError = "WinHttpQueryDataAvailable failed";
-                break;
-            }
-            if (bytesAvailable == 0) {
-                break;
-            }
-            if (outResponse.body.size() > kMclogsMaxResponseBytes ||
-                bytesAvailable > kMclogsMaxResponseBytes - outResponse.body.size()) {
-                outError = "HTTP response exceeded the size limit";
-                break;
-            }
-
-            std::string chunk;
-            chunk.resize(bytesAvailable);
-            DWORD bytesRead = 0;
-            if (!WinHttpReadData(hRequest, chunk.data(), bytesAvailable, &bytesRead)) {
-                outError = "WinHttpReadData failed";
-                break;
-            }
-
-            chunk.resize(bytesRead);
-            outResponse.body += chunk;
-        }
-
-        if (!outError.empty()) {
-            break;
-        }
-
-        if (statusCode < 200 || statusCode >= 300) {
-            const std::string responseError = ExtractMclogsErrorMessage(outResponse.body);
-            outError = "HTTP status " + std::to_string(statusCode);
-            if (!outResponse.contentType.empty()) {
-                outError += " (" + outResponse.contentType + ")";
-            }
-            if (!responseError.empty()) {
-                outError += ": " + responseError;
-            }
-            break;
-        }
-
-        ok = true;
-    } while (false);
-
-    WinHttpCloseHandle(hRequest);
-    WinHttpCloseHandle(hConnect);
-    WinHttpCloseHandle(hSession);
-    return ok;
+    return true;
 }
 
 bool ReadTextFileToString(const std::wstring& path, std::string& outContents, std::string& outError) {
@@ -2903,7 +2744,7 @@ bool BuildDebugInfoUploadText(std::string& outBundle, std::string& outError) {
     // Before anything is hidden or cut out. Most launchers pass the name on the command line, the others leave it to the log.
     std::set<std::string> playerNames;
     std::set<std::string> playerUuids;
-    FindPlayer(WideToUtf8(GetCommandLineW()), playerNames, playerUuids);
+    FindPlayer(WideToUtf8(platform::GetCommandLineText()), playerNames, playerUuids);
     FindPlayer(minecraftLogText, playerNames, playerUuids);
     const auto hidePlayer = [&](const std::string& text) { return HidePlayer(text, playerNames, playerUuids); };
 
@@ -2938,7 +2779,7 @@ bool BuildDebugInfoUploadText(std::string& outBundle, std::string& outError) {
     return true;
 }
 
-bool ParseMclogsUploadResponse(const HttpJsonResponse& response, std::string& outShareUrl, std::string& outError) {
+bool ParseMclogsUploadResponse(const platform::HttpResponse& response, std::string& outShareUrl, std::string& outError) {
     try {
         const nlohmann::json responseJson = nlohmann::json::parse(response.body);
         if (!responseJson.value("success", false)) {
@@ -2959,16 +2800,17 @@ bool ParseMclogsUploadResponse(const HttpJsonResponse& response, std::string& ou
     }
 }
 
-bool UploadTextToMclogsEndpoint(const MclogsUploadEndpoint& endpoint, const std::string& uploadLabel, const std::string& requestBody,
-                                const std::wstring& requestHeaders, size_t contentBytes, size_t contentLines, std::string& outShareUrl,
-                                std::string& outError, DWORD& outStatusCode) {
+bool UploadTextToMclogsEndpoint(const MclogsUploadEndpoint& endpoint, const std::string& uploadLabel, platform::HttpRequest& request,
+                                size_t contentBytes, size_t contentLines, std::string& outShareUrl, std::string& outError,
+                                unsigned int& outStatusCode) {
     outStatusCode = 0;
     Log("Uploading " + uploadLabel + " to " + std::string(endpoint.serviceName) + " (content " + std::to_string(contentBytes) +
-        " bytes, " + std::to_string(contentLines) + " lines; HTTP payload " + std::to_string(requestBody.size()) + " bytes).");
+        " bytes, " + std::to_string(contentLines) + " lines; HTTP payload " + std::to_string(request.body.size()) + " bytes).");
 
-    HttpJsonResponse response;
+    platform::HttpResponse response;
     std::string requestError;
-    if (!HttpPostToString(endpoint.apiUrl, requestHeaders, requestBody, response, requestError)) {
+    request.url = endpoint.apiUrl;
+    if (!HttpPostToString(request, response, requestError)) {
         outStatusCode = response.statusCode;
         LogMclogsHttpResponse(endpoint.serviceName, response);
         outError = std::move(requestError);
@@ -2990,12 +2832,15 @@ bool UploadTextToMclogs(const std::string& uploadLabel, const std::string& textC
                 std::to_string(kMclogsMaxContentBytes) + " bytes and " + std::to_string(kMclogsMaxContentLines) + " lines).");
         }
 
-        const std::string requestBody = "content=" + UrlEncodeFormField(textContent);
-        const std::wstring requestHeaders = L"Content-Type: application/x-www-form-urlencoded\r\nAccept: application/json\r\n";
+        platform::HttpRequest request;
+        request.method = "POST";
+        request.headers = { { "Content-Type", "application/x-www-form-urlencoded" }, { "Accept", "application/json" } };
+        request.body = "content=" + UrlEncodeFormField(textContent);
+        request.maxResponseBytes = kMclogsMaxResponseBytes;
 
-        DWORD primaryStatusCode = 0;
-        if (UploadTextToMclogsEndpoint(kPrimaryMclogsUploadEndpoint, uploadLabel, requestBody, requestHeaders, textContent.size(),
-                                       textLineCount, outShareUrl, outError, primaryStatusCode)) {
+        unsigned int primaryStatusCode = 0;
+        if (UploadTextToMclogsEndpoint(kPrimaryMclogsUploadEndpoint, uploadLabel, request, textContent.size(), textLineCount, outShareUrl,
+                                       outError, primaryStatusCode)) {
             return true;
         }
 
@@ -3004,9 +2849,9 @@ bool UploadTextToMclogs(const std::string& uploadLabel, const std::string& textC
                 (primaryStatusCode == 0 ? std::string("<unavailable>") : std::to_string(primaryStatusCode)) +
                 "; retrying with " + std::string(kFallbackMclogsUploadEndpoint.serviceName) + ".");
 
-            DWORD fallbackStatusCode = 0;
-            if (UploadTextToMclogsEndpoint(kFallbackMclogsUploadEndpoint, uploadLabel, requestBody, requestHeaders,
-                                           textContent.size(), textLineCount, outShareUrl, outError, fallbackStatusCode)) {
+            unsigned int fallbackStatusCode = 0;
+            if (UploadTextToMclogsEndpoint(kFallbackMclogsUploadEndpoint, uploadLabel, request, textContent.size(), textLineCount, outShareUrl,
+                                           outError, fallbackStatusCode)) {
                 return true;
             }
         }
@@ -3051,18 +2896,18 @@ void StartDebugInfoUpload() {
 
 #ifdef TOOLSCREEN_GUI_INTEGRATION_TESTS
 std::unordered_map<std::string, GuiTestInteractionRect> s_guiTestInteractionRects;
-std::unordered_map<DWORD, GuiTestKeyboardLayoutKeyLabels> s_guiTestKeyboardLayoutKeyLabels;
+std::unordered_map<KeyCode, GuiTestKeyboardLayoutKeyLabels> s_guiTestKeyboardLayoutKeyLabels;
 bool s_guiTestOpenKeyboardLayoutRequested = false;
-DWORD s_guiTestOpenKeyboardLayoutContextVk = 0;
+KeyCode s_guiTestOpenKeyboardLayoutContextVk = 0;
 bool s_guiTestConfigSearchQueryRequested = false;
 std::string s_guiTestConfigSearchQuery;
 int s_guiTestOpenRebindTextOverrideBindRequest = -1;
 bool s_guiTestKeyboardLayoutBeginAddCustomBindRequested = false;
 bool s_guiTestKeyboardLayoutBeginCustomInputCaptureRequested = false;
-DWORD s_guiTestKeyboardLayoutRemoveCustomKeyVk = 0;
+KeyCode s_guiTestKeyboardLayoutRemoveCustomKeyVk = 0;
 bool s_guiTestKeyboardLayoutConfirmRemoveCustomKeyRequested = false;
 bool s_guiTestKeyboardLayoutOpenCustomInputPickerRequested = false;
-DWORD s_guiTestKeyboardLayoutSelectCustomInputScanRequest = 0;
+ScanCode s_guiTestKeyboardLayoutSelectCustomInputScanRequest = 0;
 GuiTestKeyboardLayoutDisableTarget s_guiTestKeyboardLayoutDisableTargetRequest = GuiTestKeyboardLayoutDisableTarget::None;
 int s_guiTestKeyboardLayoutDisableTargetEnabledRequest = -1;
 int s_guiTestKeyboardLayoutOutputDisabledRequest = -1;
@@ -3074,7 +2919,7 @@ int s_guiTestKeyboardLayoutShiftUppercaseRequest = -1;
 int s_guiTestKeyboardLayoutShiftCapsLockRequest = -1;
 bool s_guiTestKeyboardLayoutOpenScanPickerRequested = false;
 int s_guiTestKeyboardLayoutScanFilterRequest = 99;
-DWORD s_guiTestKeyboardLayoutSelectScanRequest = 0;
+ScanCode s_guiTestKeyboardLayoutSelectScanRequest = 0;
 bool s_guiTestKeyboardLayoutResetScanToDefaultRequested = false;
 
 void RecordGuiTestInteractionRect(const char* id, const ImVec2& min, const ImVec2& max) {
@@ -3089,13 +2934,13 @@ void RecordGuiTestInteractionRect(const std::string& id, const ImVec2& min, cons
     RecordGuiTestInteractionRect(id.c_str(), min, max);
 }
 
-void RecordGuiTestKeyboardLayoutKeyRect(DWORD vk, const ImVec2& min, const ImVec2& max) {
+void RecordGuiTestKeyboardLayoutKeyRect(KeyCode vk, const ImVec2& min, const ImVec2& max) {
     char id[96] = {};
-    sprintf_s(id, "inputs.keyboard_layout.key.%u", static_cast<unsigned>(vk));
+    snprintf(id, sizeof(id), "inputs.keyboard_layout.key.%u", static_cast<unsigned>(vk));
     RecordGuiTestInteractionRect(id, min, max);
 }
 
-void RecordGuiTestKeyboardLayoutKeyLabels(DWORD vk, const std::string& primaryText, const std::string& secondaryText,
+void RecordGuiTestKeyboardLayoutKeyLabels(KeyCode vk, const std::string& primaryText, const std::string& secondaryText,
                                           const std::string& shiftLayerText) {
     s_guiTestKeyboardLayoutKeyLabels[vk] = GuiTestKeyboardLayoutKeyLabels{ primaryText, secondaryText, shiftLayerText };
 }
@@ -3106,8 +2951,8 @@ bool ConsumeGuiTestOpenKeyboardLayoutRequest() {
     return requested;
 }
 
-DWORD ConsumeGuiTestOpenKeyboardLayoutContextRequest() {
-    const DWORD vk = s_guiTestOpenKeyboardLayoutContextVk;
+KeyCode ConsumeGuiTestOpenKeyboardLayoutContextRequest() {
+    const KeyCode vk = s_guiTestOpenKeyboardLayoutContextVk;
     s_guiTestOpenKeyboardLayoutContextVk = 0;
     return vk;
 }
@@ -3141,8 +2986,8 @@ bool ConsumeGuiTestKeyboardLayoutBeginCustomInputCaptureRequest() {
     return requested;
 }
 
-DWORD ConsumeGuiTestKeyboardLayoutRemoveCustomKeyRequest() {
-    const DWORD requestedVk = s_guiTestKeyboardLayoutRemoveCustomKeyVk;
+KeyCode ConsumeGuiTestKeyboardLayoutRemoveCustomKeyRequest() {
+    const KeyCode requestedVk = s_guiTestKeyboardLayoutRemoveCustomKeyVk;
     s_guiTestKeyboardLayoutRemoveCustomKeyVk = 0;
     return requestedVk;
 }
@@ -3159,8 +3004,8 @@ bool ConsumeGuiTestKeyboardLayoutOpenCustomInputPickerRequest() {
     return requested;
 }
 
-DWORD ConsumeGuiTestKeyboardLayoutSelectCustomInputScanRequest() {
-    const DWORD request = s_guiTestKeyboardLayoutSelectCustomInputScanRequest;
+ScanCode ConsumeGuiTestKeyboardLayoutSelectCustomInputScanRequest() {
+    const ScanCode request = s_guiTestKeyboardLayoutSelectCustomInputScanRequest;
     s_guiTestKeyboardLayoutSelectCustomInputScanRequest = 0;
     return request;
 }
@@ -3232,8 +3077,8 @@ int ConsumeGuiTestKeyboardLayoutScanFilterRequest() {
     return request;
 }
 
-DWORD ConsumeGuiTestKeyboardLayoutSelectScanRequest() {
-    const DWORD request = s_guiTestKeyboardLayoutSelectScanRequest;
+ScanCode ConsumeGuiTestKeyboardLayoutSelectScanRequest() {
+    const ScanCode request = s_guiTestKeyboardLayoutSelectScanRequest;
     s_guiTestKeyboardLayoutSelectScanRequest = 0;
     return request;
 }
@@ -3663,7 +3508,7 @@ static void DuplicateMode(size_t modeIndex) {
 template <typename Predicate>
 static std::string ListHotkeysLeadingTo(Predicate usesMode, bool includeAlternatives = true) {
     std::string list;
-    const auto add = [&](const std::vector<DWORD>& keys, const std::string& modeId) {
+    const auto add = [&](const std::vector<KeyCode>& keys, const std::string& modeId) {
         if (modeId.empty() || !usesMode(modeId)) { return; }
         if (!list.empty()) { list += ", "; }
         list += keys.empty() ? tr("hotkeys.none") : GetKeyComboString(keys);
@@ -3691,10 +3536,10 @@ static std::string GetSensitivityHotkeyValueText(const SensitivityHotkeyConfig& 
 }
 
 // The keys of a hotkey that a key rebind also uses as its source.
-static std::string ListReboundKeys(const std::vector<DWORD>& keys) {
+static std::string ListReboundKeys(const std::vector<KeyCode>& keys) {
     std::string list;
     if (!g_config.keyRebinds.enabled) { return list; }
-    for (const DWORD key : keys) {
+    for (const KeyCode key : keys) {
         const bool rebound = std::any_of(g_config.keyRebinds.rebinds.begin(), g_config.keyRebinds.rebinds.end(), [&](const KeyRebind& rebind) {
             return rebind.enabled && MatchesConfiguredInputKeyEvent(key, key, rebind.fromKey);
         });
@@ -3719,28 +3564,11 @@ void CloseSettingsGuiWindow() {
     InvalidateImGuiCache();
     InvalidateLatestGameViewportSize();
 
-    HWND hwnd = g_minecraftHwnd.load(std::memory_order_relaxed);
     ImGuiInputQueue_Clear();
     ImGuiInputQueue_RequestReset();
-    ImGuiInputQueue_ResetMouseCapture(hwnd);
+    platform::imgui::ReleaseMouseCapture(platform::GetGameWindow());
 
-    ApplyDeferredGuiCursorModeAfterClose();
-
-    const bool cursorVisibleAfterClose = g_wasCursorVisible.load(std::memory_order_acquire);
-    if (ApplyConfineCursorToGameWindow()) {
-        // Confining only restricts movement; a menu cursor must stay visible.
-        if (!cursorVisibleAfterClose) { SetCursor(NULL); }
-    } else if (!cursorVisibleAfterClose) {
-        RECT clipRect{};
-        if (GetWindowClientRectInScreen(hwnd, clipRect)) {
-            ClipCursor(&clipRect);
-        } else {
-            ClipCursor(NULL);
-        }
-        SetCursor(NULL);
-    }
-
-    FinalizeGuiCursorStateAfterClose();
+    platform::RestoreCursorAfterGui();
 
     ResetGuiTransientInteractionState();
 }
@@ -3772,7 +3600,7 @@ void GetGuiTestMainFontPickerState(bool& outEditingCustom, std::string& outCusto
 
 void RequestGuiTestMainFontPickerCustom() { s_mainGuiFontPickerState.editingCustom = true; }
 
-bool GetGuiTestKeyboardLayoutKeyLabels(DWORD vk, GuiTestKeyboardLayoutKeyLabels& outLabels) {
+bool GetGuiTestKeyboardLayoutKeyLabels(KeyCode vk, GuiTestKeyboardLayoutKeyLabels& outLabels) {
     const auto found = s_guiTestKeyboardLayoutKeyLabels.find(vk);
     if (found == s_guiTestKeyboardLayoutKeyLabels.end()) {
         return false;
@@ -3786,7 +3614,7 @@ void RequestGuiTestOpenKeyboardLayout() {
     s_guiTestOpenKeyboardLayoutRequested = true;
 }
 
-void RequestGuiTestOpenKeyboardLayoutContext(DWORD vk) {
+void RequestGuiTestOpenKeyboardLayoutContext(KeyCode vk) {
     s_guiTestOpenKeyboardLayoutContextVk = vk;
 }
 
@@ -3807,7 +3635,7 @@ void RequestGuiTestKeyboardLayoutBeginCustomInputCapture() {
     s_guiTestKeyboardLayoutBeginCustomInputCaptureRequested = true;
 }
 
-void RequestGuiTestKeyboardLayoutRemoveCustomKey(DWORD vk) {
+void RequestGuiTestKeyboardLayoutRemoveCustomKey(KeyCode vk) {
     s_guiTestKeyboardLayoutRemoveCustomKeyVk = vk;
 }
 
@@ -3819,7 +3647,7 @@ void RequestGuiTestKeyboardLayoutOpenCustomInputPicker() {
     s_guiTestKeyboardLayoutOpenCustomInputPickerRequested = true;
 }
 
-void RequestGuiTestKeyboardLayoutSelectCustomInputScan(DWORD scan) {
+void RequestGuiTestKeyboardLayoutSelectCustomInputScan(ScanCode scan) {
     s_guiTestKeyboardLayoutSelectCustomInputScanRequest = scan;
 }
 
@@ -3864,7 +3692,7 @@ void RequestGuiTestKeyboardLayoutSetScanFilter(GuiTestKeyboardLayoutScanFilterGr
     s_guiTestKeyboardLayoutScanFilterRequest = static_cast<int>(group);
 }
 
-void RequestGuiTestKeyboardLayoutSelectScan(DWORD scan) {
+void RequestGuiTestKeyboardLayoutSelectScan(ScanCode scan) {
     s_guiTestKeyboardLayoutSelectScanRequest = scan;
 }
 
@@ -3915,7 +3743,7 @@ void RenderConfigErrorGUI() {
 
         if (ImGui::Button(trc("button.copy_debug_info"))) {
             std::string configContent = "ERROR: Could not read config.toml.";
-            std::wstring configPath = g_toolscreenPath + L"\\config.toml";
+            std::wstring configPath = platform::JoinPath(g_toolscreenPath, L"config.toml");
             std::ifstream f(std::filesystem::path(configPath), std::ios::binary);
             if (f.is_open()) {
                 std::ostringstream ss;
@@ -3931,14 +3759,13 @@ void RenderConfigErrorGUI() {
             fullDebugInfo += "----------------------------------------\r\n";
             fullDebugInfo += configContent;
 
-            CopyToClipboard(g_minecraftHwnd.load(), fullDebugInfo);
+            platform::SetClipboardText(fullDebugInfo);
             s_lastCopyTime = std::chrono::steady_clock::now();
         }
 
         ImGui::SameLine();
         if (ImGui::Button(trc("button.open_config"))) {
-            const HINSTANCE shellResult = ShellExecuteW(NULL, L"open", g_toolscreenPath.c_str(), NULL, NULL, SW_SHOWNORMAL);
-            if ((INT_PTR)shellResult <= 32) { Log("ERROR: Failed to open Toolscreen config folder."); }
+            if (!platform::OpenFolder(g_toolscreenPath)) { Log("ERROR: Failed to open Toolscreen config folder."); }
         }
 
         ImGui::SameLine();
@@ -4011,10 +3838,10 @@ void RenderSettingsGUI() {
         return GetSettingsFriendlyName(key, options);
     };
 
-    static std::vector<DWORD> s_bindingKeys;
-    static std::unordered_set<DWORD> s_bindingKeySet;
+    static std::vector<KeyCode> s_bindingKeys;
+    static std::unordered_set<KeyCode> s_bindingKeySet;
     static bool s_hadKeysPressed = false;
-    static std::set<DWORD> s_preHeldKeys;
+    static std::set<KeyCode> s_preHeldKeys;
     static bool s_bindingInitialized = false;
 
     static const std::vector<const char*> validGameStates = { "wall",
@@ -4047,8 +3874,8 @@ void RenderSettingsGUI() {
             s_bindingKeySet.reserve(8);
             s_preHeldKeys.clear();
             for (int vk = 1; vk < 0xFF; ++vk) {
-                if (GetLogicalAsyncKeyState(vk) & 0x8000) {
-                    s_preHeldKeys.insert(static_cast<DWORD>(vk));
+                if (platform::IsKeyDownNow(vk)) {
+                    s_preHeldKeys.insert(static_cast<KeyCode>(vk));
                 }
             }
             s_bindingInitialized = true;
@@ -4080,7 +3907,7 @@ void RenderSettingsGUI() {
             s_hotkeyConflictMessage.clear();
         }
 
-        auto finalize_bind = [&](const std::vector<DWORD>& keys) {
+        auto finalize_bind = [&](const std::vector<KeyCode>& keys) {
             if (!keys.empty() && s_exclusionToBind.hotkey_idx == -1) {
                 std::string excludeLabel;
                 if (s_mainHotkeyToBind == -999) excludeLabel = "GUI Toggle";
@@ -4128,7 +3955,7 @@ void RenderSettingsGUI() {
                 s_sensHotkeyToBind = -1;
             } else if (s_altHotkeyToBind.hotkey_idx != -1) {
                 HotkeyConfig& hotkey = g_config.hotkeys[s_altHotkeyToBind.hotkey_idx];
-                std::vector<DWORD>& altKeys = hotkey.altSecondaryModes[s_altHotkeyToBind.alt_idx].keys;
+                std::vector<KeyCode>& altKeys = hotkey.altSecondaryModes[s_altHotkeyToBind.alt_idx].keys;
                 altKeys.clear();
                 if (!hotkey.HasMouseButtonAltMode() && (hotkey.keys.empty() || !IsMouseButtonVk(hotkey.keys.back()))) {
                     hotkey.blockGrabbedMouseButton = true;
@@ -4156,13 +3983,15 @@ void RenderSettingsGUI() {
             ImGui::CloseCurrentPopup();
         };
 
-        auto isModifierVk = [](DWORD key) {
-            return key == VK_CONTROL || key == VK_SHIFT || key == VK_MENU || key == VK_LCONTROL || key == VK_RCONTROL ||
-                   key == VK_LSHIFT || key == VK_RSHIFT || key == VK_LMENU || key == VK_RMENU;
+        const bool isSuperModifier = platform::GetUiFeatures().superInHotkeys;
+        auto isModifierVk = [isSuperModifier](KeyCode key) {
+            return key == Key::Control || key == Key::Shift || key == Key::Alt || key == Key::LeftControl || key == Key::RightControl ||
+                   key == Key::LeftShift || key == Key::RightShift || key == Key::LeftAlt || key == Key::RightAlt ||
+                   (isSuperModifier && (key == Key::LeftSuper || key == Key::RightSuper));
         };
 
-        for (const auto& [capturedVk, capturedLParam, capturedIsMouse] : TakeBindingInputEventsSince(s_lastBindingInputSeqHotkeyBind)) {
-            if (capturedVk == VK_ESCAPE) {
+        for (const auto& [capturedVk, capturedScanCode, capturedIsMouse] : TakeBindingInputEventsSince(s_lastBindingInputSeqHotkeyBind)) {
+            if (capturedVk == Key::Escape) {
                 Log("Binding cancelled from Escape key.");
                 s_mainHotkeyToBind = -1;
                 s_sensHotkeyToBind = -1;
@@ -4199,7 +4028,7 @@ void RenderSettingsGUI() {
                 ImGui::SetTooltip("%s", trc("hotkeys.bind_hotkey.tooltip.clear_gui", GetKeyComboString(ConfigDefaults::GetDefaultGuiHotkey())));
             }
             if (clearPressed) {
-                finalize_bind(isGuiHotkey ? ConfigDefaults::GetDefaultGuiHotkey() : std::vector<DWORD>{});
+                finalize_bind(isGuiHotkey ? ConfigDefaults::GetDefaultGuiHotkey() : std::vector<KeyCode>{});
                 if (s_hotkeyConflictMessage.empty()) {
                     ImGui::EndPopup();
                     return;
@@ -4226,83 +4055,90 @@ void RenderSettingsGUI() {
             ImGui::Separator();
         }
 
-        // GetAsyncKeyState also reports keys meant for other windows. Ignore those, including the Alt of Alt+Tab, until released.
-        const bool switchingWindow = (GetAsyncKeyState(VK_MENU) & 0x8000) != 0 && (GetAsyncKeyState(VK_TAB) & 0x8000) != 0;
-        const bool capturePaused = switchingWindow || !IsWindowInForegroundTree(g_minecraftHwnd.load());
+        // IsKeyDownNow also reports keys meant for other windows. Ignore those, including the Alt of Alt+Tab, until released.
+        const bool switchingWindow = platform::IsWindowSwitcherHeld();
+        const bool capturePaused = switchingWindow || !platform::IsWindowFocused(platform::GetGameWindow());
         if (capturePaused) {
             s_bindingKeys.clear();
             s_bindingKeySet.clear();
             s_hadKeysPressed = false;
             for (int vk = 1; vk < 0xFF; ++vk) {
-                if (GetLogicalAsyncKeyState(vk) & 0x8000) { s_preHeldKeys.insert(static_cast<DWORD>(vk)); }
+                if (platform::IsKeyDownNow(vk)) { s_preHeldKeys.insert(static_cast<KeyCode>(vk)); }
             }
         }
 
         // Evict pre-held keys once they are physically released
         for (auto it = s_preHeldKeys.begin(); it != s_preHeldKeys.end(); ) {
-            if (!(GetLogicalAsyncKeyState(*it) & 0x8000)) {
+            if (!platform::IsKeyDownNow(*it)) {
                 it = s_preHeldKeys.erase(it);
             } else {
                 ++it;
             }
         }
 
-        std::vector<DWORD> currentlyDownKeys;
+        std::vector<KeyCode> currentlyDownKeys;
         currentlyDownKeys.reserve(8);
 
-        std::vector<DWORD> modifierKeysToInsert;
+        std::vector<KeyCode> modifierKeysToInsert;
         modifierKeysToInsert.reserve(8);
 
-        const bool lctrlDown = (GetAsyncKeyState(VK_LCONTROL) & 0x8000) != 0;
-        const bool rctrlDown = (GetAsyncKeyState(VK_RCONTROL) & 0x8000) != 0;
-        const bool lshiftDown = (GetAsyncKeyState(VK_LSHIFT) & 0x8000) != 0;
-        const bool rshiftDown = (GetAsyncKeyState(VK_RSHIFT) & 0x8000) != 0;
-        const bool laltDown = (GetAsyncKeyState(VK_LMENU) & 0x8000) != 0;
-        const bool raltDown = (GetAsyncKeyState(VK_RMENU) & 0x8000) != 0;
+        const bool lctrlDown = platform::IsKeyDownNow(Key::LeftControl);
+        const bool rctrlDown = platform::IsKeyDownNow(Key::RightControl);
+        const bool lshiftDown = platform::IsKeyDownNow(Key::LeftShift);
+        const bool rshiftDown = platform::IsKeyDownNow(Key::RightShift);
+        const bool laltDown = platform::IsKeyDownNow(Key::LeftAlt);
+        const bool raltDown = platform::IsKeyDownNow(Key::RightAlt);
 
-        const bool lctrlPreHeld = s_preHeldKeys.count(VK_LCONTROL) || s_preHeldKeys.count(VK_CONTROL);
-        const bool rctrlPreHeld = s_preHeldKeys.count(VK_RCONTROL) || s_preHeldKeys.count(VK_CONTROL);
-        const bool lshiftPreHeld = s_preHeldKeys.count(VK_LSHIFT) || s_preHeldKeys.count(VK_SHIFT);
-        const bool rshiftPreHeld = s_preHeldKeys.count(VK_RSHIFT) || s_preHeldKeys.count(VK_SHIFT);
-        const bool laltPreHeld = s_preHeldKeys.count(VK_LMENU) || s_preHeldKeys.count(VK_MENU);
-        const bool raltPreHeld = s_preHeldKeys.count(VK_RMENU) || s_preHeldKeys.count(VK_MENU);
+        const bool lctrlPreHeld = s_preHeldKeys.count(Key::LeftControl) || s_preHeldKeys.count(Key::Control);
+        const bool rctrlPreHeld = s_preHeldKeys.count(Key::RightControl) || s_preHeldKeys.count(Key::Control);
+        const bool lshiftPreHeld = s_preHeldKeys.count(Key::LeftShift) || s_preHeldKeys.count(Key::Shift);
+        const bool rshiftPreHeld = s_preHeldKeys.count(Key::RightShift) || s_preHeldKeys.count(Key::Shift);
+        const bool laltPreHeld = s_preHeldKeys.count(Key::LeftAlt) || s_preHeldKeys.count(Key::Alt);
+        const bool raltPreHeld = s_preHeldKeys.count(Key::RightAlt) || s_preHeldKeys.count(Key::Alt);
 
         if (lctrlDown && !lctrlPreHeld) {
-            currentlyDownKeys.push_back(VK_LCONTROL);
-            modifierKeysToInsert.push_back(VK_LCONTROL);
+            currentlyDownKeys.push_back(Key::LeftControl);
+            modifierKeysToInsert.push_back(Key::LeftControl);
         }
         if (rctrlDown && !rctrlPreHeld) {
-            currentlyDownKeys.push_back(VK_RCONTROL);
-            modifierKeysToInsert.push_back(VK_RCONTROL);
+            currentlyDownKeys.push_back(Key::RightControl);
+            modifierKeysToInsert.push_back(Key::RightControl);
         }
         if (lshiftDown && !lshiftPreHeld) {
-            currentlyDownKeys.push_back(VK_LSHIFT);
-            modifierKeysToInsert.push_back(VK_LSHIFT);
+            currentlyDownKeys.push_back(Key::LeftShift);
+            modifierKeysToInsert.push_back(Key::LeftShift);
         }
         if (rshiftDown && !rshiftPreHeld) {
-            currentlyDownKeys.push_back(VK_RSHIFT);
-            modifierKeysToInsert.push_back(VK_RSHIFT);
+            currentlyDownKeys.push_back(Key::RightShift);
+            modifierKeysToInsert.push_back(Key::RightShift);
         }
         if (laltDown && !laltPreHeld) {
-            currentlyDownKeys.push_back(VK_LMENU);
-            modifierKeysToInsert.push_back(VK_LMENU);
+            currentlyDownKeys.push_back(Key::LeftAlt);
+            modifierKeysToInsert.push_back(Key::LeftAlt);
         }
         if (raltDown && !raltPreHeld) {
-            currentlyDownKeys.push_back(VK_RMENU);
-            modifierKeysToInsert.push_back(VK_RMENU);
+            currentlyDownKeys.push_back(Key::RightAlt);
+            modifierKeysToInsert.push_back(Key::RightAlt);
+        }
+        if (isSuperModifier) {
+            for (const KeyCode key : { Key::LeftSuper, Key::RightSuper }) {
+                if (!platform::IsKeyDownNow(key) || s_preHeldKeys.count(key)) { continue; }
+                currentlyDownKeys.push_back(key);
+                modifierKeysToInsert.push_back(key);
+            }
         }
 
         for (int vk = 1; vk < 0xFF; ++vk) {
             // Skip escape (used for cancel), generic modifiers, and Windows keys
-            if (vk == VK_ESCAPE || vk == VK_LBUTTON || vk == VK_CONTROL || vk == VK_SHIFT || vk == VK_MENU || vk == VK_LWIN || vk == VK_RWIN ||
-                vk == VK_LCONTROL || vk == VK_RCONTROL || vk == VK_LSHIFT || vk == VK_RSHIFT || vk == VK_LMENU || vk == VK_RMENU) {
+            if (vk == Key::Escape || vk == Key::MouseLeft || vk == Key::Control || vk == Key::Shift || vk == Key::Alt || vk == Key::LeftSuper || vk == Key::RightSuper ||
+                vk == Key::LeftControl || vk == Key::RightControl || vk == Key::LeftShift || vk == Key::RightShift || vk == Key::LeftAlt || vk == Key::RightAlt) {
                 continue;
             }
-            if (s_preHeldKeys.count(static_cast<DWORD>(vk))) continue;
-            if (GetLogicalAsyncKeyState(vk) & 0x8000) { currentlyDownKeys.push_back(vk); }
+            if (s_preHeldKeys.count(static_cast<KeyCode>(vk))) continue;
+            if (platform::IsKeyDownNow(vk)) { currentlyDownKeys.push_back(vk); }
         }
 
-        for (DWORD key : modifierKeysToInsert) {
+        for (KeyCode key : modifierKeysToInsert) {
             if (s_bindingKeySet.insert(key).second) {
                 auto insertPos = s_bindingKeys.begin();
                 for (auto it = s_bindingKeys.begin(); it != s_bindingKeys.end(); ++it) {
@@ -4537,7 +4373,7 @@ void RenderSettingsGUI() {
 
             {
                 static GLuint s_languageTexture = 0;
-                static HGLRC s_languageLastCtx = NULL;
+                static platform::gl::Context s_languageLastCtx = nullptr;
                 const ImTextureID languageTexture = ResolveHeaderIconTexture(s_languageTexture, s_languageLastCtx, IDR_LANGUAGE_PNG);
 
                 if (languageTexture != 0) {
@@ -4603,7 +4439,7 @@ void RenderSettingsGUI() {
             }
 
             static GLuint s_editorTexture = 0;
-            static HGLRC s_editorLastCtx = NULL;
+            static platform::gl::Context s_editorLastCtx = nullptr;
             const ImTextureID editorTexture = ResolveHeaderIconTexture(s_editorTexture, s_editorLastCtx, IDR_EDITOR_PNG);
             if (editorTexture != 0) {
                 const bool editorOn = g_overlayEditorMode.load(std::memory_order_relaxed);
@@ -4632,7 +4468,7 @@ void RenderSettingsGUI() {
 
             {
                 static GLuint s_discordTexture = 0;
-                static HGLRC s_discordLastCtx = NULL;
+                static platform::gl::Context s_discordLastCtx = nullptr;
                 const ImTextureID discordTexture = ResolveHeaderIconTexture(s_discordTexture, s_discordLastCtx, IDR_DISCORD_PNG);
                 ImGui::SetCursorScreenPos(ImVec2(discordIconX, titleBarPillY));
                 if (discordTexture != 0) {
@@ -4641,7 +4477,7 @@ void RenderSettingsGUI() {
                     ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(1, 1, 1, 0.2f));
                     ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(0, 0));
                     if (ImGui::ImageButton("##discord", discordTexture, ImVec2(iconSize, iconSize))) {
-                        ShellExecuteW(NULL, L"open", DISCORD_URL, NULL, NULL, SW_SHOWNORMAL);
+                        platform::OpenUrl(DISCORD_URL);
                     }
                     ImGui::PopStyleVar();
                     ImGui::PopStyleColor(3);
@@ -4649,7 +4485,7 @@ void RenderSettingsGUI() {
                         ImGui::SetTooltip("%s", trc("tooltip.join_discord"));
                     }
                 } else if (ImGui::Button("D##discord", ImVec2(iconSize, iconSize))) {
-                    ShellExecuteW(NULL, L"open", DISCORD_URL, NULL, NULL, SW_SHOWNORMAL);
+                    platform::OpenUrl(DISCORD_URL);
                 }
             }
 

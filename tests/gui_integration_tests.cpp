@@ -1,3 +1,6 @@
+#include <httplib.h> // before Windows.h
+
+#include "common/cursor_file_decoder.h"
 #include "common/i18n.h"
 #include "common/ninjabrain_information_messages.h"
 #include "common/font_assets.h"
@@ -19,19 +22,55 @@
 #include "gui/gui.h"
 #include "gui/gui_internal.h"
 #include "gui/imgui_input_queue.h"
-#include "hooks/input_hook.h"
+#include "input/hotkey_match.h"
+#include "input/hotkeys.h"
+#include "input/key_rules.h"
+#include "input/key_repeat_timing.h"
+#include "input/rebinds.h"
 #include "MinHook.h"
 #include "third_party/stb_image.h"
 #include "imgui_impl_opengl3.h"
 #include "imgui_impl_win32.h"
 #include "imgui_internal.h"
+#include "platform/browser_backend.h"
+#include "platform/cursor_images.h"
+#include "platform/file_system.h"
+#include "platform/http_client.h"
 #include "platform/resource.h"
+#include "platform/gl_capture.h"
+#include "platform/gl_platform.h"
+#include "platform/lifecycle.h"
+#include "platform/timing.h"
+#include "platform/vulkan_capture.h"
+#include "platform/vulkan_platform.h"
+#include "platform/windows/dll_main.h"
+#include "platform/windows/game_window.h"
+#include "platform/windows/glfw_hooks.h"
+#include "platform/windows/hook_install.h"
+#include "platform/windows/imgui_input.h"
+#include "platform/windows/input_delivery.h"
+#include "platform/windows/input_local_repeat.h"
+#include "platform/windows/input_low_level_hook.h"
+#include "platform/windows/input_message.h"
+#include "platform/windows/input_sdl_mouse.h"
+#include "platform/windows/input_setting_override.h"
+#include "platform/windows/input_settings.h"
+#include "platform/windows/input_window_proc.h"
+#include "platform/windows/keyboard.h"
+#include "platform/windows/opengl_present.h"
+#include "platform/windows/ui_support.h"
+#include "platform/windows/vulkan_loader.h"
+#include "platform/windows/vulkan_obs_redirect_api.h"
+#include "platform/windows/window_attach.h"
+#include "platform/windows/window_capture.h"
+#include "render/obs_publish.h"
 #include "render/render.h"
 #include "render/render_backend.h"
 #include "render/vulkan/vulkan_hooks.h"
 #include "render/vulkan/vulkan_renderer.h"
-#include "runtime/input_setting_override.h"
+#include "runtime/app_state.h"
 #include "runtime/logic_thread.h"
+#include "window/sdl_game_window.h"
 
 #include <GL/glew.h>
 #include <Windows.h>
@@ -49,6 +88,7 @@
 #include <limits>
 #include <set>
 #include <map>
+#include <optional>
 #include <shared_mutex>
 #include <stdexcept>
 #include <array>
@@ -60,20 +100,13 @@
 
 extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam);
 extern std::atomic<bool> g_configLoaded;
-void KeepHooksIndependent();
-bool EnableCreatedHooks();
-extern std::atomic<size_t> g_failedHookCount;
-std::wstring FindActiveCopy(HMODULE self, HANDLE& marker);
 void HoldInitLinesForTest();
-std::wstring ReadJavaArgumentFiles(const std::wstring& commandLine);
-extern std::atomic<HWND> g_subclassedHwnd;
+void OpenLatestLog();
+std::wstring ReadJavaArgumentFiles(const std::vector<std::wstring>& arguments);
 extern std::atomic<bool> g_nativeCursorGrabbed;
 extern std::atomic<void*> g_lastSdlCursorWindow;
-extern FILTERKEYS g_originalFilterKeys;
-extern std::atomic<bool> g_originalFilterKeysCaptured;
-bool GetEffectiveKeyRepeatTimings(int& outStartDelayMs, int& outRepeatDelayMs);
 
-// Hooks in dllmain.cpp that hook_tests.inl calls directly.
+// Hooks that hook_tests.inl calls directly.
 extern std::atomic<DWORD> g_lastSwapBuffersThreadId;
 extern std::atomic<GLuint> g_lastTrackedGameTextureBindId;
 extern void(WINAPI* oglViewport)(GLint x, GLint y, GLsizei width, GLsizei height);
@@ -88,16 +121,9 @@ void APIENTRY hkglBlitFramebuffer(GLint srcX0, GLint srcY0, GLint srcX1, GLint s
 void* hkglfwCreateWindow(int width, int height, const char* title, void* monitor, void* share);
 void hkglfwDestroyWindow(void* window);
 bool IsBlankCursor(HCURSOR cursor);
-bool SubclassGameWindow(HWND hwnd);
-void SetSdlGameWindowForTest(HWND hwnd, bool (*pushEvent)(void* event));
+void SetSdlGameWindowForTest(HWND hwnd, bool (*pushEvent)(void* event), float (*getWindowPixelDensity)(void* window) = nullptr);
 extern std::pair<float, float> g_sdlMouseForTest;
 extern std::pair<float, float> g_sdlMouseEventForTest;
-bool hkSdlSetWindowRelativeMouseMode(void* window, bool enabled);
-void hkSdlWarpMouseInWindow(void* window, float x, float y);
-uint32_t hkSdlGetGlobalMouseState(float* x, float* y);
-bool hkSdlSetWindowFullscreenMode(void* window, const void* mode);
-bool hkSdlSetWindowSize(void* window, int width, int height);
-bool ShouldStayInertInProcess(const std::wstring& layerHostPid, DWORD ownPid, const std::wstring& exeName, bool hasJvm);
 
 GameVersion ParseMinecraftVersionId(const std::string& id);
 std::vector<ImageConfig> FindImagesToReload(const std::vector<ImageConfig>& imagesToCheck);
@@ -550,7 +576,7 @@ void ResetGlobalTestState(const std::filesystem::path& root) {
     g_gameVersion = GameVersion(1, 21, 0);
     SetCursorVisibilityOverrideForTests(false, false);
 
-    ExtractBundledFontAssets(root, &ResetGlobalTestState);
+    ExtractBundledFontAssets(root);
 
     g_config = Config();
     g_sharedConfig = Config();
@@ -776,7 +802,7 @@ void RenderInteractiveSettingsFrame(DummyWindow& window) {
 void RenderConfigErrorFrame(DummyWindow& window, bool presentFrame = false) {
     if (!window.hasModernGL()) { std::cout << "SKIP (no GL 3.3+)" << std::endl; return; }
     Expect(window.PrepareRenderSurface(), "GUI integration test window closed unexpectedly.");
-    HandleConfigLoadFailed(nullptr, nullptr);
+    HandleConfigLoadFailed();
 
     const ImDrawData* drawData = ImGui::GetDrawData();
     Expect(drawData != nullptr, "Expected config-error rendering path to produce ImGui draw data.");
@@ -2683,5 +2709,6 @@ template <typename Fn> class ScopeExit {
 #include "gui_integration/ux_mirrors_images_tests.inl"
 #include "gui_integration/ux_windows_browsers_tests.inl"
 #include "gui_integration/ux_shell_tests.inl"
+#include "gui_integration/platform_tests.inl"
 #include "gui_integration/runner.inl"
 

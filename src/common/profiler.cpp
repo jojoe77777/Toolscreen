@@ -93,6 +93,13 @@ Profiler& Profiler::GetInstance() {
 
 Profiler::~Profiler() { StopProcessingThread(); }
 
+// The macOS build turns the destructors of static and thread-local variables off (-fno-c++-static-destructors).
+#if defined(__has_cpp_attribute) && __has_cpp_attribute(clang::always_destroy)
+#define DESTROY_AT_THREAD_EXIT [[clang::always_destroy]]
+#else
+#define DESTROY_AT_THREAD_EXIT
+#endif
+
 // RAII guard to invalidate buffer when thread exits
 struct ThreadBufferGuard {
     std::shared_ptr<Profiler::ThreadRingBuffer> buffer;
@@ -102,8 +109,8 @@ struct ThreadBufferGuard {
 };
 
 Profiler::ThreadRingBuffer& Profiler::GetThreadBuffer() {
-    thread_local auto tls_buffer = std::make_shared<ThreadRingBuffer>();
-    thread_local ThreadBufferGuard guard{ tls_buffer }; // Will invalidate on thread exit
+    DESTROY_AT_THREAD_EXIT thread_local auto tls_buffer = std::make_shared<ThreadRingBuffer>();
+    DESTROY_AT_THREAD_EXIT thread_local ThreadBufferGuard guard{ tls_buffer }; // Will invalidate on thread exit
     thread_local bool registered = false;
 
     if (!registered) {

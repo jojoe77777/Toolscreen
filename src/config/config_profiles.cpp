@@ -5,13 +5,15 @@
 #include "common/utils.h"
 #include "features/ninjabrain_client.h"
 #include "gui/gui.h"
-#include "hooks/input_hook.h"
+#include "input/rebinds.h"
+#include "platform/cursor.h"
+#include "platform/file_system.h"
+#include "platform/game_window.h"
+#include "platform/input_settings.h"
 #include "render/mirror_thread.h"
 #include "render/render.h"
 #include "runtime/logic_thread.h"
 #include "common/mode_dimensions.h"
-
-#include <Windows.h>
 
 #include <algorithm>
 #include <filesystem>
@@ -20,8 +22,6 @@
 #include <mutex>
 #include <sstream>
 #include <thread>
-
-void ApplyKeyRepeatSettings();
 
 ProfilesConfig g_profilesConfig;
 
@@ -32,23 +32,20 @@ std::mutex g_profilesMutex;
 bool s_activeProfileNotLoaded = false;
 
 static std::wstring GetProfilesDir() {
-    return g_toolscreenPath + L"\\profiles";
+    return platform::JoinPath(g_toolscreenPath, L"profiles");
 }
 
 static std::wstring GetProfilePath(const std::string& name) {
-    return GetProfilesDir() + L"\\" + Utf8ToWide(name) + L".toml";
+    return platform::JoinPath(GetProfilesDir(), Utf8ToWide(name) + L".toml");
 }
 
 static std::wstring GetProfilesConfigPath() {
-    return g_toolscreenPath + L"\\profiles.toml";
+    return platform::JoinPath(g_toolscreenPath, L"profiles.toml");
 }
 
 static bool ProfileNamesEqual(const std::string& a, const std::string& b) {
     if (a == b) return true;
-    // Ignores case the way NTFS does, so two names that are equal here share one file.
-    const std::wstring wideA = Utf8ToWide(a);
-    const std::wstring wideB = Utf8ToWide(b);
-    return CompareStringOrdinal(wideA.c_str(), -1, wideB.c_str(), -1, TRUE) == CSTR_EQUAL;
+    return platform::AreFileNamesEqual(Utf8ToWide(a), Utf8ToWide(b));
 }
 
 static void CopyColor(float dst[3], const float src[3]) {
@@ -124,24 +121,24 @@ static bool RenamePathReplacingExisting(const std::wstring& fromPath, const std:
         return true;
     }
 
-    if (MovePathWithRetries(fromPath, toPath, MOVEFILE_REPLACE_EXISTING)) {
+    if (platform::MovePath(fromPath, toPath, true)) {
         return true;
     }
 
-    if (_wcsicmp(fromPath.c_str(), toPath.c_str()) != 0) {
+    if (!platform::AreFileNamesEqual(fromPath, toPath)) {
         return false;
     }
 
     const std::wstring tempPath = MakeTempSiblingPath(fromPath, L".rename-");
-    if (!MovePathWithRetries(fromPath, tempPath, MOVEFILE_REPLACE_EXISTING)) {
+    if (!platform::MovePath(fromPath, tempPath, true)) {
         return false;
     }
 
-    if (MovePathWithRetries(tempPath, toPath, MOVEFILE_REPLACE_EXISTING)) {
+    if (platform::MovePath(tempPath, toPath, true)) {
         return true;
     }
 
-    MovePathWithRetries(tempPath, fromPath, MOVEFILE_REPLACE_EXISTING);
+    platform::MovePath(tempPath, fromPath, true);
     return false;
 }
 
@@ -170,11 +167,6 @@ static bool WriteProfileFile(const std::string& name, const ProfileSectionSelect
         out << header << "\n" << configToml;
         return true;
     });
-}
-
-static bool IsReadOnlyFile(const std::wstring& path) {
-    const DWORD attributes = GetFileAttributesW(path.c_str());
-    return attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_READONLY) != 0;
 }
 
 static bool SaveProfileFile(const std::string& name, const ProfileSectionSelection& sections, const Config& config) {
@@ -470,7 +462,7 @@ static bool SyncProfilesConfigWithDiskLocked(bool seedFromCurrentConfigIfEmpty, 
             if (tbl[kProfileSectionsKey].is_array()) {
                 normalized.sections = ProfileSectionsFromToml(tbl.get(kProfileSectionsKey));
                 normalized.sectionsGuessed = false;
-            } else if (normalized.sections != ProfileSectionSelection{} && !IsReadOnlyFile(GetProfilePath(profileName))) {
+            } else if (normalized.sections != ProfileSectionSelection{} && !platform::IsReadOnlyFile(GetProfilePath(profileName))) {
                 // Saved by an older version, which kept the list only in profiles.toml. A profile that the user locked
                 // keeps using that list, because each failed write would hold up the start of the game.
                 WriteProfileFile(profileName, normalized.sections, source);
@@ -657,21 +649,21 @@ static void ApplyProfileSwitchRuntimeConfig(const Config& previousConfig) {
     SetOverlayTextFontSize(g_config.eyezoom.textFontSize);
     InvalidateRebindIndicatorTexture();
 
-    ApplyKeyRepeatSettings();
+    platform::ApplyKeyRepeat();
 
     if (previousConfig.keyRebinds.enabled != g_config.keyRebinds.enabled) {
-        const HWND hwnd = g_minecraftHwnd.load(std::memory_order_relaxed);
+        const platform::WindowHandle window = platform::GetGameWindow();
         if (g_config.keyRebinds.enabled) {
-            ReleaseHeldPassthroughRebindSources(hwnd);
+            ReleaseHeldPassthroughRebindSources(window);
         } else {
-            ReleaseRebindOutputs(hwnd);
+            ReleaseRebindOutputs(window);
         }
     }
 
     if (g_config.confineCursor) {
-        ApplyConfineCursorToGameWindow();
+        platform::ApplyCursorConfinement();
     } else {
-        ClipCursorDirect(NULL);
+        platform::ReleaseCursorConfinement();
     }
 
     SetGlobalMirrorGammaMode(g_config.mirrorGammaMode);
@@ -789,8 +781,8 @@ bool LoadProfilesConfig() {
 
 std::string FindHeldConfigFile() {
     if (g_toolscreenPath.empty()) return std::string();
-    if (IsFileHeldByOtherProgram(g_toolscreenPath + L"\\config.toml")) return "config.toml";
-    if (IsFileHeldByOtherProgram(GetProfilesConfigPath())) return "profiles.toml";
+    if (platform::IsFileHeldByOtherProgram(platform::JoinPath(g_toolscreenPath, L"config.toml"))) return "config.toml";
+    if (platform::IsFileHeldByOtherProgram(GetProfilesConfigPath())) return "profiles.toml";
 
     std::string activeProfile = kDefaultProfileName;
     std::ostringstream source;
@@ -798,7 +790,7 @@ std::string FindHeldConfigFile() {
     toml::table tbl;
     std::string ignored;
     if (ParseTomlSource(source.str(), tbl, ignored)) { activeProfile = tbl["activeProfile"].value_or(activeProfile); }
-    return IsFileHeldByOtherProgram(GetProfilePath(activeProfile)) ? "profile " + activeProfile : std::string();
+    return platform::IsFileHeldByOtherProgram(GetProfilePath(activeProfile)) ? "profile " + activeProfile : std::string();
 }
 
 void SaveProfilesConfig() {
@@ -958,7 +950,7 @@ bool SwitchProfile(const std::string& newProfileName) {
     // This path skips SwitchToMode, so the game has to be told about the new mode's size here.
     if (const auto snapshot = GetConfigSnapshot()) {
         if (const ModeConfig* mode = GetModeFromSnapshotOrFallback(*snapshot, g_config.defaultMode)) {
-            RequestWindowClientResize(g_minecraftHwnd.load(std::memory_order_relaxed), mode->width, mode->height, "profile_switch");
+            platform::RequestGameResize(platform::GetGameWindow(), mode->width, mode->height, "profile_switch");
         }
     }
 

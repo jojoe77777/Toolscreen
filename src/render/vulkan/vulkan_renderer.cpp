@@ -10,19 +10,28 @@
 #include "features/window_overlay.h"
 #include "gui/gui.h"
 #include "gui/imgui_input_queue.h"
-#include "hooks/input_hook.h"
 #include "imgui.h"
 #include "imgui_internal.h"
 #include "imgui_impl_vulkan.h"
-#include "imgui_impl_win32.h"
 #include "render/render.h"
 #include "render/background_fit_layout.h"
-#include "render/obs_thread.h"
 #include "render/render_backend.h"
 #include "render/vulkan/vulkan_hooks.h"
-#include "render/vulkan/vulkan_obs_redirect_api.h"
+#include "input/hotkeys.h"
+#include "runtime/app_state.h"
 #include "runtime/logic_thread.h"
-#include "platform/resource.h"
+#include "platform/cursor.h"
+#include "platform/cursor_images.h"
+#include "platform/file_system.h"
+#include "platform/game_window.h"
+#include "platform/imgui_platform.h"
+#include "platform/keyboard.h"
+#include "platform/log_names.h"
+#include "platform/paths.h"
+#include "platform/resources.h"
+#include "platform/timing.h"
+#include "platform/virtual_camera_output.h"
+#include "platform/vulkan_capture.h"
 #include "third_party/stb_image.h"
 
 #include <algorithm>
@@ -42,15 +51,11 @@
 #include <unordered_set>
 #include <deque>
 #include <vector>
-#include <Shlwapi.h>
-
-extern bool SubclassGameWindow(HWND hwnd);
-extern void ApplyPendingInitialInputState(HWND hwnd);
-extern std::atomic<bool> g_configLoaded;
 
 namespace {
 
 using namespace VulkanHooks;
+using VulkanRenderer::ShouldLogObsCapture;
 
 constexpr uint32_t kQueriesPerFrame = 6;
 constexpr uint32_t kMaxTimestampFrames = 16;
@@ -345,11 +350,11 @@ struct RendererState {
     // receives input.  This lets the OBS-only pass retain its visibility
     // filtering without advancing the interactive ImGui frame a second time.
     ImGuiContext* obsImGuiContext = nullptr;
-    bool imguiWin32Initialized = false;
+    bool imguiPlatformInitialized = false;
     bool imguiVulkanInitialized = false;
     ImDrawData settingsGuiDrawData{};
     ImDrawList* settingsGuiDrawList = nullptr;
-    HWND hwnd = NULL;
+    platform::WindowHandle window = nullptr;
     std::chrono::steady_clock::time_point lastSubclassCheck{};
     VkSampler mirrorSampler = VK_NULL_HANDLE;
     VkSampler linearSampler = VK_NULL_HANDLE;
@@ -465,8 +470,8 @@ struct RendererState {
     // Frames that chose eyeZoomSnapshot as EyeZoom's source, for the in-game tests.
     uint64_t eyeZoomSnapshotFramesShown = 0;
     // The images a frame is composed in when the game presents through DXGI. One per frame in flight.
-    std::array<MirrorSnapshotSlot, 3> dxgiFrameImages{};
-    uint32_t nextDxgiFrameImage = 0;
+    std::array<MirrorSnapshotSlot, 3> indirectFrameImages{};
+    uint32_t nextIndirectFrameImage = 0;
     std::vector<RetiredMirrorSnapshot> retiredMirrorSnapshots;
     std::unordered_map<std::string, TextureAsset> textureAssets;
     VulkanRenderer::TextureSources textureSources;
@@ -498,7 +503,7 @@ struct RendererState {
     size_t cursorTrailSampleCount = 0;
     float cursorTrailCarry = 0.0f; // distance since the last stamp
     int64_t cursorTrailLastCallMs = 0;
-    HCURSOR cursorBitmapHandle = nullptr;
+    platform::CursorHandle cursorBitmapHandle = nullptr;
     CursorTextures::CursorData cursorBitmap;
     uint64_t cursorBitmapGeneration = 0;
     bool rebindIndicatorPreviousEnabled = false;
@@ -553,12 +558,9 @@ std::atomic<bool> g_loggedInitializeFailure{ false };
 std::atomic<bool> g_loggedBackendConflict{ false };
 std::atomic<bool> g_loggedRendererEntry{ false };
 std::atomic<bool> g_loggedFirstNativeOverlayFrame{ false };
-std::atomic<bool> g_loggedNativeObsCapture{ false };
 std::atomic<uint64_t> g_lastNativeOverlayCommandBuffer{ 0 };
 std::atomic<uint64_t> g_lastNativeOverlayDestinationImage{ 0 };
 std::atomic<uint64_t> g_lastNativeOverlaySerial{ 0 };
-std::atomic<uint64_t> g_lastObsSubmitLogTick{ 0 };
-std::atomic<uint64_t> g_lastObsPresentLogTick{ 0 };
 std::atomic<uint64_t> g_obsCompositionFrameSerial{ 0 };
 std::atomic<uint64_t> g_obsRedirectSubmittedCount{ 0 };
 std::atomic<uint64_t> g_obsRedirectRetiredCount{ 0 };
@@ -567,7 +569,6 @@ std::atomic<uint64_t> g_lastObsCompositionLogTick{ 0 };
 std::atomic<uint64_t> g_lastObsPublishLogTick{ 0 };
 std::atomic<uint64_t> g_lastGameGuiLifecycleLogTick{ 0 };
 std::atomic<uint64_t> g_lastObsGuiLifecycleLogTick{ 0 };
-std::atomic<bool> g_obsExportReady{ false };
 std::mutex g_obsCompositionMutex;
 thread_local bool g_obsCompositionPass = false;
 thread_local VkCommandBuffer g_activeImGuiCommandBuffer = VK_NULL_HANDLE;
@@ -634,16 +635,6 @@ void RemoveTextureDescriptor(VkDescriptorSet descriptor) {
     g_state.textureDescriptorPoolIndices.erase(it);
 }
 
-bool ShouldLogObsCapture(std::atomic<uint64_t>& lastTick) {
-    constexpr uint64_t intervalMs = 2000;
-    const uint64_t now = GetTickCount64();
-    uint64_t previous = lastTick.load(std::memory_order_relaxed);
-    while (now - previous >= intervalMs || previous == 0) {
-        if (lastTick.compare_exchange_weak(previous, now, std::memory_order_relaxed)) return true;
-    }
-    return false;
-}
-
 void LogGuiLifecycle(const char* pass, ImGuiContext* context, bool consumedInput) {
     std::atomic<uint64_t>& lastTick = consumedInput
         ? g_lastGameGuiLifecycleLogTick
@@ -684,26 +675,6 @@ bool RunRenderStage(const char* stage, Work&& work) {
     }
 }
 
-// OBS's Vulkan graphics hook owns the capture/export operation.  It intercepts
-// vkQueuePresentKHR and copies the completed swapchain image into its shared
-// texture.  Toolscreen therefore must not create a second export image or use
-// the legacy OpenGL override; recording before Minecraft queues this command
-// buffer is the complete native integration point.
-void ObserveNativeObsCapture(bool dxgi) {
-    if (!GetModuleHandleA("graphics-hook64.dll")) return;
-    if (!g_loggedNativeObsCapture.exchange(true, std::memory_order_acq_rel)) {
-        if (dxgi) {
-            Log("[VULKAN][OBS] OBS graphics-hook64.dll detected. The game presents through DXGI, so OBS captures what is on the "
-                "screen, including what is set to be hidden from OBS.");
-            return;
-        }
-        Log("[VULKAN][OBS] OBS graphics-hook64.dll detected. The upper OBS Vulkan hook remains untouched; the "
-            "process-local lower layer will redirect only OBS's validated export copy to a completed native "
-            "Toolscreen composition. The real Minecraft swapchain image is still presented, with no GL redirect, "
-            "shared GL texture, or CPU capture frame.");
-    }
-}
-
 void LogInitializeFailure(std::string_view reason) {
     if (!g_loggedInitializeFailure.exchange(true, std::memory_order_acq_rel)) {
         Log("[VULKAN] Native renderer initialization is waiting: " + std::string(reason) + ".");
@@ -718,13 +689,6 @@ void CheckVkResult(VkResult result) {
     if (result < 0) {
         Log("[VULKAN] ImGui backend error: " + std::to_string(static_cast<int>(result)));
     }
-}
-
-bool IsTrackedMinecraftWindow(HWND hwnd) {
-    DWORD pid = 0;
-    return hwnd && IsWindow(hwnd) &&
-           GetWindowThreadProcessId(hwnd, &pid) != 0 &&
-           pid == GetCurrentProcessId();
 }
 
 PFN_vkVoidFunction ImGuiLoader(const char* name, void* userData) {
@@ -2765,23 +2729,9 @@ void ProcessPendingTextureAssets() {
 
 void QueueBundledTextureAsset(
     const char* id, int resourceId, bool bottomRowFirst = false) {
-    HMODULE module = nullptr;
-    if (!GetModuleHandleExW(
-            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
-                GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-            reinterpret_cast<LPCWSTR>(&QueueBundledTextureAsset), &module) ||
-        !module) {
-        return;
-    }
-    const HRSRC resource = FindResourceW(
-        module, MAKEINTRESOURCEW(resourceId), RT_RCDATA);
-    if (!resource) return;
-    const HGLOBAL loaded = LoadResource(module, resource);
-    const DWORD byteCount = SizeofResource(module, resource);
-    const auto* bytes = static_cast<const unsigned char*>(
-        loaded ? LockResource(loaded) : nullptr);
-    if (!bytes || byteCount == 0 ||
-        byteCount > static_cast<DWORD>((std::numeric_limits<int>::max)())) {
+    const std::span<const unsigned char> resource = platform::GetEmbeddedResource(resourceId);
+    if (resource.empty() ||
+        resource.size() > static_cast<size_t>((std::numeric_limits<int>::max)())) {
         return;
     }
 
@@ -2790,7 +2740,7 @@ void QueueBundledTextureAsset(
     int height = 0;
     int channels = 0;
     unsigned char* pixels = stbi_load_from_memory(
-        bytes, static_cast<int>(byteCount), &width, &height, &channels, 4);
+        resource.data(), static_cast<int>(resource.size()), &width, &height, &channels, 4);
     if (!pixels || width <= 0 || height <= 0) {
         if (pixels) stbi_image_free(pixels);
         return;
@@ -2828,12 +2778,9 @@ void QueueCursorTrailDot() {
 }
 
 int64_t GetTextureFileWriteTime(const std::string& path) {
-    std::wstring file = Utf8ToWide(path);
-    if (PathIsRelativeW(file.c_str()) && !g_toolscreenPath.empty()) {
-        file = g_toolscreenPath + L"\\" + file;
-    }
+    const std::wstring file = platform::ResolveConfiguredPath(g_toolscreenPath, Utf8ToWide(path));
     // Asking a network drive that is gone could block the render thread.
-    if (PathIsNetworkPathW(file.c_str())) return 0;
+    if (platform::IsNetworkPath(file)) return 0;
     std::error_code error;
     const auto writeTime = std::filesystem::last_write_time(file, error);
     return error ? 0 : static_cast<int64_t>(writeTime.time_since_epoch().count());
@@ -3150,9 +3097,9 @@ bool InitializeRenderer(const VulkanRenderer::FinalBlitContext& context) {
         return false;
     }
 
-    HWND hwnd = context.swapchain->hwnd;
-    if (!IsTrackedMinecraftWindow(hwnd)) {
-        LogInitializeFailure("the final-blit swapchain has no valid tracked Win32 surface");
+    const platform::WindowHandle window = context.swapchain->window;
+    if (!platform::IsWindowOfThisProcess(window)) {
+        LogInitializeFailure(std::string("the final-blit swapchain has no valid tracked ") + platform::GetLogNames().windowSystem + " surface");
         return false;
     }
 
@@ -3168,9 +3115,9 @@ bool InitializeRenderer(const VulkanRenderer::FinalBlitContext& context) {
                                : context.swapchain->minImageCount,
         1u, kMaxTimestampFrames);
     g_state.dispatch = *context.dispatch;
-    g_state.hwnd = hwnd;
+    g_state.window = window;
 
-    const auto failInitialization = [&](const char* reason) {
+    const auto failInitialization = [&](std::string_view reason) {
         LogInitializeFailure(reason);
         VulkanRenderer::Shutdown();
         return false;
@@ -3242,10 +3189,10 @@ bool InitializeRenderer(const VulkanRenderer::FinalBlitContext& context) {
     ImGui::SetCurrentContext(g_state.imguiContext);
     ImGui::GetIO().ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
     ConfigureImGuiFontsAndStyleForCurrentContext(ComputeGuiScaleFactorFromCachedWindowSize());
-    if (!ImGui_ImplWin32_Init(hwnd)) {
-        return failInitialization("ImGui Win32 backend initialization failed");
+    if (!platform::imgui::Init(window)) {
+        return failInitialization(std::string("ImGui ") + platform::GetLogNames().windowSystem + " backend initialization failed");
     }
-    g_state.imguiWin32Initialized = true;
+    g_state.imguiPlatformInitialized = true;
 
     ImGui_ImplVulkan_InitInfo init{};
     init.ApiVersion = imguiApiVersion;
@@ -3319,7 +3266,8 @@ bool InitializeRenderer(const VulkanRenderer::FinalBlitContext& context) {
     ImGui::GetIO().Fonts->TexData->SetTexID(
         static_cast<ImTextureID>(reinterpret_cast<uintptr_t>(g_state.fontDescriptor)));
     ImGui::SetCurrentContext(g_state.imguiContext);
-    Log("[VULKAN][GUI] Created persistent interactive and passive OBS ImGui contexts; only the interactive context owns Win32 input.");
+    Log(std::string("[VULKAN][GUI] Created persistent interactive and passive OBS ImGui contexts; only the interactive context owns ") +
+        platform::GetLogNames().windowSystem + " input.");
     // Optional only on devices exposing VK_EXT_external_memory_host. Failure
     // leaves ordinary Vulkan and OpenGL rendering intact; it never enables the
     // prohibited CPU full-frame fallback.
@@ -3352,8 +3300,8 @@ bool InitializeRenderer(const VulkanRenderer::FinalBlitContext& context) {
         VulkanHooks::LoadRealFunction("vkCmdEndQuery", reinterpret_cast<void*>(g_state.device)));
     g_state.cmdCopyImage = reinterpret_cast<PFN_vkCmdCopyImage>(
         VulkanHooks::LoadRealFunction("vkCmdCopyImage", reinterpret_cast<void*>(g_state.device)));
-    g_minecraftHwnd.store(hwnd, std::memory_order_release);
-    SubclassGameWindow(hwnd);
+    platform::SetGameWindow(window);
+    platform::AttachToGameWindow(window);
     g_allImagesLoaded.store(false, std::memory_order_release);
     g_pendingImageLoad.store(true, std::memory_order_release);
     g_state.initialized = true;
@@ -3533,7 +3481,7 @@ void HarvestTimestamps() {
             for (MirrorSnapshotSlot& slot : g_state.eyeZoomSnapshot.slots) {
                 slot.pendingFrameMask &= ~completedFrameBit;
             }
-            for (MirrorSnapshotSlot& slot : g_state.dxgiFrameImages) {
+            for (MirrorSnapshotSlot& slot : g_state.indirectFrameImages) {
                 slot.pendingFrameMask &= ~completedFrameBit;
             }
             for (RetiredMirrorSnapshot& retired :
@@ -4115,7 +4063,7 @@ void PollGuiHotkeyFallback() {
     static VulkanRenderer::GuiHotkeyPollState pollState;
     const bool lowLevelPressed = ConsumeVulkanGuiHotkeyPress();
     const bool handledByWindow = ConsumeGuiHotkeyHandledByWindow();
-    if (!g_state.configSnapshot || !g_state.hwnd ||
+    if (!g_state.configSnapshot || !g_state.window ||
         g_state.configSnapshot->guiHotkey.empty()) {
         pollState = {};
         return;
@@ -4123,16 +4071,16 @@ void PollGuiHotkeyFallback() {
 
     bool chordDown = true;
     bool chordPressedSinceLastPoll = true;
-    for (DWORD key : g_state.configSnapshot->guiHotkey) {
-        const SHORT state = GetPhysicalAsyncKeyState(key);
-        if ((state & 0x8000) == 0) {
+    for (KeyCode key : g_state.configSnapshot->guiHotkey) {
+        const platform::PhysicalKeyPoll state = platform::PollPhysicalKey(key);
+        if (!state.down) {
             chordDown = false;
         }
-        if ((state & 0x0001) == 0 && (state & 0x8000) == 0) {
+        if (!state.pressedSinceLastPoll && !state.down) {
             chordPressedSinceLastPoll = false;
         }
     }
-    const bool isForeground = IsWindowInForegroundTree(g_state.hwnd);
+    const bool isForeground = platform::IsWindowFocused(g_state.window);
     const bool polledPress = VulkanRenderer::UpdateGuiHotkeyPoll(
         pollState, std::chrono::steady_clock::now(), isForeground, chordDown, chordPressedSinceLastPoll, handledByWindow);
     if (!isForeground || handledByWindow || !(lowLevelPressed || polledPress)) return;
@@ -4152,7 +4100,7 @@ void PollGuiHotkeyFallback() {
         return;
     }
 
-    ToggleSettingsGuiFromRenderer(g_state.hwnd);
+    ToggleSettingsGuiFromRenderer(g_state.window);
 }
 
 Color InterpolateBackgroundColor(const BackgroundConfig& background, float value, bool seamless) {
@@ -5823,7 +5771,7 @@ void DrawStartupIndicator(
 
 void DrawCursorVisuals(const VulkanRenderer::FinalBlitContext& context) {
     PROFILE_SCOPE_CAT("Vulkan cursor and trail overlays", "Vulkan");
-    if (!g_state.configSnapshot || !g_state.hwnd) return;
+    if (!g_state.configSnapshot || !g_state.window) return;
     const Config& config = *g_state.configSnapshot;
     const bool fakeCursor =
         g_obsCompositionPass ? config.captureFakeCursor
@@ -5831,12 +5779,11 @@ void DrawCursorVisuals(const VulkanRenderer::FinalBlitContext& context) {
     const CursorTrailConfig& trail = config.cursorTrail;
     if ((!fakeCursor && !trail.enabled) || !IsCursorVisible()) return;
 
-    POINT point{};
-    if (!GetCursorPos(&point) || !ScreenToClient(g_state.hwnd, &point)) return;
-    RECT client{};
-    if (!GetClientRect(g_state.hwnd, &client)) return;
-    const int clientW = client.right - client.left;
-    const int clientH = client.bottom - client.top;
+    ScreenPoint point{};
+    if (!platform::GetCursorInWindow(g_state.window, point)) return;
+    int clientW = 0;
+    int clientH = 0;
+    if (!platform::GetClientSize(g_state.window, clientW, clientH)) return;
     const int screenW = static_cast<int>(context.swapchain->extent.width);
     const int screenH = static_cast<int>(context.swapchain->extent.height);
     if (clientW <= 0 || clientH <= 0 || screenW <= 0 || screenH <= 0) return;
@@ -6042,17 +5989,15 @@ void DrawCursorVisuals(const VulkanRenderer::FinalBlitContext& context) {
     }
 
     if (fakeCursor) {
-        CURSORINFO cursorInfo{ sizeof(CURSORINFO) };
-        const bool haveCursorInfo =
-            GetCursorInfo(&cursorInfo) && cursorInfo.hCursor &&
-            (cursorInfo.flags & CURSOR_SHOWING);
+        platform::CursorHandle shownCursor = nullptr;
+        const bool haveCursorInfo = platform::GetShownCursor(shownCursor);
         if (haveCursorInfo &&
-            (g_state.cursorBitmapHandle != cursorInfo.hCursor ||
+            (g_state.cursorBitmapHandle != shownCursor ||
              g_state.cursorBitmap.rgbaPixels.empty())) {
             CursorTextures::CursorData decoded;
             if (CursorTextures::CopyCursorDataFromHandle(
-                    cursorInfo.hCursor, decoded)) {
-                g_state.cursorBitmapHandle = cursorInfo.hCursor;
+                    shownCursor, decoded)) {
+                g_state.cursorBitmapHandle = shownCursor;
                 g_state.cursorBitmap = std::move(decoded);
                 ++g_state.cursorBitmapGeneration;
             }
@@ -6078,8 +6023,7 @@ void DrawCursorVisuals(const VulkanRenderer::FinalBlitContext& context) {
             }
         }
         if (cursorFrame && cursorFrame->sampled.descriptor) {
-            const float offset =
-                bitmap.loadType == IMAGE_CURSOR ? 1.5f : 1.0f;
+            const float offset = bitmap.drawScale;
             const float width =
                 static_cast<float>(bitmap.bitmapWidth) *
                 static_cast<float>(screenW) / static_cast<float>(clientW) *
@@ -6459,7 +6403,7 @@ void GenerateImGui(const VulkanRenderer::FinalBlitContext& context, SampledImage
     if (!obsPass) {
         ImGui_ImplVulkan_NewFrame();
         SyncImGuiMouseCursorOwnership();
-        ImGui_ImplWin32_NewFrame();
+        platform::imgui::NewFrame();
     }
     ImGuiIO& io = ImGui::GetIO();
     io.DisplaySize = ImVec2(static_cast<float>(context.swapchain->extent.width),
@@ -6730,13 +6674,13 @@ void RecordScreenshotCopy(
 // The image Minecraft shares with Direct3D 12 can only be copied to, so with DXGI the frame is composed in an image of
 // Toolscreen's own. Returns null when none is available; the frame then goes without overlays. The image is left ready
 // for the game's blit.
-MirrorCopyImage* BeginDxgiFrameImage(const VulkanRenderer::FinalBlitContext& context, const TimestampFrame* timestamp) {
+MirrorCopyImage* BeginIndirectFrameImage(const VulkanRenderer::FinalBlitContext& context, const TimestampFrame* timestamp) {
     if (!g_state.cmdCopyImage) return nullptr;
     // Streaming textures belong to the image they are drawn in, so prefer one that no unfinished frame uses.
-    auto& slots = g_state.dxgiFrameImages;
+    auto& slots = g_state.indirectFrameImages;
     auto slot = std::find_if(slots.begin(), slots.end(), [](const MirrorSnapshotSlot& candidate) { return candidate.pendingFrameMask == 0; });
-    if (slot == slots.end()) slot = slots.begin() + g_state.nextDxgiFrameImage;
-    g_state.nextDxgiFrameImage = static_cast<uint32_t>((slot - slots.begin() + 1) % slots.size());
+    if (slot == slots.end()) slot = slots.begin() + g_state.nextIndirectFrameImage;
+    g_state.nextIndirectFrameImage = static_cast<uint32_t>((slot - slots.begin() + 1) % slots.size());
 
     ImageMetadata metadata = *context.destinationMetadata;
     metadata.extent = { context.swapchain->extent.width, context.swapchain->extent.height, 1 };
@@ -6763,7 +6707,7 @@ MirrorCopyImage* BeginDxgiFrameImage(const VulkanRenderer::FinalBlitContext& con
 
 // Copies the composed frame, which is in TRANSFER_SRC_OPTIMAL, to the image the game presents. Minecraft tells Direct3D
 // that the image is ready once its transfer commands are done, so this must stay a transfer command.
-void FinishDxgiFrameImage(const VulkanRenderer::FinalBlitContext& context, const MirrorCopyImage& frameImage, VkImage presentedImage) {
+void FinishIndirectFrameImage(const VulkanRenderer::FinalBlitContext& context, const MirrorCopyImage& frameImage, VkImage presentedImage) {
     VkImageCopy region{};
     region.srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
     region.dstSubresource = region.srcSubresource;
@@ -6783,10 +6727,7 @@ ObsCompositionSlot* BeginObsComposition(
     // timestamp slot there is no non-blocking proof of completion, so retain
     // the last published frame instead of risking ring reuse.
     if (!timestamp) return nullptr;
-    const bool obsCaptureReady =
-        GetModuleHandleW(L"graphics-hook64.dll") &&
-        GetModuleHandleW(L"Toolscreen.dll") &&
-        g_obsExportReady.load(std::memory_order_acquire);
+    const bool obsCaptureReady = platform::vulkan_capture::WantsComposition();
     if ((!obsCaptureReady && !virtualCameraCaptureRequested) ||
         !context.destinationMetadata ||
         !context.dispatch->cmdClearColorImage ||
@@ -6914,18 +6855,7 @@ bool RecordVirtualCameraFrame(
         return false;
     }
 
-    LARGE_INTEGER counter{};
-    QueryPerformanceCounter(&counter);
-    static const LARGE_INTEGER frequency = [] {
-        LARGE_INTEGER value{};
-        QueryPerformanceFrequency(&value);
-        return value;
-    }();
-    const uint64_t timestamp100ns =
-        frequency.QuadPart > 0
-            ? CounterToVirtualCameraTimestamp(
-                  counter.QuadPart, frequency.QuadPart)
-            : 0;
+    const uint64_t timestamp100ns = platform::virtual_camera::GetTimestamp();
     VirtualCameraGpuFrame frame{};
     if (!AcquireVirtualCameraGpuFrame(timestamp100ns, frame)) {
         ++g_state.virtualCameraDroppedCount;
@@ -7245,7 +7175,7 @@ static bool RecordFinalBlitFrame(FinalBlitContext context, PFN_vkCmdBlitImage or
     }
     // Do not make an early, incomplete Vulkan bootstrap permanently win the
     // backend race.  The renderer is now initialized against the exact
-    // swapchain HWND, so this is the first authoritative native frame.
+    // swapchain window, so this is the first authoritative native frame.
     if (!TryLatchRenderBackend(RenderBackend::Vulkan)) {
         return false;
     }
@@ -7297,24 +7227,24 @@ static bool RecordFinalBlitFrame(FinalBlitContext context, PFN_vkCmdBlitImage or
     }
 
     g_state.dispatch = *context.dispatch;
-    if (g_state.hwnd != context.swapchain->hwnd) {
-        HWND hwnd = context.swapchain->hwnd;
-        if (IsTrackedMinecraftWindow(hwnd) && hwnd != g_state.hwnd) {
-            g_state.hwnd = hwnd;
-            g_minecraftHwnd.store(hwnd, std::memory_order_release);
-            SubclassGameWindow(hwnd);
+    if (g_state.window != context.swapchain->window) {
+        const platform::WindowHandle window = context.swapchain->window;
+        if (platform::IsWindowOfThisProcess(window) && window != g_state.window) {
+            g_state.window = window;
+            platform::SetGameWindow(window);
+            platform::AttachToGameWindow(window);
         }
     }
     const auto subclassCheckNow = std::chrono::steady_clock::now();
-    if (g_state.hwnd &&
+    if (g_state.window &&
         (g_state.lastSubclassCheck ==
              std::chrono::steady_clock::time_point{} ||
          subclassCheckNow - g_state.lastSubclassCheck >=
              std::chrono::seconds(1))) {
-        SubclassGameWindow(g_state.hwnd);
+        platform::AttachToGameWindow(g_state.window);
         g_state.lastSubclassCheck = subclassCheckNow;
     }
-    ApplyPendingInitialInputState(g_state.hwnd);
+    platform::ApplyPendingInputState(g_state.window);
     ProcessDeferredConfigSave();
 
     const Config* cfg = nullptr;
@@ -7369,24 +7299,24 @@ static bool RecordFinalBlitFrame(FinalBlitContext context, PFN_vkCmdBlitImage or
     }
     TimestampFrame* timestamp = BeginTimestamps(context.commandBuffer);
     const VkImage presentedImage = context.destinationImage;
-    const MirrorCopyImage* dxgiFrameImage = context.swapchain->dxgi ? BeginDxgiFrameImage(context, timestamp) : nullptr;
-    ImageMetadata dxgiFrameMetadata;
-    if (dxgiFrameImage) {
-        dxgiFrameMetadata = *context.destinationMetadata;
-        dxgiFrameMetadata.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
-        context.destinationImage = dxgiFrameImage->sampled.image;
-        context.destinationMetadata = &dxgiFrameMetadata;
+    const MirrorCopyImage* indirectFrameImage = context.swapchain->presentedIndirectly ? BeginIndirectFrameImage(context, timestamp) : nullptr;
+    ImageMetadata indirectFrameMetadata;
+    if (indirectFrameImage) {
+        indirectFrameMetadata = *context.destinationMetadata;
+        indirectFrameMetadata.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+        context.destinationImage = indirectFrameImage->sampled.image;
+        context.destinationMetadata = &indirectFrameMetadata;
     }
     VkImageBlit adjusted = BuildAdjustedBlit(context);
     originalBlit(context.commandBuffer, context.sourceImage, context.sourceLayout, context.destinationImage,
                  context.destinationLayout, 1, &adjusted, context.filter);
     blitRecorded = true;
-    presentedImageWritten = !dxgiFrameImage;
+    presentedImageWritten = !indirectFrameImage;
     uint32_t obsCompositionSlotIndex = UINT32_MAX;
     ObsCompositionSlot* obsComposition = BeginObsComposition(
         context, originalBlit, virtualCameraCaptureRequested,
         timestamp, obsCompositionSlotIndex);
-    ObserveNativeObsCapture(context.swapchain->dxgi);
+    platform::vulkan_capture::OnFrameRecorded(context.swapchain->presentedIndirectly);
     WriteTimestamp(context.commandBuffer, timestamp, 1, VK_PIPELINE_STAGE_TRANSFER_BIT);
 
     if ((context.destinationMetadata->usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) == 0) {
@@ -7435,13 +7365,13 @@ static bool RecordFinalBlitFrame(FinalBlitContext context, PFN_vkCmdBlitImage or
 
     // Without the fonts and textures this frame needs, leave the overlays out of it.
     VkImageView destinationView = VK_NULL_HANDLE;
-    if (prepared && dxgiFrameImage) {
-        destinationView = dxgiFrameImage->sampled.view;
+    if (prepared && indirectFrameImage) {
+        destinationView = indirectFrameImage->sampled.view;
     } else if (prepared) {
         if (const SampledImage* view = GetImageView(context.destinationImage, *context.destinationMetadata)) destinationView = view->view;
     }
-    const VkAccessFlags finalAccess = dxgiFrameImage ? VK_ACCESS_TRANSFER_READ_BIT : VK_ACCESS_TRANSFER_WRITE_BIT;
-    const VkImageLayout finalLayout = dxgiFrameImage ? VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL : VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    const VkAccessFlags finalAccess = indirectFrameImage ? VK_ACCESS_TRANSFER_READ_BIT : VK_ACCESS_TRANSFER_WRITE_BIT;
+    const VkImageLayout finalLayout = indirectFrameImage ? VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL : VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
     if (!destinationView) {
         if (obsComposition) {
             VkImageMemoryBarrier compositionToCapture = MakeBarrier(
@@ -7472,7 +7402,7 @@ static bool RecordFinalBlitFrame(FinalBlitContext context, PFN_vkCmdBlitImage or
             VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
             VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1,
             &destinationToTransfer);
-        if (dxgiFrameImage) FinishDxgiFrameImage(context, *dxgiFrameImage, presentedImage);
+        if (indirectFrameImage) FinishIndirectFrameImage(context, *indirectFrameImage, presentedImage);
         presentedImageWritten = true;
         RestoreMirrorSource(context, mirrorSampleLayout, mirrorSource);
         WriteTimestamp(
@@ -7529,7 +7459,7 @@ static bool RecordFinalBlitFrame(FinalBlitContext context, PFN_vkCmdBlitImage or
     context.dispatch->cmdPipelineBarrier(
         context.commandBuffer, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
         0, 0, nullptr, 0, nullptr, 1, &toTransfer);
-    if (dxgiFrameImage) FinishDxgiFrameImage(context, *dxgiFrameImage, presentedImage);
+    if (indirectFrameImage) FinishIndirectFrameImage(context, *indirectFrameImage, presentedImage);
     presentedImageWritten = true;
     RestoreMirrorSource(context, mirrorSampleLayout, mirrorSource);
     RecordColorPickerSample(context, timestamp);
@@ -7672,7 +7602,7 @@ bool UpdateGuiHotkeyPoll(GuiHotkeyPollState& state, std::chrono::steady_clock::t
 }
 
 bool GuiHotkeyIsClickInGui(uint32_t mainKey) {
-    return mainKey == VK_LBUTTON || mainKey == VK_RBUTTON || mainKey == VK_MBUTTON;
+    return mainKey == Key::MouseLeft || mainKey == Key::MouseRight || mainKey == Key::MouseMiddle;
 }
 
 bool RunImGuiContent(const char* stage, const std::function<void()>& content) {
@@ -7840,18 +7770,7 @@ void OnQueueSubmit(VkDevice, VkQueue queue, uint32_t commandBufferCount, const V
             }
         }
     }
-    if (!GetModuleHandleA("graphics-hook64.dll")) return;
-    const uint64_t overlayBuffer = g_lastNativeOverlayCommandBuffer.load(std::memory_order_acquire);
-    for (uint32_t i = 0; i < commandBufferCount; ++i) {
-        if (reinterpret_cast<uint64_t>(commandBuffers[i]) != overlayBuffer) continue;
-        if (ShouldLogObsCapture(g_lastObsSubmitLogTick)) {
-            Log("[VULKAN][OBS][SUBMIT] Native overlay command buffer=" + std::to_string(overlayBuffer) +
-                " serial=" + std::to_string(g_lastNativeOverlaySerial.load(std::memory_order_acquire)) +
-                " is submitted on queue=" + std::to_string(reinterpret_cast<uint64_t>(queue)) +
-                " fence=" + std::to_string(reinterpret_cast<uint64_t>(fence)) + ".");
-        }
-        break;
-    }
+    platform::vulkan_capture::OnSubmit(queue, commandBufferCount, commandBuffers, fence);
 }
 
 // Test-only: right after the frame's command buffer was submitted, checks whether its slot already reads as
@@ -7880,33 +7799,7 @@ void ProbeLatestFrameAtPresent() {
 void OnQueuePresent(VkDevice, VkQueue queue, const VkPresentInfoKHR* presentInfo,
                     const std::vector<VkImage>& presentImages) {
     ProbeLatestFrameAtPresent();
-    if (!GetModuleHandleA("graphics-hook64.dll") || !presentInfo || !presentInfo->pSwapchains || !presentInfo->pImageIndices) return;
-    if (!ShouldLogObsCapture(g_lastObsPresentLogTick)) return;
-
-    const uint64_t overlayImage = g_lastNativeOverlayDestinationImage.load(std::memory_order_acquire);
-    const uint64_t overlayBuffer = g_lastNativeOverlayCommandBuffer.load(std::memory_order_acquire);
-    Log("[VULKAN][OBS][PRESENT] forwarding vkQueuePresentKHR to OBS: queue=" +
-        std::to_string(reinterpret_cast<uint64_t>(queue)) + ", swapchains=" +
-        std::to_string(presentInfo->swapchainCount) + ", lastOverlayCB=" +
-        std::to_string(overlayBuffer) + ", lastOverlayDestinationImage=" +
-        std::to_string(overlayImage) + ", overlaySerial=" +
-        std::to_string(g_lastNativeOverlaySerial.load(std::memory_order_acquire)) + ".");
-    for (uint32_t i = 0; i < presentInfo->swapchainCount; ++i) {
-        Log("[VULKAN][OBS][PRESENT] item=" + std::to_string(i) + ", swapchain=" +
-            std::to_string(reinterpret_cast<uint64_t>(presentInfo->pSwapchains[i])) + ", imageIndex=" +
-            std::to_string(presentInfo->pImageIndices[i]) + ", trackedImage=" +
-            std::to_string(i < presentImages.size() ? reinterpret_cast<uint64_t>(presentImages[i]) : 0) +
-            ", matchesLastOverlayDestination=" +
-            std::string(i < presentImages.size() && reinterpret_cast<uint64_t>(presentImages[i]) == overlayImage ? "true" : "false") +
-            ", redirectSubmitted=" +
-            std::to_string(g_obsRedirectSubmittedCount.load(std::memory_order_acquire)) +
-            ", redirectRetired=" +
-            std::to_string(g_obsRedirectRetiredCount.load(std::memory_order_acquire)) +
-            ", fallback=" +
-            std::to_string(g_obsRedirectFallbackCount.load(std::memory_order_acquire)) +
-            ". The upper OBS hook remains untouched; the lower process-local layer "
-            "redirects only its validated export copy while this real swapchain image is still presented.");
-    }
+    platform::vulkan_capture::OnPresent(queue, presentInfo, presentImages);
 }
 
 void OnImageDestroyed(VkDevice device, VkImage image) {
@@ -7959,7 +7852,7 @@ void OnDeviceDestroyed(VkDevice device) {
 
 void Shutdown() {
     std::lock_guard<std::recursive_mutex> lifecycleLock(g_rendererLifecycleMutex);
-    g_obsExportReady.store(false, std::memory_order_release);
+    platform::vulkan_capture::OnRendererShutdown();
     const bool hasResources =
         g_state.initialized || g_state.device != VK_NULL_HANDLE ||
         g_state.imguiContext != nullptr || g_state.obsImGuiContext != nullptr ||
@@ -8031,7 +7924,7 @@ void Shutdown() {
         DestroyMirrorCopyImage(slot.image);
     }
     g_state.eyeZoomSnapshot = {};
-    for (MirrorSnapshotSlot& slot : g_state.dxgiFrameImages) {
+    for (MirrorSnapshotSlot& slot : g_state.indirectFrameImages) {
         DestroyMirrorCopyImage(slot.image);
         slot = {};
     }
@@ -8111,7 +8004,7 @@ void Shutdown() {
         g_state.dispatch.destroySampler(g_state.device, g_state.linearSampler, nullptr);
     }
     if (g_state.imguiVulkanInitialized) ImGui_ImplVulkan_Shutdown();
-    if (g_state.imguiWin32Initialized) ImGui_ImplWin32_Shutdown();
+    if (g_state.imguiPlatformInitialized) platform::imgui::Shutdown();
     if (g_state.obsImGuiContext) ImGui::DestroyContext(g_state.obsImGuiContext);
     g_state.obsImGuiContext = nullptr;
     if (g_state.imguiContext) ImGui::DestroyContext(g_state.imguiContext);
@@ -8215,13 +8108,19 @@ EyeZoomSnapshotStats GetEyeZoomSnapshotStatsForTests() {
     return stats;
 }
 
-} // namespace VulkanRenderer
+bool ShouldLogObsCapture(std::atomic<uint64_t>& lastTick) {
+    constexpr uint64_t intervalMs = 2000;
+    const uint64_t now = platform::GetTickMs();
+    uint64_t previous = lastTick.load(std::memory_order_relaxed);
+    while (now - previous >= intervalMs || previous == 0) {
+        if (lastTick.compare_exchange_weak(previous, now, std::memory_order_relaxed)) return true;
+    }
+    return false;
+}
 
-extern "C" __declspec(dllexport) bool ToolscreenVulkanGetObsComposition(
+bool AcquirePublishedComposition(
     VkDevice device, VkImage presentedSwapchainImage, VkFormat format,
-    VkExtent2D extent, ToolscreenVulkanObsComposition* result) {
-    if (!result) return false;
-    *result = {};
+    VkExtent2D extent, PublishedComposition& result) {
     std::lock_guard lock(g_obsCompositionMutex);
     if (!g_state.initialized || g_state.device != device ||
         reinterpret_cast<uint64_t>(presentedSwapchainImage) !=
@@ -8241,18 +8140,17 @@ extern "C" __declspec(dllexport) bool ToolscreenVulkanGetObsComposition(
         return false;
     }
     ++slot.obsReaderCount;
-    result->image = slot.image.sampled.image;
-    result->layout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
-    result->format = slot.image.format;
-    result->extent = extent;
-    result->slot = g_state.publishedObsCompositionSlot;
-    result->serial = slot.serial;
-    result->frameSerial = slot.frameSerial;
+    result.image = slot.image.sampled.image;
+    result.layout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+    result.format = slot.image.format;
+    result.extent = extent;
+    result.slot = g_state.publishedObsCompositionSlot;
+    result.serial = slot.serial;
+    result.frameSerial = slot.frameSerial;
     return true;
 }
 
-extern "C" __declspec(dllexport) void ToolscreenVulkanObsRedirectSubmitted(
-    uint32_t slotIndex, uint64_t serial, VkFence fence) {
+void OnCompositionReadSubmitted(uint32_t slotIndex, uint64_t serial) {
     std::lock_guard lock(g_obsCompositionMutex);
     if (slotIndex >= kObsCompositionSlotCount) return;
     ObsCompositionSlot& slot = g_state.obsCompositionSlots[slotIndex];
@@ -8261,9 +8159,7 @@ extern "C" __declspec(dllexport) void ToolscreenVulkanObsRedirectSubmitted(
     g_obsRedirectSubmittedCount.fetch_add(1, std::memory_order_acq_rel);
 }
 
-extern "C" __declspec(dllexport) void ToolscreenVulkanObsRedirectRetired(
-    uint32_t slotIndex, uint64_t serial, VkFence fence,
-    VkResult completion) {
+void OnCompositionReadRetired(uint32_t slotIndex, uint64_t serial, VkResult completion) {
     std::lock_guard lock(g_obsCompositionMutex);
     if (slotIndex >= kObsCompositionSlotCount) return;
     ObsCompositionSlot& slot = g_state.obsCompositionSlots[slotIndex];
@@ -8288,8 +8184,7 @@ extern "C" __declspec(dllexport) void ToolscreenVulkanObsRedirectRetired(
     }
 }
 
-extern "C" __declspec(dllexport) void ToolscreenVulkanObsRedirectAbandoned(
-    uint32_t slotIndex, uint64_t serial, const char* reason) {
+void OnCompositionReadAbandoned(uint32_t slotIndex, uint64_t serial, const char* reason) {
     std::lock_guard lock(g_obsCompositionMutex);
     if (slotIndex >= kObsCompositionSlotCount) return;
     ObsCompositionSlot& slot = g_state.obsCompositionSlots[slotIndex];
@@ -8302,33 +8197,14 @@ extern "C" __declspec(dllexport) void ToolscreenVulkanObsRedirectAbandoned(
         "; stock capture remains active.");
 }
 
-extern "C" __declspec(dllexport) void ToolscreenVulkanObsCaptureAvailability(
-    VkDevice device, bool available, VkImage exportImage, VkFormat format,
-    VkExtent2D extent) {
-    const bool ready = available;
-    g_obsExportReady.store(ready, std::memory_order_release);
-    Log("[VULKAN][OBS][READY] OBS export capture " +
-        std::string(ready ? "ready" : "unavailable") + ": device=" +
-        std::to_string(reinterpret_cast<uint64_t>(device)) +
-        ", exportImage=" +
-        std::to_string(reinterpret_cast<uint64_t>(exportImage)) +
-        ", extent=" + std::to_string(extent.width) + "x" +
-        std::to_string(extent.height) + ", format=" +
-        std::to_string(static_cast<int>(format)) +
-        (ready
-             ? "; native composition will begin on the next real game frame."
-             : "; redirect fails closed and composition recording is disabled."));
+CompositionReadCounts GetCompositionReadCounts() {
+    return { g_obsRedirectSubmittedCount.load(std::memory_order_acquire), g_obsRedirectRetiredCount.load(std::memory_order_acquire),
+             g_obsRedirectFallbackCount.load(std::memory_order_acquire) };
 }
 
-extern "C" __declspec(dllexport) void
-ToolscreenVulkanBeforeLowerDeviceDestroy(VkDevice device) {
-    Log("[VULKAN][OBS][RING] Lower-layer device teardown reached after OBS "
-        "capture cleanup; destroying cached native composition resources "
-        "before the driver device.");
-    VulkanRenderer::OnDeviceDestroyed(device);
+OverlayFrameHandles GetLastOverlayFrame() {
+    return { g_lastNativeOverlayCommandBuffer.load(std::memory_order_acquire),
+             g_lastNativeOverlayDestinationImage.load(std::memory_order_acquire), g_lastNativeOverlaySerial.load(std::memory_order_acquire) };
 }
 
-extern "C" __declspec(dllexport) void ToolscreenVulkanLayerLog(
-    const char* message) {
-    if (message && *message) Log(message);
-}
+} // namespace VulkanRenderer

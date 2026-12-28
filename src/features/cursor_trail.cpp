@@ -8,16 +8,23 @@
 #include "gui/gui.h"
 #include "common/utils.h"
 #include "common/gl_overlay.h"
+#include "platform/cursor.h"
+#include "platform/file_system.h"
+#include "platform/game_window.h"
+#include "platform/gl_platform.h"
 #include "third_party/stb_image.h"
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
+#include <memory>
 #include <string>
+#include <thread>
 #include <vector>
-#include <windows.h>
 
 void Log(const std::string& msg);
 
@@ -46,7 +53,7 @@ struct TrailState {
     float carry = 0.0f; // distance since the last stamp
     uint64_t lastCallTimeMs = 0;
 
-    DWORD lastThreadId = 0;
+    std::thread::id lastThreadId;
     int lastWindowWidth = 0;
     int lastWindowHeight = 0;
     uint64_t lastUpdateFrameTag = 0;
@@ -73,15 +80,8 @@ void PushVertex(std::vector<float>& buf, float x, float y, float u, float v, flo
 }
 
 uint64_t NowMs() {
-    LARGE_INTEGER counter{};
-    QueryPerformanceCounter(&counter);
-    static const LARGE_INTEGER freq = [] {
-        LARGE_INTEGER value{};
-        QueryPerformanceFrequency(&value);
-        return value;
-    }();
-    if (freq.QuadPart == 0) { return 0; }
-    return static_cast<uint64_t>((counter.QuadPart * 1000LL) / freq.QuadPart);
+    const auto now = std::chrono::steady_clock::now().time_since_epoch();
+    return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(now).count());
 }
 
 void ResetTrailBuffer() {
@@ -93,22 +93,15 @@ void ResetTrailBuffer() {
 }
 
 bool ReadFileBytes(const std::wstring& widePath, std::vector<unsigned char>& out) {
-    HANDLE file = CreateFileW(widePath.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
-                              FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (file == INVALID_HANDLE_VALUE) { return false; }
+    const std::unique_ptr<std::FILE, int (*)(std::FILE*)> file(platform::OpenFileForReading(widePath), &std::fclose);
+    if (!file) { return false; }
 
-    LARGE_INTEGER size{};
-    if (!GetFileSizeEx(file, &size) || size.QuadPart <= 0 || size.QuadPart > 32 * 1024 * 1024) {
-        CloseHandle(file);
-        return false;
-    }
+    if (std::fseek(file.get(), 0, SEEK_END) != 0) { return false; }
+    const long size = std::ftell(file.get());
+    if (size <= 0 || size > 32 * 1024 * 1024 || std::fseek(file.get(), 0, SEEK_SET) != 0) { return false; }
 
-    out.resize(static_cast<size_t>(size.QuadPart));
-    DWORD bytesRead = 0;
-    const BOOL ok = ReadFile(file, out.data(), static_cast<DWORD>(out.size()), &bytesRead, nullptr);
-    CloseHandle(file);
-    if (!ok || bytesRead != out.size()) { return false; }
-    return true;
+    out.resize(static_cast<size_t>(size));
+    return std::fread(out.data(), 1, out.size(), file.get()) == out.size();
 }
 
 void UploadTexture(const unsigned char* rgba, int w, int h) {
@@ -216,14 +209,14 @@ std::vector<unsigned char> BuildCursorTrailDot() {
     return pixels;
 }
 
-void RenderCursorTrail(HWND hwnd, int windowWidth, int windowHeight, const CursorTrailConfig& cfg, uint64_t frameTag) {
+void RenderCursorTrail(platform::WindowHandle window, int windowWidth, int windowHeight, const CursorTrailConfig& cfg, uint64_t frameTag) {
     if (!cfg.enabled) {
         ResetTrailBuffer();
         return;
     }
     if (windowWidth <= 0 || windowHeight <= 0) { return; }
 
-    const DWORD currentTid = GetCurrentThreadId();
+    const std::thread::id currentTid = std::this_thread::get_id();
     if (g_trail.lastThreadId != currentTid) {
         ResetTrailBuffer();
         g_trail.lastThreadId = currentTid;
@@ -236,14 +229,12 @@ void RenderCursorTrail(HWND hwnd, int windowWidth, int windowHeight, const Curso
         g_trail.lastWindowHeight = windowHeight;
     }
 
-    POINT cursorPos{};
-    if (!GetCursorPos(&cursorPos)) { return; }
-    if (!ScreenToClient(hwnd, &cursorPos)) { return; }
+    ScreenPoint cursorPos;
+    if (!platform::GetCursorInWindow(window, cursorPos)) { return; }
 
-    RECT clientRect{};
-    if (!GetClientRect(hwnd, &clientRect)) { return; }
-    const int gameWidth = clientRect.right - clientRect.left;
-    const int gameHeight = clientRect.bottom - clientRect.top;
+    int gameWidth = 0;
+    int gameHeight = 0;
+    if (!platform::GetClientSize(window, gameWidth, gameHeight)) { return; }
     if (gameWidth <= 0 || gameHeight <= 0) { return; }
 
     const float scaleX = static_cast<float>(windowWidth) / static_cast<float>(gameWidth);

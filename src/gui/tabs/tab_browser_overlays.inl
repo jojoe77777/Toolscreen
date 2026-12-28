@@ -159,6 +159,12 @@ if (BeginSelectableSettingsNestedTabItem(trc("tabs.browser_overlays"))) {
                     ImGui::TextWrapped("%s", statusText);
                     ImGui::PopStyleColor();
                 }
+                if (platform::BrowsersNeedCapturePermission()) {
+                    ImGui::TextWrapped("%s", trc("browser.needs_capture_permission"));
+                    if (ImGui::Button((tr("window.allow_capture") + "##browser_overlay_allow_" + std::to_string(i)).c_str())) {
+                        platform::RequestWindowCapturePermission();
+                    }
+                }
             }
 
             if (ImGui::Button((tr("browser.overlays_edit_custom_css") + "##browser_overlay_css_" + std::to_string(i)).c_str())) {
@@ -213,9 +219,11 @@ if (BeginSelectableSettingsNestedTabItem(trc("tabs.browser_overlays"))) {
             ImGui::SeparatorText(trc("browser.overlays_rendering"));
             if (ImGui::SliderFloat(trc("label.opacity"), &overlay.opacity, 0.0f, 1.0f)) g_configIsDirty = true;
             if (ImGui::Checkbox(trc("browser.overlays_pixelated_scaling"), &overlay.pixelatedScaling)) g_configIsDirty = true;
-            if (ImGui::Checkbox(trc("browser.overlays_only_on_my_screen"), &overlay.onlyOnMyScreen)) g_configIsDirty = true;
-            if (ImGui::IsItemHovered()) {
-                ImGui::SetTooltip(trc("browser.tooltip.only_on_my_screen"));
+            if (ShowSeparateCapture(overlay.onlyOnMyScreen)) {
+                if (ImGui::Checkbox(trc("browser.overlays_only_on_my_screen"), &overlay.onlyOnMyScreen)) g_configIsDirty = true;
+                if (ImGui::IsItemHovered()) {
+                    ImGui::SetTooltip(trc("browser.tooltip.only_on_my_screen"));
+                }
             }
 
             ImGui::Columns(2, "browser_render", false);
@@ -309,13 +317,17 @@ if (BeginSelectableSettingsNestedTabItem(trc("tabs.browser_overlays"))) {
                 ImGui::SetTooltip("%s", trc("browser.tooltip.reload_on_update"));
             }
             if (ImGui::Checkbox(trc("browser.overlays_mute_audio"), &overlay.muteAudio)) g_configIsDirty = true;
-            if (ImGui::Checkbox(trc("browser.overlays_hardware_acceleration"), &overlay.hardwareAcceleration)) g_configIsDirty = true;
-            if (ImGui::IsItemHovered()) {
-                ImGui::SetTooltip(trc("browser.tooltip.hardware_acceleration"));
+            if (platform::GetUiFeatures().browserHardwareAcceleration) {
+                if (ImGui::Checkbox(trc("browser.overlays_hardware_acceleration"), &overlay.hardwareAcceleration)) g_configIsDirty = true;
+                if (ImGui::IsItemHovered()) {
+                    ImGui::SetTooltip(trc("browser.tooltip.hardware_acceleration"));
+                }
             }
-            if (ImGui::Checkbox(trc("browser.overlays_allow_system_media_keys"), &overlay.allowSystemMediaKeys)) g_configIsDirty = true;
-            if (ImGui::IsItemHovered()) {
-                ImGui::SetTooltip(trc("browser.tooltip.allow_system_media_keys"));
+            if (platform::GetUiFeatures().browserMediaKeys) {
+                if (ImGui::Checkbox(trc("browser.overlays_allow_system_media_keys"), &overlay.allowSystemMediaKeys)) g_configIsDirty = true;
+                if (ImGui::IsItemHovered()) {
+                    ImGui::SetTooltip(trc("browser.tooltip.allow_system_media_keys"));
+                }
             }
 
             ImGui::SeparatorText(trc("browser.overlays_background"));

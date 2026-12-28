@@ -136,7 +136,7 @@ if (BeginSelectableSettingsNestedTabItem(trc("tabs.window_overlays"))) {
 
             const bool hasWindow = !overlay.windowTitle.empty() || !overlay.windowClass.empty() || !overlay.executableName.empty();
             // Nothing is captured or looked up regularly while the overlays are hidden.
-            if (hasWindow && g_windowOverlaysVisible.load(std::memory_order_acquire)) {
+            if ((hasWindow && g_windowOverlaysVisible.load(std::memory_order_acquire)) || !platform::HasWindowCapturePermission()) {
                 WindowOverlayStatus& status = s_windowOverlayStatuses[overlay.name];
                 TryGetWindowOverlayStatus(overlay, status); // keeps the last status while the cache is busy
                 const char* statusText = nullptr;
@@ -162,6 +162,9 @@ if (BeginSelectableSettingsNestedTabItem(trc("tabs.window_overlays"))) {
                 case WindowOverlayStatus::TooLarge:
                     statusText = trc("window.status_too_large");
                     break;
+                case WindowOverlayStatus::PermissionDenied:
+                    statusText = trc("window.status_permission_denied");
+                    break;
                 case WindowOverlayStatus::Failed:
                     statusText = trc("window.status_failed");
                     break;
@@ -172,6 +175,9 @@ if (BeginSelectableSettingsNestedTabItem(trc("tabs.window_overlays"))) {
                     ImGui::PushStyleColor(ImGuiCol_Text, statusColor);
                     ImGui::TextWrapped("%s", statusText);
                     ImGui::PopStyleColor();
+                }
+                if (status == WindowOverlayStatus::PermissionDenied && ImGui::Button(trc("window.allow_capture"))) {
+                    platform::RequestWindowCapturePermission();
                 }
             }
 
@@ -204,9 +210,11 @@ if (BeginSelectableSettingsNestedTabItem(trc("tabs.window_overlays"))) {
             ImGui::SeparatorText(trc("window.overlays_rendering"));
             if (ImGui::SliderFloat(trc("label.opacity"), &overlay.opacity, 0.0f, 1.0f)) g_configIsDirty = true;
             if (ImGui::Checkbox(trc("window.overlays_pixelated_scaling"), &overlay.pixelatedScaling)) g_configIsDirty = true;
-            if (ImGui::Checkbox(trc("window.overlays_only_on_my_screen"), &overlay.onlyOnMyScreen)) g_configIsDirty = true;
-            if (ImGui::IsItemHovered()) {
-                ImGui::SetTooltip(trc("window.tooltip.only_on_my_screen"));
+            if (ShowSeparateCapture(overlay.onlyOnMyScreen)) {
+                if (ImGui::Checkbox(trc("window.overlays_only_on_my_screen"), &overlay.onlyOnMyScreen)) g_configIsDirty = true;
+                if (ImGui::IsItemHovered()) {
+                    ImGui::SetTooltip(trc("window.tooltip.only_on_my_screen"));
+                }
             }
 
             ImGui::Columns(2, "overlay_render", false);
@@ -318,38 +326,51 @@ if (BeginSelectableSettingsNestedTabItem(trc("tabs.window_overlays"))) {
                 ImGui::SetTooltip(trc("tooltip.capture_search_interval"));
             }
 
-            ImGui::Text(trc("window.overlays_capture_method"));
-            const char* captureMethods[] = { "Windows 10+", "BitBlt" };
-            int currentMethodIdx = 0;
-            for (int i = 0; i < 2; i++) {
-                if (overlay.captureMethod == captureMethods[i]) {
-                    currentMethodIdx = i;
-                    break;
+            if (platform::GetUiFeatures().windowCaptureMethods) {
+                ImGui::Text(trc("window.overlays_capture_method"));
+                const char* captureMethods[] = { "Windows 10+", "BitBlt" };
+                int currentMethodIdx = 0;
+                for (int i = 0; i < 2; i++) {
+                    if (overlay.captureMethod == captureMethods[i]) {
+                        currentMethodIdx = i;
+                        break;
+                    }
+                }
+                ImGui::PushItemWidth(150.0f);
+                if (ImGui::Combo("##captureMethod", &currentMethodIdx, captureMethods, 2)) {
+                    overlay.captureMethod = captureMethods[currentMethodIdx];
+                    if (!HasWindowOverlayCrop(overlay)) { overlay.captureWindowFrame = false; }
+                    g_configIsDirty = true;
+                    // Queue deferred reload to avoid blocking GUI thread
+                    QueueOverlayReload(overlay.name, overlay);
+                }
+                RecordConfigSearchSectionInteractionRect("window.overlays_capture_method");
+                ImGui::PopItemWidth();
+                if (ImGui::IsItemHovered()) {
+                    ImGui::SetTooltip(trc("tooltip.capture_method"));
                 }
             }
-            ImGui::PushItemWidth(150.0f);
-            if (ImGui::Combo("##captureMethod", &currentMethodIdx, captureMethods, 2)) {
-                overlay.captureMethod = captureMethods[currentMethodIdx];
-                if (!HasWindowOverlayCrop(overlay)) { overlay.captureWindowFrame = false; }
-                g_configIsDirty = true;
-                // Queue deferred reload to avoid blocking GUI thread
-                QueueOverlayReload(overlay.name, overlay);
-            }
-            RecordConfigSearchSectionInteractionRect("window.overlays_capture_method");
-            ImGui::PopItemWidth();
-            if (ImGui::IsItemHovered()) {
-                ImGui::SetTooltip(trc("tooltip.capture_method"));
+
+            if (ShowOption(platform::GetUiFeatures().windowForceUpdate, overlay.forceUpdate)) {
+                if (ImGui::Checkbox(trc("window.overlays_force_update"), &overlay.forceUpdate)) g_configIsDirty = true;
+                if (ImGui::IsItemHovered()) {
+                    ImGui::SetTooltip(trc("window.overlays_tooltip_force_update"));
+                }
             }
 
-            if (ImGui::Checkbox(trc("window.overlays_force_update"), &overlay.forceUpdate)) g_configIsDirty = true;
-            if (ImGui::IsItemHovered()) {
-                ImGui::SetTooltip(trc("window.overlays_tooltip_force_update"));
-            }
-
-            ImGui::SeparatorText(trc("window.overlays_interaction"));
-            if (ImGui::Checkbox(trc("window.overlays_enable_interaction"), &overlay.enableInteraction)) g_configIsDirty = true;
-            if (ImGui::IsItemHovered()) {
-                ImGui::SetTooltip(trc("tooltip.capture_interaction"));
+            if (ShowOption(platform::GetUiFeatures().windowInteraction, overlay.enableInteraction)) {
+                ImGui::SeparatorText(trc("window.overlays_interaction"));
+                if (ImGui::Checkbox(trc("window.overlays_enable_interaction"), &overlay.enableInteraction)) {
+                    g_configIsDirty = true;
+                    if (overlay.enableInteraction) { platform::RequestWindowInputPermission(); }
+                }
+                if (ImGui::IsItemHovered()) {
+                    ImGui::SetTooltip(trc("tooltip.capture_interaction"));
+                }
+                if (overlay.enableInteraction && !platform::HasWindowInputPermission()) {
+                    ImGui::TextWrapped("%s", trc("window.interaction_not_allowed"));
+                    if (ImGui::Button(trc("window.allow_interaction"))) { platform::RequestWindowInputPermission(); }
+                }
             }
 
             ImGui::SeparatorText(trc("window.overlays_background"));

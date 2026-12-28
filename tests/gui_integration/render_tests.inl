@@ -2261,7 +2261,7 @@ void RunGlCursorLoadKeepsTextureBindingTest(TestRunMode runMode = TestRunMode::A
     glBindTexture(GL_TEXTURE_2D, gameTexture.id());
     const std::filesystem::path cursorPath = root / "test.cur";
     WriteTestCursorFile(cursorPath);
-    const CursorTextures::CursorData* cursor = CursorTextures::LoadOrFindCursor(cursorPath.wstring(), IMAGE_CURSOR, 32);
+    const CursorTextures::CursorData* cursor = CursorTextures::LoadOrFindCursor(cursorPath.wstring(), false, 32);
     GLint bound = 0;
     glGetIntegerv(GL_TEXTURE_BINDING_2D, &bound);
     const bool loaded = cursor && cursor->texture != 0;
@@ -2446,9 +2446,10 @@ void RunModeWindowOverlayRetriesMissingBuffersTest(TestRunMode runMode = TestRun
 
     // The state after there was not enough memory for the buffers.
     WindowOverlayCacheEntry entry;
-    entry.targetWindow.store(target);
-    entry.width = entry.writeBuffer->width = client.right;
-    entry.height = entry.writeBuffer->height = client.bottom;
+    entry.targetWindow.store(reinterpret_cast<platform::ForeignWindowId>(target));
+    entry.capturer = CreateWindowCapturerWithoutBufferForTest(client.right, client.bottom);
+    entry.writeBuffer->width = client.right;
+    entry.writeBuffer->height = client.bottom;
 
     Expect(CaptureWindowContent(entry, overlay) && entry.hasNewFrame.load() && entry.readyBuffer->pixelData,
            "The window should be captured again once there is enough memory.");
@@ -2488,13 +2489,16 @@ void RunModeWindowOverlayBusyTargetTest(TestRunMode runMode = TestRunMode::Autom
     ReconcileWindowOverlays(g_config);
     {
         std::lock_guard<std::mutex> lock(g_windowOverlayCacheMutex);
-        g_windowOverlayCache.at(overlay.name)->targetWindow.store(busyWindow.load());
+        g_windowOverlayCache.at(overlay.name)->targetWindow.store(reinterpret_cast<platform::ForeignWindowId>(busyWindow.load()));
     }
     FocusWindowOverlay(overlay.name);
 
+    const Win32Message wheelMessage{ nullptr, WM_MOUSEWHEEL, MAKEWPARAM(0, WHEEL_DELTA), 0 };
+    InputEvent wheel;
+    wheel.type = InputEventType::Scroll;
+    wheel.native = &wheelMessage;
     const auto start = std::chrono::steady_clock::now();
-    const bool forwarded =
-        ForwardMouseToWindowOverlay(WM_MOUSEWHEEL, 10, 10, MAKEWPARAM(0, WHEEL_DELTA), kWindowWidth, kWindowHeight);
+    const bool forwarded = ForwardMouseToWindowOverlay(wheel, 10, 10, kWindowWidth, kWindowHeight);
     const auto wheelTime = std::chrono::steady_clock::now() - start;
     const bool respondingWhileBusy = IsWindowResponding(busyWindow.load());
     release.store(true);
@@ -2525,14 +2529,30 @@ void RunModeWindowOverlayForwardsKeysOnceTest(TestRunMode runMode = TestRunMode:
     ReconcileWindowOverlays(g_config);
     {
         std::lock_guard<std::mutex> lock(g_windowOverlayCacheMutex);
-        g_windowOverlayCache.at(overlay.name)->targetWindow.store(edit);
+        g_windowOverlayCache.at(overlay.name)->targetWindow.store(reinterpret_cast<platform::ForeignWindowId>(edit));
     }
     FocusWindowOverlay(overlay.name);
     SendMessageW(edit, EM_SETSEL, 6, 6);
 
     const LPARAM scanCode = static_cast<LPARAM>(MapVirtualKeyW(VK_BACK, MAPVK_VK_TO_VSC)) << 16;
-    ForwardKeyboardToWindowOverlay(WM_KEYDOWN, VK_BACK, 1 | scanCode);
-    ForwardKeyboardToWindowOverlay(WM_KEYUP, VK_BACK, 0xC0000001 | scanCode);
+    const auto forwardKey = [](InputEventType type, UINT uMsg, LPARAM lParam) {
+        const Win32Message native{ nullptr, uMsg, VK_BACK, lParam };
+        InputEvent event;
+        event.type = type;
+        event.key = event.rawKey = Key::Backspace;
+        event.native = &native;
+        ForwardKeyboardToWindowOverlay(event);
+    };
+    forwardKey(InputEventType::KeyDown, WM_KEYDOWN, 1 | scanCode);
+    forwardKey(InputEventType::KeyUp, WM_KEYUP, 0xC0000001 | scanCode);
+    InputEvent escape;
+    escape.rawKey = escape.key = Key::Escape;
+    escape.altContext = true;
+    const Win32Message harmless{ nullptr, WM_NULL, 0, 0 }; // A real Alt+Escape could switch windows.
+    escape.native = &harmless;
+    const bool altEscapeForwarded = ForwardKeyboardToWindowOverlay(escape) && IsWindowOverlayFocused();
+    escape.altContext = false;
+    const bool escapeEndsFocus = ForwardKeyboardToWindowOverlay(escape) && !IsWindowOverlayFocused();
     MSG message;
     while (PeekMessageW(&message, edit, 0, 0, PM_REMOVE)) {
         TranslateMessage(&message);
@@ -2544,6 +2564,7 @@ void RunModeWindowOverlayForwardsKeysOnceTest(TestRunMode runMode = TestRunMode:
     UnfocusWindowOverlay();
     CleanupWindowOverlayCache();
     DestroyWindow(edit);
+    Expect(altEscapeForwarded && escapeEndsFocus, "Only Escape without Alt should end the interaction.");
     Expect(std::wstring(text) == L"abcde", "One Backspace should delete one character, got: " + Narrow(text));
 }
 
@@ -2599,15 +2620,15 @@ void RunEditorCornerDragTest(TestRunMode runMode = TestRunMode::Automated) {
                     } else {
                         GetRelativeCoordsForImageWithViewport(anchor, x, y, w, h, 0, 0, 1000, 700, 1000, 700, left, top);
                     }
-                    return RECT{ left, top, left + w, top + h };
+                    return ScreenRect{ left, top, left + w, top + h };
                 };
-                auto fixedCorner = [&](const RECT& r) {
-                    return POINT{ (corner == 0 || corner == 2) ? r.right : r.left, corner < 2 ? r.bottom : r.top };
+                auto fixedCorner = [&](const ScreenRect& r) {
+                    return ScreenPoint{ (corner == 0 || corner == 2) ? r.right : r.left, corner < 2 ? r.bottom : r.top };
                 };
                 int x = 40, y = 30;
-                const POINT before = fixedCorner(place(x, y, 101, 60));
+                const ScreenPoint before = fixedCorner(place(x, y, 101, 60));
                 PinOverlayCorner(anchor, place(x, y, 150, 91), corner, before, x, y);
-                const POINT after = fixedCorner(place(x, y, 150, 91));
+                const ScreenPoint after = fixedCorner(place(x, y, 150, 91));
                 Expect(before.x == after.x && before.y == after.y,
                        std::string("Resizing should keep the opposite corner in place for ") + anchor + ".");
             }
@@ -2660,9 +2681,9 @@ void RunEditorMirrorDragTest(TestRunMode runMode = TestRunMode::Automated) {
 void RunEditorSelectionPanelPositionTest(TestRunMode runMode = TestRunMode::Automated) {
     (void)runMode;
     constexpr int kPanelW = 220, kPanelH = 120, kScreenW = 1000, kScreenH = 700;
-    const RECT overlays[] = { { 100, 100, 300, 200 }, { 700, 100, 950, 200 }, { 50, 100, 950, 200 }, { 50, 500, 950, 690 }, { 100, 650, 300, 690 } };
-    for (const RECT& overlay : overlays) {
-        const POINT pos = GetSelectionPanelPosition(overlay, kPanelW, kPanelH, kScreenW, kScreenH);
+    const ScreenRect overlays[] = { { 100, 100, 300, 200 }, { 700, 100, 950, 200 }, { 50, 100, 950, 200 }, { 50, 500, 950, 690 }, { 100, 650, 300, 690 } };
+    for (const ScreenRect& overlay : overlays) {
+        const ScreenPoint pos = GetSelectionPanelPosition(overlay, kPanelW, kPanelH, kScreenW, kScreenH);
         Expect(pos.x >= 0 && pos.y >= 0 && pos.x + kPanelW <= kScreenW && pos.y + kPanelH <= kScreenH,
                "The info panel of a selected overlay should stay on the screen.");
         Expect(pos.x >= overlay.right + 16 || pos.x + kPanelW <= overlay.left - 16 || pos.y >= overlay.bottom + 16 ||
@@ -2675,11 +2696,11 @@ void RunModeMirrorCaptureZoneResizeTest(TestRunMode runMode = TestRunMode::Autom
     (void)runMode;
     constexpr int kGameW = 1000, kGameH = 700;
     const char* anchors[] = { "topLeftViewport", "topRightViewport", "bottomLeftViewport", "bottomRightViewport", "centerViewport" };
-    const POINT drags[] = { { 15, 9 }, { -15, -9 }, { 500, 500 }, { -500, -500 } };
+    const ScreenPoint drags[] = { { 15, 9 }, { -15, -9 }, { 500, 500 }, { -500, -500 } };
 
     for (const char* anchor : anchors) {
         for (int corner = 0; corner < 4; ++corner) {
-            for (const POINT& drag : drags) {
+            for (const ScreenPoint& drag : drags) {
                 MirrorCaptureConfig zone;
                 zone.relativeTo = anchor;
                 zone.x = 40;

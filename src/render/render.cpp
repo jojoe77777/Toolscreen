@@ -1,15 +1,28 @@
 #include "render.h"
 #include "render_backend.h"
 #include "render/background_fit_layout.h"
-#include "platform/resource.h"
+#include "platform/crash_handler.h"
+#include "platform/cursor.h"
+#include "platform/file_system.h"
+#include "platform/game_window.h"
+#include "platform/gl_capture.h"
+#include "platform/gl_platform.h"
+#include "platform/imgui_platform.h"
+#include "platform/keyboard.h"
+#include "platform/log_names.h"
+#include "platform/resources.h"
+#include "platform/timing.h"
+#include "platform/virtual_camera_output.h"
 #include "features/cursor_trail.h"
 #include "features/ninjabrain_data.h"
 #include "features/fake_cursor.h"
 #include "features/interactive_mirror_create.h"
 #include "gui/gui.h"
+#include "input/hotkey_match.h"
+#include "runtime/app_state.h"
 #include "runtime/logic_thread.h"
 #include "mirror_thread.h"
-#include "obs_thread.h"
+#include "obs_publish.h"
 #include "animated_texture_playback.h"
 #include "common/i18n.h"
 #include "common/ninjabrain_information_messages.h"
@@ -22,8 +35,6 @@
 #include "features/virtual_camera.h"
 #include "features/window_overlay.h"
 #include "imgui_impl_opengl3.h"
-#include "imgui_impl_win32.h"
-#include <Shlwapi.h>
 #include <algorithm>
 #include <array>
 #include <cctype>
@@ -515,8 +526,6 @@ void CollectActiveElementsForMode(const Config& config, const std::string& modeI
                                  outBrowserOverlays, nullptr, screenWOverride, screenHOverride);
 }
 
-extern std::atomic<bool> g_graphicsHookDetected;
-
 GLuint g_filterProgram = 0;
 GLuint g_renderProgram = 0;
 GLuint g_renderPassthroughProgram = 0;
@@ -662,8 +671,8 @@ std::mutex g_geometryMutex;
 std::string s_hoveredImageName = "";
 std::string s_draggedImageName = "";
 bool s_isDragging = false;
-POINT s_lastMousePos = { 0, 0 };
-POINT s_dragStartPos = { 0, 0 };
+ScreenPoint s_lastMousePos = { 0, 0 };
+ScreenPoint s_dragStartPos = { 0, 0 };
 
 std::string s_hoveredWindowOverlayName = "";
 std::string s_draggedWindowOverlayName = "";
@@ -671,7 +680,7 @@ bool s_isWindowOverlayDragging = false;
 std::string s_hoveredBrowserOverlayName = "";
 std::string s_draggedBrowserOverlayName = "";
 bool s_isBrowserOverlayDragging = false;
-POINT s_windowOverlayDragStart = { 0, 0 };
+ScreenPoint s_windowOverlayDragStart = { 0, 0 };
 int s_initialX = 0, s_initialY = 0;
 
 static std::string s_selectedWindowOverlayName = "";
@@ -684,30 +693,30 @@ static float s_windowOverlayResizeInitialScaleY = 1.0f;
 static float s_windowOverlayResizeInitialDiag = 0.0f;
 static int s_windowOverlayResizeInitialAdxAbs = 1;
 static int s_windowOverlayResizeInitialAdyAbs = 1;
-static POINT s_windowOverlayResizeAnchorScreen = { 0, 0 };
+static ScreenPoint s_windowOverlayResizeAnchorScreen = { 0, 0 };
 static bool s_windowOverlayPrevLeftButton = false;
 static bool s_browserOverlayPrevLeftButton = false;
 std::string g_selectedBrowserOverlayName;
 std::string g_scrollToBrowserOverlayName;
 bool g_browserOverlayCropMode = false;
-static RECT s_selectedBrowserOverlayRect{};
+static ScreenRect s_selectedBrowserOverlayRect{};
 static bool s_browserOverlayDragDidMove = false;
 static bool s_isBrowserOverlayCornerResizing = false; // also while cropping
 static int s_browserOverlayResizeCorner = -1;
-static POINT s_browserOverlayResizeStartMouse = { 0, 0 };
-static POINT s_browserOverlayResizeAnchorScreen = { 0, 0 };
+static ScreenPoint s_browserOverlayResizeStartMouse = { 0, 0 };
+static ScreenPoint s_browserOverlayResizeAnchorScreen = { 0, 0 };
 static float s_browserOverlayResizeInitialScale = 1.0f;
 static ResolvedCrop s_browserOverlayInitialCrop{};
 static int s_windowOverlayCropInitialTop = 0, s_windowOverlayCropInitialBottom = 0;
 static int s_windowOverlayCropInitialLeft = 0, s_windowOverlayCropInitialRight = 0;
-static POINT s_windowOverlayCropStartMouse = { 0, 0 };
+static ScreenPoint s_windowOverlayCropStartMouse = { 0, 0 };
 static float s_windowOverlayCropScaleX = 1.0f, s_windowOverlayCropScaleY = 1.0f; // screen pixels per source pixel
 static int s_windowOverlayCropTexWidth = 0, s_windowOverlayCropTexHeight = 0;
 
 std::string s_hoveredMirrorName = "";
 std::string s_draggedMirrorName = "";
 bool s_isMirrorDragging = false;
-POINT s_mirrorLastMousePos = { 0, 0 };
+ScreenPoint s_mirrorLastMousePos = { 0, 0 };
 
 static std::string s_selectedMirrorName = "";
 static bool s_mirrorDragDidMove = false;
@@ -715,7 +724,7 @@ static std::string s_selectedMirrorGroupName;
 static std::string s_drilledInGroupName;
 static bool s_isMirrorGroupDragging = false;
 static bool s_mirrorGroupDragDidMove = false;
-static POINT s_mirrorGroupLastMousePos = { 0, 0 };
+static ScreenPoint s_mirrorGroupLastMousePos = { 0, 0 };
 static int s_selectedMirrorGroupX = 0, s_selectedMirrorGroupY = 0;
 static int s_selectedMirrorGroupW = 0, s_selectedMirrorGroupH = 0;
 static int s_selectedMirrorGroupAnchorX = 0, s_selectedMirrorGroupAnchorY = 0;
@@ -739,7 +748,7 @@ static int s_resizeCorner = -1;
 static float s_resizeInitialScale = 1.0f;
 static float s_resizeInitialScaleX = 1.0f, s_resizeInitialScaleY = 1.0f;
 static float s_resizeInitialDiag = 0.0f;
-static POINT s_resizeAnchorScreen = { 0, 0 };
+static ScreenPoint s_resizeAnchorScreen = { 0, 0 };
 static bool s_prevLeftButton = false;
 
 static bool s_isCaptureZoneResizing = false;
@@ -747,23 +756,23 @@ static int s_captureZoneResizeCorner = -1;
 static int s_captureZoneResizeZoneIndex = -1;
 static int s_captureZoneResizeInitialW = 0, s_captureZoneResizeInitialH = 0;
 static int s_captureZoneResizeInitialX = 0, s_captureZoneResizeInitialY = 0;
-static POINT s_captureZoneResizeStartMouse = { 0, 0 };
-static POINT s_captureZoneResizeAnchorScreen = { 0, 0 };
+static ScreenPoint s_captureZoneResizeStartMouse = { 0, 0 };
+static ScreenPoint s_captureZoneResizeAnchorScreen = { 0, 0 };
 static bool s_isCaptureZoneDragging = false;
 static int s_draggedCaptureZoneIndex = -1;
-static POINT s_captureZoneLastMousePos = { 0, 0 };
+static ScreenPoint s_captureZoneLastMousePos = { 0, 0 };
 
 static std::atomic<bool> s_ninjabrainOverlayRectValid{ false };
 static int s_ninjabrainOverlayRectX = 0, s_ninjabrainOverlayRectY = 0, s_ninjabrainOverlayRectW = 0, s_ninjabrainOverlayRectH = 0;
 static bool s_ninjabrainSelected = false;
 static bool s_isNinjabrainDragging = false;
 static bool s_ninjabrainDragDidMove = false;
-static POINT s_ninjabrainLastMousePos = { 0, 0 };
+static ScreenPoint s_ninjabrainLastMousePos = { 0, 0 };
 static bool s_isNinjabrainResizing = false;
 static int s_ninjabrainResizeCorner = -1;
 static float s_ninjabrainResizeInitialScale = 1.0f;
 static float s_ninjabrainResizeInitialDiag = 1.0f;
-static POINT s_ninjabrainResizeAnchorScreen = { 0, 0 };
+static ScreenPoint s_ninjabrainResizeAnchorScreen = { 0, 0 };
 
 static std::string s_selectedImageName = "";
 static bool s_imageDragDidMove = false;
@@ -776,11 +785,11 @@ static int s_imageResizeInitialW = 0;
 static int s_imageResizeInitialH = 0;
 static int s_imageResizeInitialAdxAbs = 1;
 static int s_imageResizeInitialAdyAbs = 1;
-static POINT s_imageResizeAnchorScreen = { 0, 0 };
+static ScreenPoint s_imageResizeAnchorScreen = { 0, 0 };
 static bool s_imagePrevLeftButton = false;
 static int s_imageCropInitialTop = 0, s_imageCropInitialBottom = 0;
 static int s_imageCropInitialLeft = 0, s_imageCropInitialRight = 0;
-static POINT s_imageCropStartMouse = { 0, 0 };
+static ScreenPoint s_imageCropStartMouse = { 0, 0 };
 static float s_imageCropScaleX = 1.0f, s_imageCropScaleY = 1.0f; // screen pixels per source pixel
 static bool s_imageKeepAspectRatio = true;
 static int s_imageCropTexWidth = 0, s_imageCropTexHeight = 0;
@@ -976,14 +985,14 @@ static void ClaimEditorClick(OverlayEditKind kind) {
 static bool CursorOnSelectedOverlayHandle(int mx, int my) {
     auto onCorner = [&](int sx, int sy, int sw, int sh) {
         if (sw <= 0 || sh <= 0) { return false; }
-        const POINT corners[4] = { { (LONG)sx, (LONG)sy }, { (LONG)(sx + sw), (LONG)sy }, { (LONG)sx, (LONG)(sy + sh) }, { (LONG)(sx + sw), (LONG)(sy + sh) } };
-        for (const POINT& c : corners) { int dx = mx - c.x, dy = my - c.y; if (dx * dx + dy * dy <= 16 * 16) { return true; } }
+        const ScreenPoint corners[4] = { { sx, sy }, { sx + sw, sy }, { sx, sy + sh }, { sx + sw, sy + sh } };
+        for (const ScreenPoint& c : corners) { int dx = mx - c.x, dy = my - c.y; if (dx * dx + dy * dy <= 16 * 16) { return true; } }
         return false;
     };
     if (!s_selectedImageName.empty()) { return onCorner(g_selectedImageScreenX, g_selectedImageScreenY, g_selectedImageScreenW, g_selectedImageScreenH); }
     if (!s_selectedWindowOverlayName.empty()) { return onCorner(g_selectedWindowOverlayScreenX, g_selectedWindowOverlayScreenY, g_selectedWindowOverlayScreenW, g_selectedWindowOverlayScreenH); }
     if (!g_selectedBrowserOverlayName.empty()) {
-        const RECT& r = s_selectedBrowserOverlayRect;
+        const ScreenRect& r = s_selectedBrowserOverlayRect;
         return onCorner(r.left, r.top, r.right - r.left, r.bottom - r.top);
     }
     if (!s_selectedMirrorName.empty()) { return onCorner(g_selectedMirrorScreenX, g_selectedMirrorScreenY, g_selectedMirrorScreenW, g_selectedMirrorScreenH); }
@@ -1664,8 +1673,8 @@ static bool GetViewportStretch(const std::string& relativeTo, bool relativeStret
 
 static bool ImagesKeepShapeWhenStretched() { return GetRenderBackend() != RenderBackend::Vulkan; }
 
-static RECT GetStretchedOverlayRect(const std::string& relativeTo, int x, int y, int displayW, int displayH, bool relativeStretching,
-                                    bool keepShape, const GameViewportGeometry& geo, int fullW, int fullH) {
+static ScreenRect GetStretchedOverlayRect(const std::string& relativeTo, int x, int y, int displayW, int displayH, bool relativeStretching,
+                                          bool keepShape, const GameViewportGeometry& geo, int fullW, int fullH) {
     float scaleX, scaleY;
     if (GetViewportStretch(relativeTo, relativeStretching, keepShape, geo, scaleX, scaleY)) {
         displayW = (std::max)(1, static_cast<int>(displayW * scaleX));
@@ -1678,16 +1687,16 @@ static RECT GetStretchedOverlayRect(const std::string& relativeTo, int x, int y,
 
 void SetImageKeepAspectRatioForTests(bool keep) { s_imageKeepAspectRatio = keep; }
 
-RECT GetImageScreenRect(const ImageConfig& image, const ModeConfig& mode, const GameViewportGeometry& geo, int sourceW, int sourceH,
-                        int fullW, int fullH) {
+ScreenRect GetImageScreenRect(const ImageConfig& image, const ModeConfig& mode, const GameViewportGeometry& geo, int sourceW, int sourceH,
+                              int fullW, int fullH) {
     int displayW = 0, displayH = 0;
     ResolveConfiguredImageDimensions(image, sourceW, sourceH, displayW, displayH);
     return GetStretchedOverlayRect(image.relativeTo, image.x, image.y, displayW, displayH, mode.relativeStretching,
                                    ImagesKeepShapeWhenStretched(), geo, fullW, fullH);
 }
 
-RECT GetBrowserOverlayScreenRect(const BrowserOverlayConfig& overlay, const ModeConfig& mode, const GameViewportGeometry& geo,
-                                 int sourceW, int sourceH, int fullW, int fullH) {
+ScreenRect GetBrowserOverlayScreenRect(const BrowserOverlayConfig& overlay, const ModeConfig& mode, const GameViewportGeometry& geo,
+                                       int sourceW, int sourceH, int fullW, int fullH) {
     const auto crop = ResolveCrop(overlay.crop_top, overlay.crop_bottom, overlay.crop_left, overlay.crop_right, overlay.cropToWidth,
                                   overlay.cropToHeight, sourceW, sourceH);
     const int croppedW = (std::max)(1, sourceW - crop.left - crop.right);
@@ -1698,7 +1707,7 @@ RECT GetBrowserOverlayScreenRect(const BrowserOverlayConfig& overlay, const Mode
 }
 
 // Moves a resized overlay so that the corner across from the dragged one goes back to anchor.
-void PinOverlayCorner(const std::string& relativeTo, const RECT& rect, int draggedCorner, POINT anchor, int& x, int& y) {
+void PinOverlayCorner(const std::string& relativeTo, const ScreenRect& rect, int draggedCorner, ScreenPoint anchor, int& x, int& y) {
     const int cornerX = (draggedCorner == 0 || draggedCorner == 2) ? rect.right : rect.left;
     const int cornerY = (draggedCorner == 0 || draggedCorner == 1) ? rect.bottom : rect.top;
     MoveOverlayByScreenDelta(relativeTo, anchor.x - cornerX, anchor.y - cornerY, x, y);
@@ -1751,7 +1760,7 @@ static void GetWindowOverlayEditorRect(const WindowOverlayConfig& overlay, const
                                        int fullW, int fullH, int& outX, int& outY, int& outW, int& outH) {
     int croppedW, croppedH;
     GetCroppedWindowOverlaySize(overlay, croppedW, croppedH);
-    const RECT rect = GetWindowOverlayScreenRect(overlay, mode, ViewportFromGeometry(geo), croppedW, croppedH, fullW, fullH);
+    const ScreenRect rect = GetWindowOverlayScreenRect(overlay, mode, ViewportFromGeometry(geo), croppedW, croppedH, fullW, fullH);
     outX = rect.left;
     outY = rect.top;
     outW = rect.right - rect.left;
@@ -2812,7 +2821,7 @@ void CleanupGPUResources() {
 
     CleanupCaptureTexture();
 
-    HGLRC currentContext = wglGetCurrentContext();
+    const platform::gl::Context currentContext = platform::gl::GetCurrentContext();
     if (!currentContext) {
         Log("CleanupGPUResources: WARNING - No current GL context, cannot perform GPU cleanup");
         return;
@@ -3542,7 +3551,7 @@ void CreateMirrorGPUResources(const MirrorConfig& conf) {
 
     // Vulkan builds mirror resources from the live config each frame and has no GL context here.
     // Without a context (e.g. a non-render thread) the GL render path creates it via EnsureMirrorGPUResourcesForConfig.
-    if (GetRenderBackend() == RenderBackend::Vulkan || wglGetCurrentContext() == nullptr) { return; }
+    if (GetRenderBackend() == RenderBackend::Vulkan || !platform::gl::HasCurrentContext()) { return; }
 
     // Lock mutex before accessing g_mirrorInstances
     std::unique_lock<std::shared_mutex> lock(g_mirrorInstancesMutex); // Write lock - creating instance
@@ -3675,10 +3684,10 @@ static bool IsSampleableTexture2D(GLuint texture, int* outW = nullptr, int* outH
 }
 
 static void LogInvalidTextureSampleThrottled(const std::string& stage, GLuint texture, int expectedW = 0, int expectedH = 0) {
-    static std::unordered_map<std::string, ULONGLONG> s_lastLogByStage;
-    constexpr ULONGLONG kLogIntervalMs = 2000;
+    static std::unordered_map<std::string, uint64_t> s_lastLogByStage;
+    constexpr uint64_t kLogIntervalMs = 2000;
 
-    ULONGLONG now = GetTickCount64();
+    uint64_t now = platform::GetTickMs();
     auto it = s_lastLogByStage.find(stage);
     if (it != s_lastLogByStage.end() && (now - it->second) < kLogIntervalMs) { return; }
     s_lastLogByStage[stage] = now;
@@ -3700,7 +3709,7 @@ static void LogInvalidTextureSampleThrottled(const std::string& stage, GLuint te
 struct TextureSampleabilityCacheEntry {
     int width = 0;
     int height = 0;
-    ULONGLONG checkedAtMs = 0;
+    uint64_t checkedAtMs = 0;
     bool valid = false;
 };
 
@@ -3715,8 +3724,8 @@ static void InvalidateTextureSampleabilityCache(GLuint texture) {
 static bool IsSampleableTexture2DCached(GLuint texture, int expectedW = 0, int expectedH = 0) {
     if (texture == 0) { return false; }
 
-    constexpr ULONGLONG kCacheLifetimeMs = 250;
-    const ULONGLONG now = GetTickCount64();
+    constexpr uint64_t kCacheLifetimeMs = 250;
+    const uint64_t now = platform::GetTickMs();
 
     {
         std::lock_guard<std::mutex> lock(s_textureSampleabilityCacheMutex);
@@ -3869,14 +3878,14 @@ static void LogEyeZoomDebugThrottled(const char* stage, const std::string& messa
     if (!IsEyeZoomDebugLogEnabled()) { return; }
 
     struct EyeZoomDebugLogState {
-        ULONGLONG lastLogMs = 0;
+        uint64_t lastLogMs = 0;
         std::string lastMessage;
     };
 
     static std::unordered_map<std::string, EyeZoomDebugLogState> s_logStateByStage;
-    constexpr ULONGLONG kLogIntervalMs = 2000;
+    constexpr uint64_t kLogIntervalMs = 2000;
 
-    const ULONGLONG now = GetTickCount64();
+    const uint64_t now = platform::GetTickMs();
     EyeZoomDebugLogState& state = s_logStateByStage[stage];
     if (state.lastMessage == message && (now - state.lastLogMs) < kLogIntervalMs) { return; }
 
@@ -3886,10 +3895,10 @@ static void LogEyeZoomDebugThrottled(const char* stage, const std::string& messa
 }
 
 static void LogEyeZoomFramebufferStatusThrottled(const char* stage, GLuint texture, GLenum status, int width, int height) {
-    static std::unordered_map<std::string, ULONGLONG> s_lastLogByStage;
-    constexpr ULONGLONG kLogIntervalMs = 2000;
+    static std::unordered_map<std::string, uint64_t> s_lastLogByStage;
+    constexpr uint64_t kLogIntervalMs = 2000;
 
-    const ULONGLONG now = GetTickCount64();
+    const uint64_t now = platform::GetTickMs();
     auto it = s_lastLogByStage.find(stage);
     if (it != s_lastLogByStage.end() && (now - it->second) < kLogIntervalMs) { return; }
     s_lastLogByStage[stage] = now;
@@ -5222,16 +5231,16 @@ struct InteractiveCreateRuntime {
     bool prevLeft = false;
     bool prevEsc = false;
     bool dragging = false;
-    POINT start{};
+    ScreenPoint start{};
     bool sourceValid = false;
-    RECT source{};
+    ScreenRect source{};
     bool hasCurrent = false;
-    RECT current{};
+    ScreenRect current{};
 };
 InteractiveCreateRuntime g_icreate;
 
-RECT NormalizeDragRect(POINT a, POINT b) {
-    RECT r;
+ScreenRect NormalizeDragRect(ScreenPoint a, ScreenPoint b) {
+    ScreenRect r;
     r.left = (std::min)(a.x, b.x);
     r.top = (std::min)(a.y, b.y);
     r.right = (std::max)(a.x, b.x);
@@ -5303,8 +5312,8 @@ static void RenderSameThreadImGui(const SameThreadOverlayState& request, bool re
 
     PROFILE_SCOPE_CAT("Render Same-Thread ImGui", "Rendering");
 
-    HWND hwnd = g_minecraftHwnd.load();
-    if (!hwnd) return;
+    const platform::WindowHandle window = platform::GetGameWindow();
+    if (!window) return;
 
     if (CanReuseScreenPassImGuiFrameForObs(request, renderNinjabrainOverlay)) {
         PROFILE_SCOPE_CAT("ImGui Reuse Screen Frame For OBS", "ImGui");
@@ -5317,7 +5326,7 @@ static void RenderSameThreadImGui(const SameThreadOverlayState& request, bool re
 
         {
             PROFILE_SCOPE_CAT("ImGui Context Init", "ImGui");
-            InitializeImGuiContext(hwnd);
+            InitializeImGuiContext(window);
         }
         if (ImGui::GetCurrentContext() == nullptr) { return; }
 
@@ -5325,11 +5334,11 @@ static void RenderSameThreadImGui(const SameThreadOverlayState& request, bool re
             PROFILE_SCOPE_CAT("ImGui Backend NewFrame", "ImGui");
             ImGui_ImplOpenGL3_NewFrame();
             SyncImGuiMouseCursorOwnership();
-            ImGui_ImplWin32_NewFrame();
+            platform::imgui::NewFrame();
         }
         {
             PROFILE_SCOPE_CAT("ImGui Display Metrics Sync", "ImGui");
-            SyncImGuiDisplayMetrics(hwnd);
+            SyncImGuiDisplayMetrics(window);
         }
         {
             PROFILE_SCOPE_CAT("ImGui Main Font Refresh Check", "ImGui");
@@ -5778,10 +5787,10 @@ static bool RenderSameThreadOverlayPass(const SameThreadOverlayState& request, c
     }
 
     if (renderCursorTrail) {
-        HWND hwnd = g_minecraftHwnd.load();
-        if (hwnd) {
+        const platform::WindowHandle window = platform::GetGameWindow();
+        if (window) {
             PROFILE_SCOPE_CAT("Render Cursor Trail", "Rendering");
-            RenderCursorTrail(hwnd, request.fullW, request.fullH, cfg.cursorTrail, request.mirrorCaptureFrameTag);
+            RenderCursorTrail(window, request.fullW, request.fullH, cfg.cursorTrail, request.mirrorCaptureFrameTag);
         }
     }
 
@@ -6094,14 +6103,7 @@ void CaptureSameThreadVirtualCameraFrame() {
     const GLuint readTexture = PrepareSameThreadVirtualCameraTexture(sourceTexture, captureSourceW, captureSourceH, outW, outH);
     if (readTexture == 0) { return; }
 
-    LARGE_INTEGER counter;
-    QueryPerformanceCounter(&counter);
-    static const LARGE_INTEGER frequency = [] {
-        LARGE_INTEGER value{};
-        QueryPerformanceFrequency(&value);
-        return value;
-    }();
-    const uint64_t timestamp = CounterToVirtualCameraTimestamp(counter.QuadPart, frequency.QuadPart);
+    const uint64_t timestamp = platform::virtual_camera::GetTimestamp();
 
     if (g_sameThreadVirtualCameraSynchronousRecoveryFrames > 0) {
         if (SubmitSameThreadVirtualCameraFrameSync(readTexture, outW, outH, timestamp)) {
@@ -6624,10 +6626,10 @@ bool RenderSameThreadObsFrame(const ModeConfig* modeToRender, const GLState& s, 
         RenderSameThreadOverlayPass(request, *cfgSnap, obsState);
 
         if (cfgSnap->captureFakeCursor) {
-            HWND hwnd = g_minecraftHwnd.load(std::memory_order_acquire);
-            if (hwnd) {
+            const platform::WindowHandle window = platform::GetGameWindow();
+            if (window) {
                 PROFILE_SCOPE_CAT("Render OBS Fake Cursor", "OBS");
-                RenderFakeCursorToCurrentTarget(hwnd, fullW, fullH, finalX, finalY, finalW, finalH, current_gameW,
+                RenderFakeCursorToCurrentTarget(window, fullW, fullH, finalX, finalY, finalW, finalH, current_gameW,
                                                 current_gameH);
             }
         }
@@ -7762,7 +7764,7 @@ void RenderModeInternal(const ModeConfig* modeToRender, const GLState& s, int cu
         PROFILE_SCOPE_CAT("Mirror Management", "Rendering");
 
         // Lazy auto-start OBS hook work once the graphics hook is available.
-        if (!useFramebufferFallback && g_graphicsHookDetected.load()) { StartObsHookThread(); }
+        if (!useFramebufferFallback && g_graphicsHookDetected.load()) { platform::gl_capture::EnsureStarted(); }
 
         // NOTE: Mirror capture config updates are now handled by logic_thread (UpdateActiveMirrorConfigs)
         // This avoids doing the config collection work on every frame of the render path.
@@ -7930,9 +7932,9 @@ void RenderModeInternal(const ModeConfig* modeToRender, const GLState& s, int cu
 
     if (g_showGui.load(std::memory_order_relaxed) || g_imageDragMode.load(std::memory_order_relaxed) ||
         g_windowOverlayDragMode.load(std::memory_order_relaxed) || g_browserOverlayDragMode.load(std::memory_order_relaxed)) {
-        HWND hwnd = g_minecraftHwnd.load();
-        if (hwnd && !nativeInteractionOnly) {
-            InitializeImGuiContext(hwnd);
+        const platform::WindowHandle window = platform::GetGameWindow();
+        if (window && !nativeInteractionOnly) {
+            InitializeImGuiContext(window);
         }
     }
 
@@ -7945,7 +7947,7 @@ void RenderModeInternal(const ModeConfig* modeToRender, const GLState& s, int cu
             g_interactiveCreateStage.store(1, std::memory_order_relaxed);
         }
         if (InteractiveCreateActive()) {
-            const bool escDown = (GetAsyncKeyState(VK_ESCAPE) & 0x8000) != 0;
+            const bool escDown = platform::IsKeyDownNow(Key::Escape);
             const bool escEdge = escDown && !g_icreate.prevEsc;
             const bool guiOpen = g_showGui.load(std::memory_order_relaxed);
             if (g_interactiveCreateCancel.exchange(false, std::memory_order_acq_rel) || escEdge || !guiOpen) {
@@ -7953,16 +7955,16 @@ void RenderModeInternal(const ModeConfig* modeToRender, const GLState& s, int cu
                 g_icreate.prevEsc = escDown;
                 g_interactiveCreateStage.store(0, std::memory_order_relaxed);
             } else {
-                HWND hwnd = g_minecraftHwnd.load();
+                const platform::WindowHandle window = platform::GetGameWindow();
                 const bool left = IsPrimaryMouseButtonDown();
-                const bool pointerFree = hwnd && ImGui::GetCurrentContext() && !ImGui::GetIO().WantCaptureMouse;
+                const bool pointerFree = window && ImGui::GetCurrentContext() && !ImGui::GetIO().WantCaptureMouse;
                 if (pointerFree) {
-                    POINT mp; GetCursorPos(&mp); ScreenToClient(hwnd, &mp);
+                    ScreenPoint mp; platform::GetCursorInWindow(window, mp);
                     if (left && !g_icreate.prevLeft) { g_icreate.dragging = true; g_icreate.start = mp; }
                     if (g_icreate.dragging) { g_icreate.current = NormalizeDragRect(g_icreate.start, mp); g_icreate.hasCurrent = true; }
                     if (!left && g_icreate.prevLeft && g_icreate.dragging) {
                         g_icreate.dragging = false;
-                        const RECT r = NormalizeDragRect(g_icreate.start, mp);
+                        const ScreenRect r = NormalizeDragRect(g_icreate.start, mp);
                         const int rw = static_cast<int>(r.right - r.left), rh = static_cast<int>(r.bottom - r.top);
                         constexpr int kMinDrawPx = 8;
                         if (rw >= kMinDrawPx && rh >= kMinDrawPx) {
@@ -8043,11 +8045,10 @@ void RenderModeInternal(const ModeConfig* modeToRender, const GLState& s, int cu
         if (io.WantCaptureMouse) {
             s_hoveredImageName = "";
         } else {
-            HWND hwnd = g_minecraftHwnd.load();
-            if (hwnd) {
-                POINT mousePos;
-                GetCursorPos(&mousePos);
-                ScreenToClient(hwnd, &mousePos);
+            const platform::WindowHandle window = platform::GetGameWindow();
+            if (window) {
+                ScreenPoint mousePos;
+                platform::GetCursorInWindow(window, mousePos);
 
                 bool leftButtonDown = IsPrimaryMouseButtonDown();
                 bool imageResizeJustEnded = false;
@@ -8092,8 +8093,8 @@ void RenderModeInternal(const ModeConfig* modeToRender, const GLState& s, int cu
                             continue;
                         }
 
-                        const RECT rect = GetImageScreenRect(conf, *modeToRender, currentGeo, texWidth, texHeight, fullW, fullH);
-                        if (PtInRect(&rect, mousePos)) {
+                        const ScreenRect rect = GetImageScreenRect(conf, *modeToRender, currentGeo, texWidth, texHeight, fullW, fullH);
+                        if (IsInside(mousePos, rect)) {
                             hoveredImage = conf.name;
                             s_hoveredImageRectX = rect.left; s_hoveredImageRectY = rect.top;
                             s_hoveredImageRectW = rect.right - rect.left; s_hoveredImageRectH = rect.bottom - rect.top;
@@ -8102,10 +8103,10 @@ void RenderModeInternal(const ModeConfig* modeToRender, const GLState& s, int cu
                     }
                     if (hoveredImage.empty()) { s_hoveredImageRectW = 0; s_hoveredImageRectH = 0; }
 
-                    auto hitTestImageCorners = [&](const std::string&, POINT mp, int handleRadius) -> int {
+                    auto hitTestImageCorners = [&](const std::string&, ScreenPoint mp, int handleRadius) -> int {
                         if (g_selectedImageScreenW <= 0 || g_selectedImageScreenH <= 0) return -1;
                         int sx = g_selectedImageScreenX, sy = g_selectedImageScreenY, sw = g_selectedImageScreenW, sh = g_selectedImageScreenH;
-                        POINT corners[4] = { { sx, sy }, { sx + sw, sy }, { sx, sy + sh }, { sx + sw, sy + sh } };
+                        ScreenPoint corners[4] = { { sx, sy }, { sx + sw, sy }, { sx, sy + sh }, { sx + sw, sy + sh } };
                         for (int c = 0; c < 4; c++) { int dx = mp.x - corners[c].x; int dy = mp.y - corners[c].y; if (dx * dx + dy * dy <= handleRadius * handleRadius) return c; }
                         return -1;
                     };
@@ -8118,7 +8119,7 @@ void RenderModeInternal(const ModeConfig* modeToRender, const GLState& s, int cu
                                 s_isImageCornerResizing = true; s_imageResizeCorner = corner;
                                 for (const auto& img : g_config.images) { if (img.name == s_selectedImageName) { s_imageResizeInitialScale = img.scale; s_imageResizeInitialW = s_selectedImageBaseW; s_imageResizeInitialH = s_selectedImageBaseH; break; } }
                                 int sx = g_selectedImageScreenX, sy = g_selectedImageScreenY, sw = g_selectedImageScreenW, sh = g_selectedImageScreenH;
-                                POINT anchors[4] = { { sx + sw, sy + sh }, { sx, sy + sh }, { sx + sw, sy }, { sx, sy } };
+                                ScreenPoint anchors[4] = { { sx + sw, sy + sh }, { sx, sy + sh }, { sx + sw, sy }, { sx, sy } };
                                 s_imageResizeAnchorScreen = anchors[corner];
                                 int adx = mousePos.x - s_imageResizeAnchorScreen.x, ady = mousePos.y - s_imageResizeAnchorScreen.y;
                                 s_imageResizeInitialDiag = sqrtf((float)(adx * adx + ady * ady)); if (s_imageResizeInitialDiag < 1.0f) s_imageResizeInitialDiag = 1.0f;
@@ -8205,7 +8206,7 @@ void RenderModeInternal(const ModeConfig* modeToRender, const GLState& s, int cu
                             selConf->name, texW, texH);
                         if (texW > 0 && texH > 0) {
                             ResolveConfiguredImageDimensions(*selConf, texW, texH, s_selectedImageBaseW, s_selectedImageBaseH);
-                            const RECT rect = GetImageScreenRect(*selConf, *modeToRender, currentGeo, texW, texH, fullW, fullH);
+                            const ScreenRect rect = GetImageScreenRect(*selConf, *modeToRender, currentGeo, texW, texH, fullW, fullH);
                             g_selectedImageScreenX = rect.left; g_selectedImageScreenY = rect.top;
                             g_selectedImageScreenW = rect.right - rect.left; g_selectedImageScreenH = rect.bottom - rect.top; } }
                 } else { g_selectedImageName = ""; }
@@ -8227,11 +8228,10 @@ void RenderModeInternal(const ModeConfig* modeToRender, const GLState& s, int cu
         if (io.WantCaptureMouse) {
             s_hoveredWindowOverlayName = "";
         } else {
-            HWND hwnd = g_minecraftHwnd.load();
-            if (hwnd) {
-                POINT mousePos;
-                GetCursorPos(&mousePos);
-                ScreenToClient(hwnd, &mousePos);
+            const platform::WindowHandle window = platform::GetGameWindow();
+            if (window) {
+                ScreenPoint mousePos;
+                platform::GetCursorInWindow(window, mousePos);
 
                 bool leftButtonDown = IsPrimaryMouseButtonDown();
 
@@ -8288,12 +8288,12 @@ void RenderModeInternal(const ModeConfig* modeToRender, const GLState& s, int cu
                     if (hoveredOverlay.empty()) { s_hoveredWindowOverlayRectW = 0; s_hoveredWindowOverlayRectH = 0; }
                 }
 
-                auto hitTestWOCorners = [&](POINT mp, int handleRadius) -> int {
+                auto hitTestWOCorners = [&](ScreenPoint mp, int handleRadius) -> int {
                     // The rectangle of the last frame needs no lock, so a busy cache cannot swallow the press.
                     const int sx = g_selectedWindowOverlayScreenX, sy = g_selectedWindowOverlayScreenY;
                     const int dw = g_selectedWindowOverlayScreenW, dh = g_selectedWindowOverlayScreenH;
                     if (dw <= 0 || dh <= 0) return -1;
-                    POINT corners[4] = { { sx, sy }, { sx + dw, sy }, { sx, sy + dh }, { sx + dw, sy + dh } };
+                    ScreenPoint corners[4] = { { sx, sy }, { sx + dw, sy }, { sx, sy + dh }, { sx + dw, sy + dh } };
                     for (int c = 0; c < 4; c++) { int dx = mp.x - corners[c].x; int dy = mp.y - corners[c].y; if (dx * dx + dy * dy <= handleRadius * handleRadius) return c; }
                     return -1;
                 };
@@ -8310,7 +8310,7 @@ void RenderModeInternal(const ModeConfig* modeToRender, const GLState& s, int cu
                                 break; } }
                             const int sx = g_selectedWindowOverlayScreenX, sy = g_selectedWindowOverlayScreenY;
                             const int dw = g_selectedWindowOverlayScreenW, dh = g_selectedWindowOverlayScreenH;
-                            POINT anchors[4] = { { sx + dw, sy + dh }, { sx, sy + dh }, { sx + dw, sy }, { sx, sy } };
+                            ScreenPoint anchors[4] = { { sx + dw, sy + dh }, { sx, sy + dh }, { sx + dw, sy }, { sx, sy } };
                             s_windowOverlayResizeAnchorScreen = anchors[corner];
                             int adx = mousePos.x - s_windowOverlayResizeAnchorScreen.x, ady = mousePos.y - s_windowOverlayResizeAnchorScreen.y;
                             s_windowOverlayResizeInitialDiag = sqrtf((float)(adx * adx + ady * ady)); if (s_windowOverlayResizeInitialDiag < 1.0f) s_windowOverlayResizeInitialDiag = 1.0f;
@@ -8407,7 +8407,7 @@ void RenderModeInternal(const ModeConfig* modeToRender, const GLState& s, int cu
 
     {
         static bool s_prevEscDown = false;
-        const bool escDown = (GetAsyncKeyState(VK_ESCAPE) & 0x8000) != 0;
+        const bool escDown = platform::IsKeyDownNow(Key::Escape);
         if (escDown && !s_prevEscDown && (!s_selectedMirrorGroupName.empty() || !s_drilledInGroupName.empty())) {
             if (!s_drilledInGroupName.empty()) {
                 s_drilledInGroupName.clear();
@@ -8452,9 +8452,9 @@ void RenderModeInternal(const ModeConfig* modeToRender, const GLState& s, int cu
         };
         ImGuiIO& io = ImGui::GetIO();
         if (io.WantCaptureMouse) { s_hoveredMirrorName = ""; } else {
-            HWND hwnd = g_minecraftHwnd.load();
-            if (hwnd) {
-                POINT mousePos; GetCursorPos(&mousePos); ScreenToClient(hwnd, &mousePos);
+            const platform::WindowHandle window = platform::GetGameWindow();
+            if (window) {
+                ScreenPoint mousePos; platform::GetCursorInWindow(window, mousePos);
                 bool leftButtonDown = IsPrimaryMouseButtonDown();
                 std::string hoveredMirror = s_hoveredMirrorName;
                 if (!s_isMirrorDragging && !s_isCornerResizing && !s_isCaptureZoneResizing && !s_isCaptureZoneDragging) {
@@ -8490,11 +8490,11 @@ void RenderModeInternal(const ModeConfig* modeToRender, const GLState& s, int cu
                         }
                     }
                 }
-                auto hitTestCorners = [&](const std::string& name, POINT mp, int r) -> int {
+                auto hitTestCorners = [&](const std::string& name, ScreenPoint mp, int r) -> int {
                     std::shared_lock<std::shared_mutex> lock(g_mirrorInstancesMutex, std::try_to_lock); if (!lock.owns_lock()) return -1;
                     auto it = g_mirrorInstances.find(name); if (it == g_mirrorInstances.end()) return -1;
                     const auto& c = it->second.cachedRenderState; if (!c.isValid) return -1;
-                    POINT corners[4] = { { c.mirrorScreenX, c.mirrorScreenY }, { c.mirrorScreenX + c.mirrorScreenW, c.mirrorScreenY },
+                    ScreenPoint corners[4] = { { c.mirrorScreenX, c.mirrorScreenY }, { c.mirrorScreenX + c.mirrorScreenW, c.mirrorScreenY },
                         { c.mirrorScreenX, c.mirrorScreenY + c.mirrorScreenH }, { c.mirrorScreenX + c.mirrorScreenW, c.mirrorScreenY + c.mirrorScreenH } };
                     for (int i = 0; i < 4; i++) { int dx = mp.x - corners[i].x, dy = mp.y - corners[i].y; if (dx * dx + dy * dy <= r * r) return i; }
                     return -1;
@@ -8523,7 +8523,7 @@ void RenderModeInternal(const ModeConfig* modeToRender, const GLState& s, int cu
                         { std::shared_lock<std::shared_mutex> lock(g_mirrorInstancesMutex, std::try_to_lock);
                           if (lock.owns_lock()) { auto it = g_mirrorInstances.find(s_selectedMirrorName);
                               if (it != g_mirrorInstances.end() && it->second.cachedRenderState.isValid) { const auto& c = it->second.cachedRenderState;
-                                  POINT anchors[4] = { { c.mirrorScreenX + c.mirrorScreenW, c.mirrorScreenY + c.mirrorScreenH }, { c.mirrorScreenX, c.mirrorScreenY + c.mirrorScreenH },
+                                  ScreenPoint anchors[4] = { { c.mirrorScreenX + c.mirrorScreenW, c.mirrorScreenY + c.mirrorScreenH }, { c.mirrorScreenX, c.mirrorScreenY + c.mirrorScreenH },
                                       { c.mirrorScreenX + c.mirrorScreenW, c.mirrorScreenY }, { c.mirrorScreenX, c.mirrorScreenY } }; s_resizeAnchorScreen = anchors[corner]; } } }
                         int adx = mousePos.x - s_resizeAnchorScreen.x, ady = mousePos.y - s_resizeAnchorScreen.y;
                         s_resizeInitialDiag = sqrtf((float)(adx * adx + ady * ady)); if (s_resizeInitialDiag < 1.0f) s_resizeInitialDiag = 1.0f;
@@ -8606,7 +8606,7 @@ void RenderModeInternal(const ModeConfig* modeToRender, const GLState& s, int cu
                     return {};
                 };
 
-                auto hitTestCZCorners = [&](const std::string& mirrorName, POINT mp, int handleRadius) -> std::pair<int, int> {
+                auto hitTestCZCorners = [&](const std::string& mirrorName, ScreenPoint mp, int handleRadius) -> std::pair<int, int> {
                     const MirrorConfig* conf = getMirror(mirrorName);
                     if (!conf) return { -1, -1 };
                     auto effectiveInput = getEffectiveInput(mirrorName);
@@ -8619,13 +8619,13 @@ void RenderModeInternal(const ModeConfig* modeToRender, const GLState& s, int cu
                         GetRelativeCoords(r.relativeTo, r.x, r.y, conf->captureWidth, conf->captureHeight, geo.gameW, geo.gameH, capX, capY);
                         int sx = geo.finalX + (int)(capX * xS), sy = geo.finalY + (int)(capY * yS);
                         int sw = (int)(conf->captureWidth * xS), sh = (int)(conf->captureHeight * yS);
-                        POINT corners[4] = { { (LONG)sx, (LONG)sy }, { (LONG)(sx+sw), (LONG)sy }, { (LONG)sx, (LONG)(sy+sh) }, { (LONG)(sx+sw), (LONG)(sy+sh) } };
+                        ScreenPoint corners[4] = { { sx, sy }, { sx+sw, sy }, { sx, sy+sh }, { sx+sw, sy+sh } };
                         for (int c = 0; c < 4; c++) { int dx = mp.x - corners[c].x, dy = mp.y - corners[c].y;
                             if (dx*dx + dy*dy <= handleRadius*handleRadius) return { zi, c }; }
                     }
                     return { -1, -1 };
                 };
-                auto hitTestCZBody = [&](const std::string& mirrorName, POINT mp) -> int {
+                auto hitTestCZBody = [&](const std::string& mirrorName, ScreenPoint mp) -> int {
                     const MirrorConfig* conf = getMirror(mirrorName);
                     if (!conf) return -1;
                     auto effectiveInput = getEffectiveInput(mirrorName);
@@ -8699,7 +8699,7 @@ void RenderModeInternal(const ModeConfig* modeToRender, const GLState& s, int cu
                 }
                 if (s_isCaptureZoneDragging && !leftButtonDown) { s_isCaptureZoneDragging = false; s_draggedCaptureZoneIndex = -1; SaveConfigImmediate(); }
 
-                auto findGroupBBoxUnderCursor = [&](const POINT& mp) -> const MirrorGroupConfig* {
+                auto findGroupBBoxUnderCursor = [&](const ScreenPoint& mp) -> const MirrorGroupConfig* {
                     for (const auto& src : modeToRender->sources) {
                         if (src.type != ModeSourceType::MirrorGroup) continue;
                         const MirrorGroupConfig* gg = FindMirrorGroupByName(src.id);
@@ -8886,9 +8886,9 @@ void RenderModeInternal(const ModeConfig* modeToRender, const GLState& s, int cu
                 }
             }
             if (!hg) {
-                HWND hwnd = g_minecraftHwnd.load();
-                POINT mp{};
-                if (hwnd) { GetCursorPos(&mp); ScreenToClient(hwnd, &mp); }
+                const platform::WindowHandle window = platform::GetGameWindow();
+                ScreenPoint mp;
+                if (window) { platform::GetCursorInWindow(window, mp); }
                 for (const auto& src : modeToRender->sources) {
                     if (src.type != ModeSourceType::MirrorGroup) continue;
                     const MirrorGroupConfig* gg = FindMirrorGroupByName(src.id);
@@ -8965,11 +8965,10 @@ void RenderModeInternal(const ModeConfig* modeToRender, const GLState& s, int cu
         if (io.WantCaptureMouse) {
             s_hoveredBrowserOverlayName = "";
         } else {
-            HWND hwnd = g_minecraftHwnd.load();
-            if (hwnd) {
-                POINT mousePos;
-                GetCursorPos(&mousePos);
-                ScreenToClient(hwnd, &mousePos);
+            const platform::WindowHandle window = platform::GetGameWindow();
+            if (window) {
+                ScreenPoint mousePos;
+                platform::GetCursorInWindow(window, mousePos);
 
                 bool leftButtonDown = IsPrimaryMouseButtonDown();
                 std::string hoveredOverlay = "";
@@ -9009,8 +9008,8 @@ void RenderModeInternal(const ModeConfig* modeToRender, const GLState& s, int cu
                         int frameW = 0, frameH = 0;
                         if (!getFrameSize(conf, frameW, frameH)) { continue; }
 
-                        const RECT rect = GetBrowserOverlayScreenRect(conf, *modeToRender, currentGeo, frameW, frameH, fullW, fullH);
-                        if (PtInRect(&rect, mousePos)) {
+                        const ScreenRect rect = GetBrowserOverlayScreenRect(conf, *modeToRender, currentGeo, frameW, frameH, fullW, fullH);
+                        if (IsInside(mousePos, rect)) {
                             hoveredOverlay = conf.name;
                             s_hoveredBrowserOverlayRectX = rect.left; s_hoveredBrowserOverlayRectY = rect.top;
                             s_hoveredBrowserOverlayRectW = rect.right - rect.left; s_hoveredBrowserOverlayRectH = rect.bottom - rect.top;
@@ -9031,8 +9030,8 @@ void RenderModeInternal(const ModeConfig* modeToRender, const GLState& s, int cu
                 }
                 if (pressed && selectedOverlay && !s_isBrowserOverlayDragging && !s_isBrowserOverlayCornerResizing) {
                     // The rectangle of the last frame, as it was when the user aimed at its corner.
-                    const RECT& r = s_selectedBrowserOverlayRect;
-                    const POINT corners[4] = { { r.left, r.top }, { r.right, r.top }, { r.left, r.bottom }, { r.right, r.bottom } };
+                    const ScreenRect& r = s_selectedBrowserOverlayRect;
+                    const ScreenPoint corners[4] = { { r.left, r.top }, { r.right, r.top }, { r.left, r.bottom }, { r.right, r.bottom } };
                     for (int c = 0; c < 4 && r.right > r.left && r.bottom > r.top; ++c) {
                         const int dx = mousePos.x - corners[c].x, dy = mousePos.y - corners[c].y;
                         if (dx * dx + dy * dy > 16 * 16) { continue; }
@@ -9054,7 +9053,7 @@ void RenderModeInternal(const ModeConfig* modeToRender, const GLState& s, int cu
                         BrowserOverlayConfig& overlay = *selectedOverlay;
                         if (!g_browserOverlayCropMode) {
                             // Only the scale changes. Another page size would make the site lay itself out again.
-                            const auto anchorDistance = [](POINT p) {
+                            const auto anchorDistance = [](ScreenPoint p) {
                                 const float ax = static_cast<float>(p.x - s_browserOverlayResizeAnchorScreen.x);
                                 const float ay = static_cast<float>(p.y - s_browserOverlayResizeAnchorScreen.y);
                                 return (std::max)(1.0f, sqrtf(ax * ax + ay * ay));
@@ -9339,20 +9338,20 @@ void RenderModeInternal(const ModeConfig* modeToRender, const GLState& s, int cu
         s_ninjabrainOverlayRectValid.load(std::memory_order_relaxed) && !InteractiveCreateActive()) {
         static bool s_nbPrevLeft = false;
         const int rx = s_ninjabrainOverlayRectX, ry = s_ninjabrainOverlayRectY, rw = s_ninjabrainOverlayRectW, rh = s_ninjabrainOverlayRectH;
-        HWND hwnd = g_minecraftHwnd.load();
+        const platform::WindowHandle window = platform::GetGameWindow();
         ImGuiIO& io = ImGui::GetIO();
-        if (hwnd && !io.WantCaptureMouse) {
-            POINT mp; GetCursorPos(&mp); ScreenToClient(hwnd, &mp);
+        if (window && !io.WantCaptureMouse) {
+            ScreenPoint mp; platform::GetCursorInWindow(window, mp);
             const bool leftDown = IsPrimaryMouseButtonDown();
             const bool inBody = (mp.x >= rx && mp.x < rx + rw && mp.y >= ry && mp.y < ry + rh);
-            POINT corners[4] = { { rx, ry }, { rx + rw, ry }, { rx, ry + rh }, { rx + rw, ry + rh } };
+            ScreenPoint corners[4] = { { rx, ry }, { rx + rw, ry }, { rx, ry + rh }, { rx + rw, ry + rh } };
             int cornerHit = -1;
             for (int c = 0; c < 4; c++) { int dx = mp.x - corners[c].x, dy = mp.y - corners[c].y; if (dx * dx + dy * dy <= 16 * 16) { cornerHit = c; break; } }
             if (leftDown && !s_nbPrevLeft && !s_isNinjabrainDragging && !s_isNinjabrainResizing) {
                 if (s_ninjabrainSelected && cornerHit >= 0) {
                     s_isNinjabrainResizing = true; s_ninjabrainResizeCorner = cornerHit;
                     s_ninjabrainResizeInitialScale = g_config.ninjabrainOverlay.overlayScale;
-                    POINT anchors[4] = { { rx + rw, ry + rh }, { rx, ry + rh }, { rx + rw, ry }, { rx, ry } };
+                    ScreenPoint anchors[4] = { { rx + rw, ry + rh }, { rx, ry + rh }, { rx + rw, ry }, { rx, ry } };
                     s_ninjabrainResizeAnchorScreen = anchors[cornerHit];
                     int adx = mp.x - s_ninjabrainResizeAnchorScreen.x, ady = mp.y - s_ninjabrainResizeAnchorScreen.y;
                     s_ninjabrainResizeInitialDiag = sqrtf((float)(adx * adx + ady * ady));
@@ -9445,7 +9444,7 @@ static void RenderEditorSelectionHandles(const GLState& s, int fullW, int fullH,
         if (sw <= 0 || sh <= 0) return;
         ensureGLState();
         const int hr = 8;
-        POINT corners[4] = { { (LONG)sx, (LONG)sy }, { (LONG)(sx + sw), (LONG)sy }, { (LONG)sx, (LONG)(sy + sh) }, { (LONG)(sx + sw), (LONG)(sy + sh) } };
+        ScreenPoint corners[4] = { { sx, sy }, { sx + sw, sy }, { sx, sy + sh }, { sx + sw, sy + sh } };
         float verts[48]; int vi = 0;
         for (int c = 0; c < 4; c++) { int cy_gl = fullH - corners[c].y;
             float x1 = ((float)(corners[c].x - hr) / fullW) * 2.0f - 1.0f, y1 = ((float)(cy_gl - hr) / fullH) * 2.0f - 1.0f;
@@ -9478,8 +9477,8 @@ static void RenderEditorSelectionHandles(const GLState& s, int fullW, int fullH,
         glDrawArrays(GL_TRIANGLES, 0, 24);
     };
     auto hoveredCorner = [&](int sx, int sy, int sw, int sh) -> int {
-        HWND hwnd = g_minecraftHwnd.load(); if (!hwnd) return -1; POINT mp; GetCursorPos(&mp); ScreenToClient(hwnd, &mp);
-        POINT corners[4] = { { (LONG)sx, (LONG)sy }, { (LONG)(sx + sw), (LONG)sy }, { (LONG)sx, (LONG)(sy + sh) }, { (LONG)(sx + sw), (LONG)(sy + sh) } };
+        const platform::WindowHandle window = platform::GetGameWindow(); if (!window) return -1; ScreenPoint mp; platform::GetCursorInWindow(window, mp);
+        ScreenPoint corners[4] = { { sx, sy }, { sx + sw, sy }, { sx, sy + sh }, { sx + sw, sy + sh } };
         for (int c = 0; c < 4; c++) { int dx = mp.x - corners[c].x, dy = mp.y - corners[c].y; if (dx * dx + dy * dy <= 16 * 16) return c; } return -1;
     };
     auto drawFilledRect = [&](int sx, int sy, int sw, int sh, float r, float g, float b, float a) {
@@ -9496,12 +9495,12 @@ static void RenderEditorSelectionHandles(const GLState& s, int fullW, int fullH,
     if (InteractiveCreateActive()) {
         const int stage = g_interactiveCreateStage.load(std::memory_order_relaxed);
         if (g_icreate.sourceValid) {
-            const RECT& s2 = g_icreate.source;
+            const ScreenRect& s2 = g_icreate.source;
             drawFilledRect(s2.left, s2.top, s2.right - s2.left, s2.bottom - s2.top, 0.9f, 0.15f, 0.15f, 0.12f);
             drawSelectionBorder(s2.left, s2.top, s2.right - s2.left, s2.bottom - s2.top, 0.9f, 0.15f, 0.15f);
         }
         if (g_icreate.hasCurrent) {
-            const RECT& c2 = g_icreate.current;
+            const ScreenRect& c2 = g_icreate.current;
             const int cx = c2.left, cy = c2.top, cw = c2.right - c2.left, ch = c2.bottom - c2.top;
             const bool orange = (stage == 2);
             const float r = orange ? 1.0f : 0.9f, g = orange ? 0.55f : 0.15f, b = orange ? 0.0f : 0.15f;
@@ -9536,15 +9535,15 @@ static void RenderEditorSelectionHandles(const GLState& s, int fullW, int fullH,
             GameViewportGeometry geo; { std::lock_guard<std::mutex> lock(g_geometryMutex); geo = g_lastFrameGeometry; }
             float xS = geo.gameW > 0 ? (float)geo.finalW / geo.gameW : 1.0f;
             float yS = geo.gameH > 0 ? (float)geo.finalH / geo.gameH : 1.0f;
-            HWND hwnd = g_minecraftHwnd.load();
+            const platform::WindowHandle window = platform::GetGameWindow();
             for (int zi = 0; zi < (int)czInput.size(); zi++) {
                 const auto& r = czInput[zi]; int capX, capY;
                 GetRelativeCoords(r.relativeTo, r.x, r.y, conf->captureWidth, conf->captureHeight, geo.gameW, geo.gameH, capX, capY);
                 int sx = geo.finalX + (int)(capX * xS), sy = geo.finalY + (int)(capY * yS);
                 int sw = (int)(conf->captureWidth * xS), sh = (int)(conf->captureHeight * yS);
                 int hovC = -1;
-                if (hwnd) { POINT mp; GetCursorPos(&mp); ScreenToClient(hwnd, &mp);
-                    POINT corners[4] = { { (LONG)sx, (LONG)sy }, { (LONG)(sx+sw), (LONG)sy }, { (LONG)sx, (LONG)(sy+sh) }, { (LONG)(sx+sw), (LONG)(sy+sh) } };
+                if (window) { ScreenPoint mp; platform::GetCursorInWindow(window, mp);
+                    ScreenPoint corners[4] = { { sx, sy }, { sx+sw, sy }, { sx, sy+sh }, { sx+sw, sy+sh } };
                     for (int c = 0; c < 4; c++) { int dx = mp.x - corners[c].x, dy = mp.y - corners[c].y;
                         if (dx*dx + dy*dy <= 16*16) { hovC = c; break; } } }
                 drawCornerHandles(sx, sy, sw, sh, hovC, s_captureZoneResizeCorner, s_isCaptureZoneResizing, 0.7f, 0.0f, 0.0f, 1.0f, 0.2f, 0.2f);
@@ -9661,12 +9660,11 @@ void RenderNativeEditorOverlays() {
         }
     };
     const auto hoveredCorner = [](int x, int y, int w, int h) {
-        HWND hwnd = g_minecraftHwnd.load(std::memory_order_acquire);
-        if (!hwnd) return -1;
-        POINT point{};
-        GetCursorPos(&point);
-        ScreenToClient(hwnd, &point);
-        const POINT corners[4] = {{x, y}, {x + w, y}, {x, y + h}, {x + w, y + h}};
+        const platform::WindowHandle window = platform::GetGameWindow();
+        if (!window) return -1;
+        ScreenPoint point;
+        platform::GetCursorInWindow(window, point);
+        const ScreenPoint corners[4] = {{x, y}, {x + w, y}, {x, y + h}, {x + w, y + h}};
         for (int index = 0; index < 4; ++index) {
             const int dx = point.x - corners[index].x;
             const int dy = point.y - corners[index].y;
@@ -9680,7 +9678,7 @@ void RenderNativeEditorOverlays() {
         const int hover = hoveredCorner(x, y, w, h);
         const ImU32 normal = cropMode ? color(0.0f, 0.8f, 0.8f, 0.8f) : color(r, g, b, 0.8f);
         const ImU32 hot = cropMode ? color(0.0f, 1.0f, 1.0f) : color((std::min)(1.0f, r + 0.2f), (std::min)(1.0f, g + 0.2f), (std::min)(1.0f, b + 0.2f));
-        const POINT corners[4] = {{x, y}, {x + w, y}, {x, y + h}, {x + w, y + h}};
+        const ScreenPoint corners[4] = {{x, y}, {x + w, y}, {x, y + h}, {x + w, y + h}};
         for (int index = 0; index < 4; ++index) {
             const ImU32 handleColor = resizing && activeCorner == index ? color(1, 1, 1) : (hover == index ? hot : normal);
             draw->AddRectFilled(ImVec2(static_cast<float>(corners[index].x - 8), static_cast<float>(corners[index].y - 8)),
@@ -9690,12 +9688,12 @@ void RenderNativeEditorOverlays() {
 
     if (InteractiveCreateActive()) {
         if (g_icreate.sourceValid) {
-            const RECT& rect = g_icreate.source;
+            const ScreenRect& rect = g_icreate.source;
             filled(rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top, 0.9f, 0.15f, 0.15f, 0.12f);
             border(rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top, 0.9f, 0.15f, 0.15f);
         }
         if (g_icreate.hasCurrent) {
-            const RECT& rect = g_icreate.current;
+            const ScreenRect& rect = g_icreate.current;
             const bool orange = g_interactiveCreateStage.load(std::memory_order_relaxed) == 2;
             const float r = orange ? 1.0f : 0.9f, g = orange ? 0.55f : 0.15f, b = orange ? 0.0f : 0.15f;
             filled(rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top, r, g, b, 0.12f);
@@ -9765,23 +9763,23 @@ void RenderNativeEditorOverlays() {
     }
 }
 
-POINT GetSelectionPanelPosition(const RECT& overlay, int panelW, int panelH, int screenW, int screenH) {
+ScreenPoint GetSelectionPanelPosition(const ScreenRect& overlay, int panelW, int panelH, int screenW, int screenH) {
     constexpr int kGap = 16; // the size of a handle's click area
-    const LONG right = overlay.right + kGap, left = overlay.left - kGap - panelW;
-    const LONG insideX = (std::max)(0L, (std::min)(overlay.left, static_cast<LONG>(screenW - panelW)));
-    const LONG insideY = (std::max)(0L, (std::min)(overlay.top, static_cast<LONG>(screenH - panelH)));
+    const int right = overlay.right + kGap, left = overlay.left - kGap - panelW;
+    const int insideX = (std::max)(0, (std::min)(overlay.left, screenW - panelW));
+    const int insideY = (std::max)(0, (std::min)(overlay.top, screenH - panelH));
     if (right + panelW <= screenW) { return { right, insideY }; }
     if (left >= 0) { return { left, insideY }; }
-    const LONG below = overlay.bottom + kGap, above = overlay.top - kGap - panelH;
+    const int below = overlay.bottom + kGap, above = overlay.top - kGap - panelH;
     if (below + panelH <= screenH) { return { insideX, below }; }
     if (above >= 0) { return { insideX, above }; }
-    return { (std::max)(0L, static_cast<LONG>(screenW - panelW)), insideY };
+    return { (std::max)(0, screenW - panelW), insideY };
 }
 
 // panelSize is the size from the last frame.
 static void PlaceNextSelectionPanel(int x, int y, int w, int h, const ImVec2& panelSize) {
     const ImVec2 display = ImGui::GetIO().DisplaySize;
-    const POINT pos = GetSelectionPanelPosition({ x, y, x + w, y + h }, static_cast<int>(panelSize.x), static_cast<int>(panelSize.y),
+    const ScreenPoint pos = GetSelectionPanelPosition({ x, y, x + w, y + h }, static_cast<int>(panelSize.x), static_cast<int>(panelSize.y),
                                                 static_cast<int>(display.x), static_cast<int>(display.y));
     ImGui::SetNextWindowPos(ImVec2(static_cast<float>(pos.x), static_cast<float>(pos.y)));
 }
@@ -9922,7 +9920,7 @@ void RenderWindowOverlaySelectionInfoPanel() {
 }
 void RenderBrowserOverlaySelectionInfoPanel() {
     if (g_selectedBrowserOverlayName.empty() || !g_browserOverlayDragMode.load(std::memory_order_relaxed)) return;
-    const RECT& r = s_selectedBrowserOverlayRect;
+    const ScreenRect& r = s_selectedBrowserOverlayRect;
     const int w = r.right - r.left, h = r.bottom - r.top;
     if (w <= 0 || h <= 0) return;
     const ImGuiWindowFlags f = ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoNav;
@@ -10017,7 +10015,7 @@ void RenderDebugBordersForMirror(const MirrorConfig* conf, Color captureColor, C
     }
 
     glUseProgram(g_solidColorProgram);
-    glLineWidth(2.0f);
+    if (platform::gl::SupportsWideLines()) { glLineWidth(2.0f); }
     glDisable(GL_BLEND);
 
     glBindVertexArray(g_debugVAO);
@@ -10088,7 +10086,7 @@ void InitializeOverlayTextFont(const std::string& fontPath, float baseFontSize, 
 
     const std::string configuredOverlayPath = g_config.eyezoom.textFontPath;
     const std::string bundledFontPath = ResolveToolscreenRelativePath(ConfigDefaults::CONFIG_FONT_PATH, g_toolscreenPath);
-    const std::string systemFallbackFontPath = ConfigDefaults::CONFIG_FALLBACK_FONT_PATH;
+    const std::string systemFallbackFontPath = platform::GetDefaultFontPath();
 
     std::string usePath = ResolveToolscreenRelativePath(configuredOverlayPath.empty() ? fontPath : configuredOverlayPath, g_toolscreenPath);
     if (usePath.empty()) { usePath = bundledFontPath; }
@@ -10362,13 +10360,13 @@ void RenderCachedTextureGridLabels() {
 
     for (const auto& label : s_textureGridLabels) {
         char idText[32];
-        sprintf_s(idText, "ID: %u", label.textureId);
+        snprintf(idText, sizeof(idText), "ID: %u", label.textureId);
 
         char resText[64];
-        sprintf_s(resText, "%dx%d", label.width, label.height);
+        snprintf(resText, sizeof(resText), "%dx%d", label.width, label.height);
 
         char sizeText[32];
-        sprintf_s(sizeText, "%.2f MB", label.sizeMB);
+        snprintf(sizeText, sizeof(sizeText), "%.2f MB", label.sizeMB);
 
         const char* formatStr = "UNK";
         if (label.internalFormat == GL_RGBA8)
@@ -10381,7 +10379,7 @@ void RenderCachedTextureGridLabels() {
             formatStr = "RGB";
 
         char formatText[32];
-        sprintf_s(formatText, "Fmt: %s", formatStr);
+        snprintf(formatText, sizeof(formatText), "Fmt: %s", formatStr);
 
         const char* minFilterStr = "?";
         if (label.minFilter == GL_NEAREST)
@@ -10404,7 +10402,7 @@ void RenderCachedTextureGridLabels() {
             magFilterStr = "L";
 
         char filterText[32];
-        sprintf_s(filterText, "F:%s/%s", minFilterStr, magFilterStr);
+        snprintf(filterText, sizeof(filterText), "F:%s/%s", minFilterStr, magFilterStr);
 
         const char* wrapSStr = "?";
         if (label.wrapS == GL_REPEAT)
@@ -10427,10 +10425,10 @@ void RenderCachedTextureGridLabels() {
             wrapTStr = "B";
 
         char wrapText[32];
-        sprintf_s(wrapText, "W:%s/%s", wrapSStr, wrapTStr);
+        snprintf(wrapText, sizeof(wrapText), "W:%s/%s", wrapSStr, wrapTStr);
 
         char ownerText[16];
-        sprintf_s(ownerText, "%s", label.isOurs ? "OURS" : "GAME");
+        snprintf(ownerText, sizeof(ownerText), "%s", label.isOurs ? "OURS" : "GAME");
 
         //const char* lines[] = { idText, ownerText, resText, sizeText, formatText, filterText, wrapText };
         //const int lineCount = 7;
@@ -10657,7 +10655,8 @@ void StartModeTransition(const std::string& fromModeId, const std::string& toMod
 
     if (transitioningFromEyeZoom && !transitioningToEyeZoom) {
         g_isTransitioningFromEyeZoom.store(true, std::memory_order_release);
-        LogCategory("animation", "[ANIMATION] Set g_isTransitioningFromEyeZoom=true BEFORE WM_SIZE to freeze snapshot");
+        LogCategory("animation", std::string("[ANIMATION] Set g_isTransitioningFromEyeZoom=true BEFORE ") + platform::GetLogNames().windowResize +
+                                     " to freeze snapshot");
     } else {
         g_isTransitioningFromEyeZoom.store(false, std::memory_order_release);
     }
@@ -10991,8 +10990,7 @@ float   GetNinjabrainFontSize() { return g_ninjabrainFontSize; }
 static bool NB_IsFontStable(const std::string& fontPath, float /*sizePixels*/) {
     if (fontPath.empty()) return false;
     const std::filesystem::path widePath(Utf8ToWide(fontPath));
-    const DWORD attrs = GetFileAttributesW(widePath.c_str());
-    if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_DIRECTORY)) return false;
+    if (platform::GetPathKind(widePath.wstring()) != platform::PathKind::File) return false;
     std::ifstream f(widePath, std::ios::binary);
     if (!f) return false;
     unsigned char sig[4] = { 0, 0, 0, 0 };
@@ -11010,13 +11008,20 @@ static bool NB_IsFontStable(const std::string& fontPath, float /*sizePixels*/) {
 static ImFont* NB_SafeAddFontFromFileTTF(ImFontAtlas* atlas, const char* path, float sizePixels,
                                          const ImFontConfig* fontCfg = nullptr) {
     if (!atlas || !path || !path[0]) return nullptr;
-    ImFont* font = nullptr;
-    __try {
-        font = atlas->AddFontFromFileTTF(path, sizePixels, fontCfg);
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        font = nullptr;
-    }
-    return font;
+    struct Load {
+        ImFontAtlas* atlas;
+        const char* path;
+        float sizePixels;
+        const ImFontConfig* fontCfg;
+        ImFont* font;
+    } load{ atlas, path, sizePixels, fontCfg, nullptr };
+    platform::RunFaultGuarded(
+        [](void* context) {
+            Load& call = *static_cast<Load*>(context);
+            call.font = call.atlas->AddFontFromFileTTF(call.path, call.sizePixels, call.fontCfg);
+        },
+        &load);
+    return load.font;
 }
 
 void LoadNinjabrainFont(ImFontAtlas* atlas, const NinjabrainOverlayConfig& overlay, float scaleFactor) {
@@ -11032,25 +11037,15 @@ void LoadNinjabrainFont(ImFontAtlas* atlas, const NinjabrainOverlayConfig& overl
     auto resolvePath = [](const std::string& p) -> std::string { return ResolveToolscreenRelativePath(p, g_toolscreenPath); };
 
     auto tryFontResource = [&](int resourceId) -> bool {
-        HMODULE hModule = NULL;
-        GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                           (LPCWSTR)&LoadNinjabrainFont, &hModule);
-        if (!hModule) return false;
+        const std::span<const unsigned char> resource = platform::GetEmbeddedResource(resourceId);
+        if (resource.empty()) return false;
 
-        HRSRC hResource = FindResourceW(hModule, MAKEINTRESOURCEW(resourceId), RT_RCDATA);
-        if (!hResource) return false;
-
-        HGLOBAL hData = LoadResource(hModule, hResource);
-        DWORD dataSize = hData ? SizeofResource(hModule, hResource) : 0;
-        const void* rawData = hData ? LockResource(hData) : nullptr;
-        if (!rawData || dataSize == 0) return false;
-
-        void* buffer = IM_ALLOC(dataSize);
+        void* buffer = IM_ALLOC(resource.size());
         if (!buffer) return false;
 
-        memcpy(buffer, rawData, dataSize);
+        memcpy(buffer, resource.data(), resource.size());
         fontCfg.FontDataOwnedByAtlas = true;
-        if (ImFont* f = atlas->AddFontFromMemoryTTF(buffer, (int)dataSize, nbSize, &fontCfg)) {
+        if (ImFont* f = atlas->AddFontFromMemoryTTF(buffer, (int)resource.size(), nbSize, &fontCfg)) {
             g_ninjabrainFont = f;
             g_ninjabrainFontSize = nbSize;
             return true;
@@ -11088,7 +11083,7 @@ void LoadNinjabrainFont(ImFontAtlas* atlas, const NinjabrainOverlayConfig& overl
     if (tryFontResource(IDR_OPENSANS_FONT)) return;
     if (tryFontResource(IDR_MINECRAFT_FONT)) return;
 
-    const std::string& fallbackFont = ConfigDefaults::CONFIG_FALLBACK_FONT_PATH;
+    const std::string& fallbackFont = platform::GetDefaultFontPath();
     if (NB_IsFontStable(fallbackFont, nbSize)) {
         if (ImFont* f = NB_SafeAddFontFromFileTTF(atlas, fallbackFont.c_str(), nbSize, &fontCfg)) {
             g_ninjabrainFont = f;
@@ -11120,31 +11115,18 @@ static ImU32 NBGradientColor(double probability, const Color& lowColor, const Co
 }
 
 
-static bool LoadPngTextureResource(HMODULE hModule, int resourceId, GLuint& outTexture, const char* debugName)
+static bool LoadPngTextureResource(int resourceId, GLuint& outTexture, const char* debugName)
 {
-    HRSRC hResource = FindResourceW(hModule, MAKEINTRESOURCEW(resourceId), RT_RCDATA);
-    if (!hResource) {
+    const std::span<const unsigned char> resource = platform::GetEmbeddedResource(resourceId);
+    if (resource.empty()) {
         Log(std::string("Failed to find ") + debugName + " resource ID: " + std::to_string(resourceId));
-        return false;
-    }
-
-    HGLOBAL hLoaded = LoadResource(hModule, hResource);
-    if (!hLoaded) {
-        Log(std::string("Failed to load ") + debugName + " resource ID: " + std::to_string(resourceId));
-        return false;
-    }
-
-    void* pData = LockResource(hLoaded);
-    DWORD dataSize = SizeofResource(hModule, hResource);
-    if (!pData || dataSize == 0) {
-        Log(std::string("Invalid ") + debugName + " resource data for ID: " + std::to_string(resourceId));
         return false;
     }
 
     int w = 0;
     int h = 0;
     int ch = 0;
-    unsigned char* px = stbi_load_from_memory((const unsigned char*)pData, dataSize, &w, &h, &ch, 4);
+    unsigned char* px = stbi_load_from_memory(resource.data(), (int)resource.size(), &w, &h, &ch, 4);
     if (!px) {
         Log(std::string("Failed to decode ") + debugName + " PNG for resource ID: " + std::to_string(resourceId));
         return false;
@@ -11170,18 +11152,9 @@ static void EnsureNinjabrainOverlayIconsLoaded()
     if (s_ninjabrainOverlayIconsLoaded) return;
 
     // Make sure OpenGL context is current
-    if (!wglGetCurrentContext()) return;
+    if (!platform::gl::HasCurrentContext()) return;
 
     s_ninjabrainOverlayIconsLoaded = true;
-
-    // Get our DLL's own module handle - resources live in the DLL, not the EXE
-    HMODULE hModule = NULL;
-    GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                       (LPCWSTR)&EnsureNinjabrainOverlayIconsLoaded, &hModule);
-    if (!hModule) {
-        Log("EnsureNinjabrainOverlayIconsLoaded: failed to get module handle");
-        return;
-    }
 
     PixelStoreStateGuard pixelStoreGuard;
     GLint previousTexture = 0;
@@ -11199,7 +11172,7 @@ static void EnsureNinjabrainOverlayIconsLoaded()
     };
 
     for (int i = 0; i < 4; i++) {
-        if (LoadPngTextureResource(hModule, resourceIds[i], s_boatIconTex[i], "boat icon")) {
+        if (LoadPngTextureResource(resourceIds[i], s_boatIconTex[i], "boat icon")) {
             Log("Loaded boat icon from resource ID: " + std::to_string(resourceIds[i]));
         }
     }
@@ -11215,7 +11188,7 @@ static void EnsureNinjabrainOverlayIconsLoaded()
         "Ninjabrain lock icon",
     };
     for (int i = 0; i < 3; ++i) {
-        if (LoadPngTextureResource(hModule, messageResourceIds[i], s_ninjabrainMessageIconTex[i], messageDebugNames[i])) {
+        if (LoadPngTextureResource(messageResourceIds[i], s_ninjabrainMessageIconTex[i], messageDebugNames[i])) {
             Log(std::string("Loaded ") + messageDebugNames[i] + " from resource ID: " + std::to_string(messageResourceIds[i]));
         }
     }

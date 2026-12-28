@@ -49,17 +49,18 @@ static std::atomic<bool> g_initializationStarted(false);
 static std::atomic<bool> g_scannerThreadShouldRun(false);
 static std::atomic<bool> g_addImageCallbackRegistered(false);
 
-static std::unordered_set<std::string> g_knownModules;
-static std::mutex g_knownModulesMutex;
-static std::unordered_set<std::string> g_seenHashes;
-static std::mutex g_seenHashesMutex;
+// The threads can outlive the exit handlers, so nothing here is destroyed.
+[[clang::no_destroy]] static std::unordered_set<std::string> g_knownModules;
+[[clang::no_destroy]] static std::mutex g_knownModulesMutex;
+[[clang::no_destroy]] static std::unordered_set<std::string> g_seenHashes;
+[[clang::no_destroy]] static std::mutex g_seenHashesMutex;
 
-static std::mutex g_pendingModulesMutex;
-static std::condition_variable g_pendingModulesCondition;
-static std::deque<std::string> g_pendingModules;
+[[clang::no_destroy]] static std::mutex g_pendingModulesMutex;
+[[clang::no_destroy]] static std::condition_variable g_pendingModulesCondition;
+[[clang::no_destroy]] static std::deque<std::string> g_pendingModules;
 
-static std::thread g_initializationThread;
-static std::thread g_scannerThread;
+[[clang::no_destroy]] static std::thread g_initializationThread;
+[[clang::no_destroy]] static std::thread g_scannerThread;
 
 JavaVM* GetJavaVM() {
 	auto getCreatedJavaVMs = reinterpret_cast<PtrJNI_GetCreatedJavaVMs>(dlsym(RTLD_DEFAULT, "JNI_GetCreatedJavaVMs"));
@@ -717,31 +718,10 @@ void EnsureInitialized() {
 	g_initializationThread = std::thread(InitialScanMain);
 }
 
+// Joins nothing: once Java exits, a thread that logs through JNI blocks until the process is gone.
 void Cleanup() {
 	g_scannerThreadShouldRun.store(false);
 	g_pendingModulesCondition.notify_all();
-
-	if (g_initializationThread.joinable() && g_initializationThread.get_id() != std::this_thread::get_id()) {
-		g_initializationThread.join();
-	}
-	if (g_scannerThread.joinable() && g_scannerThread.get_id() != std::this_thread::get_id()) {
-		g_scannerThread.join();
-	}
-
-	{
-		std::lock_guard<std::mutex> lock(g_pendingModulesMutex);
-		g_pendingModules.clear();
-	}
-	{
-		std::lock_guard<std::mutex> lock(g_knownModulesMutex);
-		g_knownModules.clear();
-	}
-	{
-		std::lock_guard<std::mutex> lock(g_seenHashesMutex);
-		g_seenHashes.clear();
-	}
-
-	g_initializationStarted.store(false);
 }
 
 __attribute__((constructor)) void LibLoggerInitialize() {

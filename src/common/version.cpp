@@ -2,13 +2,14 @@
 #include <nlohmann/json.hpp>
 #include "utils.h"
 #include <algorithm>
+#include <cctype>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <iterator>
 #include <regex>
 #include <sstream>
-#include <windows.h>
-#include <shellapi.h>
+#include <vector>
 
 std::string GetToolscreenVersionString() { return TOOLSCREEN_VERSION_STRING; }
 
@@ -158,14 +159,11 @@ GameVersion ParseMinecraftVersionFromMMCPack(const std::wstring& mmcPackPath) {
 
 // Launchers can pass "java @file" and keep all other arguments, --version included, in that file. Returns the contents of
 // such files without quotes. They can hold the access token, so do not log them.
-std::wstring ReadJavaArgumentFiles(const std::wstring& commandLine) {
+std::wstring ReadJavaArgumentFiles(const std::vector<std::wstring>& arguments) {
     std::wstring contents;
-    int count = 0;
-    LPWSTR* arguments = CommandLineToArgvW(commandLine.c_str(), &count);
-    if (!arguments) { return contents; }
-    for (int i = 1; i < count; ++i) {
-        if (arguments[i][0] != L'@' || arguments[i][1] == L'@') { continue; }
-        const std::filesystem::path path(arguments[i] + 1);
+    for (size_t i = 1; i < arguments.size(); ++i) {
+        if (!arguments[i].starts_with(L'@') || arguments[i].starts_with(L"@@")) { continue; }
+        const std::filesystem::path path(arguments[i].substr(1));
         std::error_code error;
         const auto size = std::filesystem::file_size(path, error);
         if (error || size > (1u << 20)) { continue; }
@@ -175,7 +173,6 @@ std::wstring ReadJavaArgumentFiles(const std::wstring& commandLine) {
         }
         contents.push_back(L'\n');
     }
-    LocalFree(arguments);
     return contents;
 }
 
@@ -201,18 +198,17 @@ GameVersion GetGameVersionFromCommandLine() {
         }
     }
 
-    LPWSTR cmdLine = GetCommandLineW();
-    if (!cmdLine) {
+    std::wstring cmdLineStr = platform::GetCommandLineText();
+    if (cmdLineStr.empty()) {
         Log("Failed to get command line");
         return result;
     }
 
-    std::wstring cmdLineStr(cmdLine);
     Log(L"Command line: " + HideAccountArguments(cmdLineStr));
 
     static const std::wregex versionFlag(L"(?:--version[=\\s]+|-Dtoolscreen\\.minecraftVersion=)[^\\s]");
     if (!std::regex_search(cmdLineStr, versionFlag)) {
-        if (const std::wstring fileArguments = ReadJavaArgumentFiles(cmdLineStr); !fileArguments.empty()) {
+        if (const std::wstring fileArguments = ReadJavaArgumentFiles(platform::GetCommandLineArguments()); !fileArguments.empty()) {
             Log("No --version flag in the command line; looking in the argument file.");
             cmdLineStr = fileArguments;
         }

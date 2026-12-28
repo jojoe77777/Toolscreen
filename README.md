@@ -5,7 +5,9 @@
 
 A screen mirroring and overlay tool for Minecraft Java Edition speedrunning. Resize your game, add overlays, and use EyeZoom — all without OBS projectors or leaving fullscreen.
 
-> **Windows 10/11 only** · Fully legal for [speedrun.com](https://www.speedrun.com/mc) and [MCSR Ranked](https://mcsrranked.com/)
+> **Windows 10/11** · Fully legal for [speedrun.com](https://www.speedrun.com/mc) and [MCSR Ranked](https://mcsrranked.com/)
+>
+> **macOS 13.4 or newer (experimental)** · Nobody has run the macOS version on a real Mac so far, so expect problems. It is not cleared for speedrun.com or MCSR Ranked. Do not use it in runs.
 
 <p align="center">
   <img src="docs/images/screenshot.png" alt="Toolscreen screenshot" width="800">
@@ -23,8 +25,8 @@ A screen mirroring and overlay tool for Minecraft Java Edition speedrunning. Res
 
 ## Requirements
 
-- **Windows 10 or 11** (x64 or ARM64; macOS/Linux are not supported)
-- **Java 17+** (needed to run the installer)
+- **Windows 10 or 11** (x64 or ARM64), or **macOS 13.4 or newer** (Apple Silicon or Intel, experimental). Linux is not supported
+- **Java 17+** (Windows only, needed to run the installer)
 - **Minecraft Java Edition**
 - **Supported launchers:** Prism Launcher, MultiMC, MCSRLauncher
 
@@ -34,7 +36,9 @@ A screen mirroring and overlay tool for Minecraft Java Edition speedrunning. Res
 
 You can download either the `.exe` or the `.jar` installer — both do the same thing.
 
-## Installing
+These files are for Windows. The macOS version has its own zip file, see [Installing on macOS](#installing-on-macos).
+
+## Installing on Windows
 
 > Prefer video? Check out the [video guide](https://www.youtube.com/watch?v=YqS-fxPx_jo)
 > If you're starting speedrunning from scratch, try the [full comprehensive setup guide](https://www.youtube.com/watch?v=l-q-_4R8_6M)
@@ -49,6 +53,27 @@ You can download either the `.exe` or the `.jar` installer — both do the same 
 > If your antivirus blocks the install, temporarily disable it and try again. Toolscreen uses DLL injection which may trigger false positives.
 5. Launch Minecraft and look for the Toolscreen popup in the top-left corner
 
+## Installing on macOS
+
+1. Get `Toolscreen-<version>-macos.zip`. If the [latest release](https://github.com/jojoe77777/Toolscreen/releases/latest) has none, [build it yourself](#macos)
+2. Unpack it and quit your launcher
+3. Open Terminal, type `bash ` with a space at the end, drag `install.sh` from the unpacked folder into the window and press Return
+4. Choose your instances from the list. MCSRLauncher instances are not in it: name the folder yourself with `bash install.sh <instance folder>`
+5. Start the game from the launcher and look for the Toolscreen popup in the top-left corner
+
+Apple has not notarized Toolscreen, so macOS puts the downloaded files in quarantine. `install.sh` removes that mark from Toolscreen's own files. It copies them to `~/.config/toolscreen/macos` and adds a wrapper command to each instance you choose. The old instance file stays next to the new one, with the ending `.before-toolscreen`.
+
+- **Another launcher:** run `install.sh` for any instance first, then add `-agentpath:/Users/<your name>/.config/toolscreen/macos/Toolscreen.dylib` to the Java arguments. Remove the argument before you uninstall Toolscreen, or the game does not start.
+- **One start without Toolscreen:** set the environment variable `TOOLSCREEN_DISABLE=1` in the instance settings.
+- **The popup does not appear:** look for lines with `[Toolscreen]` in the launcher's log. They say why the game started without it.
+- **Window overlays** need the Screen Recording permission in System Settings under Privacy & Security. Clicking and typing in an overlay also needs the Accessibility permission. macOS asks for both in the name of your launcher.
+
+Not supported on macOS:
+
+- A separate picture for OBS. OBS records what you see, so the settings "Only on OBS", "Only on my screen" and "Hide animations in game" are missing
+- Choosing what only the OBS Virtual Camera shows. The camera itself is meant to work with OBS 30 or newer
+- Settings for Windows itself, such as the Windows mouse speed and turning off Caps Lock
+
 ## Configuration
 
 Press <kbd>Ctrl</kbd> + <kbd>I</kbd> in fullscreen to open settings.
@@ -60,7 +85,9 @@ Hover over the `(?)` icons for tooltips explaining each setting.
 
 ## Uninstalling
 
-Double-click the Toolscreen installer (`.jar` or `.exe`) and select **Uninstall**.
+**Windows:** double-click the Toolscreen installer (`.jar` or `.exe`) and select **Uninstall**.
+
+**macOS:** quit your launcher and run `bash install.sh --uninstall`. To turn Toolscreen off for one instance only, run `bash install.sh --remove <instance folder>`.
 
 ## Sponsors
 
@@ -97,6 +124,8 @@ Need help or want to share your setup? Join the [Discord server](https://discord
 
 ## Building
 
+### Windows
+
 Run the manual `Build Liblogger` GitHub Actions workflow once to publish the reusable logger assets. That workflow builds Linux `x64`/`x86`/`arm64`/`arm32`, Windows `x64`/`x86`/`arm64`, and a macOS universal `liblogger.dylib` containing both `x64` and `arm64`. The Windows x64 and ARM64 logger DLLs are code-signed. When you change `liblogger/`, raise the version in `liblogger/LibLoggerVersion.cmake` and run the workflow again before a release: the signed build stops while the published version differs, and other builds only warn.
 
 After that, run `build.bat` for x64 or `build.bat arm64` for ARM64. The script downloads the matching signed logger DLL and PDB, then stages them alongside the Toolscreen artifacts in `out/build/` or `out/build-arm64/` respectively.
@@ -110,3 +139,15 @@ For standalone logger artifacts on non-Windows hosts:
 
 - `liblogger/build.sh` builds the Linux `.so` outputs into `liblogger/dist/linux/`
 - `liblogger/build-macos.sh` builds the macOS `.dylib` output into `liblogger/dist/macos/`
+
+### macOS
+
+Install Xcode 26 or newer and a JDK, run `brew install cmake ninja`, and then:
+
+- `./build-macos.sh` builds `out/build-macos/bin/Release/Toolscreen.dylib` for Apple Silicon and Intel, with `liblogger.dylib` next to it
+- `./build-macos.sh debug` builds for this Mac's processor only
+- `./build-macos.sh --test --package` also runs the tests and writes the zip file to `out/package-macos/`
+
+Set `TOOLSCREEN_CODESIGN_IDENTITY` to sign the package with your own certificate. `scripts/macos/check_package.sh <package folder> <java home>` checks a package and loads it into Java.
+
+The code for each system lives in `src/platform/windows` and `src/platform/macos`. Everything else in `src` is shared and names neither system; `scripts/check_shared_code.py` checks that.

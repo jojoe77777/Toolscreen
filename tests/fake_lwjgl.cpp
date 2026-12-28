@@ -2,7 +2,7 @@
 // JNI_OnLoad when a thread ends, but it counts the threads instead of crashing. It has its own copy of the thread guard,
 // so it can also act as the second DLL that uses it.
 
-#include "common/lwjgl_thread_guard.h"
+#include "platform/windows/lwjgl_thread_guard.h"
 
 namespace {
 int g_vm = 0;

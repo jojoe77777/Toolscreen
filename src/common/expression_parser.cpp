@@ -1,4 +1,5 @@
 #include "expression_parser.h"
+#include "common/number_text.h"
 
 #include <algorithm>
 #include <cctype>
@@ -92,7 +93,7 @@ public:
                 ++m_pos;
             }
             const std::string numStr = m_input.substr(start, m_pos - start);
-            return ExprToken(ExprTokenKind::Number, numStr, std::stod(numStr));
+            return ExprToken(ExprTokenKind::Number, numStr, ParseDouble(numStr));
         }
 
         if (std::isalpha(static_cast<unsigned char>(c)) || c == '_') {
@@ -376,7 +377,7 @@ bool ValidateExpression(const std::string& expr, std::string& errorOut) {
         }
     } catch (const std::exception& ex) {
         // Tokenization can fail before ExpressionParser::validate() starts
-        // (for example, std::stod(".") or an out-of-range numeric literal).
+        // (for example, ParseDouble(".") or an out-of-range numeric literal).
         errorOut = ex.what();
         return false;
     }

@@ -85,6 +85,32 @@
         "TOOLSCREEN_ENABLE_JAR_PACKAGING": "OFF",
         "TOOLSCREEN_ENABLE_NINJABRAIN_API_MANUAL_TESTS": "ON"
       }
+    },
+    {
+      "name": "macos-release",
+      "displayName": "macOS universal",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/out/build-macos",
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Darwin"
+      },
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "CMAKE_OSX_ARCHITECTURES": "arm64;x86_64",
+        "CMAKE_OSX_DEPLOYMENT_TARGET": "13.4"
+      }
+    },
+    {
+      "name": "macos-debug",
+      "displayName": "macOS debug, only this Mac's processor",
+      "inherits": "macos-release",
+      "binaryDir": "${sourceDir}/out/build-macos-debug",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug",
+        "CMAKE_OSX_ARCHITECTURES": ""
+      }
     }
   ],
   "buildPresets": [
@@ -150,6 +176,16 @@
       "displayName": "ARM64 Debug Manual Ninjabrain Tests",
       "configurePreset": "vs2022-arm64-ninjabrain-manual-tests",
       "configuration": "Debug"
+    },
+    {
+      "name": "macos-release",
+      "displayName": "macOS Release",
+      "configurePreset": "macos-release"
+    },
+    {
+      "name": "macos-debug",
+      "displayName": "macOS Debug",
+      "configurePreset": "macos-debug"
     }
   ],
   "testPresets": [
@@ -257,6 +293,22 @@
           "name": "^toolscreen_ninjabrain_"
         }
       },
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "macos-release",
+      "displayName": "macOS Release Tests",
+      "configurePreset": "macos-release",
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "macos-debug",
+      "displayName": "macOS Debug Tests",
+      "configurePreset": "macos-debug",
       "output": {
         "outputOnFailure": true
       }

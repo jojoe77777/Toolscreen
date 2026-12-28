@@ -5,7 +5,6 @@
 #include "features/browser_overlay.h"
 #include "gui/gui.h"
 #include "imgui_impl_opengl3.h"
-#include "imgui_impl_win32.h"
 #include "imgui_stdlib.h"
 #include "common/profiler.h"
 #include "render/render.h"
@@ -13,13 +12,11 @@
 #include "common/utils.h"
 #include "features/window_overlay.h"
 #include <GL/glew.h>
-#include <Shlwapi.h>
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <cctype>
 #include <chrono>
-#include <commdlg.h>
 #include <filesystem>
 #include <fstream>
 #include <future>
@@ -148,14 +145,12 @@ struct ImagePickerResult {
 };
 
 std::string ValidateImageFile(const std::string& path, const std::wstring& toolscreenPath);
-ImagePickerResult OpenImagePickerAndValidate(HWND ownerHwnd, const std::wstring& initialDir, const std::wstring& toolscreenPath);
+ImagePickerResult OpenImagePickerAndValidate(const std::wstring& initialDir, const std::wstring& toolscreenPath);
 void ClearExpiredImageErrors();
 void SetImageError(const std::string& key, const std::string& error);
 std::string GetImageError(const std::string& key);
 void ClearImageError(const std::string& key);
 
-void StartAsyncImagePicker(const std::string& pickerId, const std::wstring& initialDir);
-bool CheckAsyncImagePicker(const std::string& pickerId, std::string& outPath, std::string& outError);
 
 
 bool HasDuplicateModeName(const std::string& name, size_t currentIndex);

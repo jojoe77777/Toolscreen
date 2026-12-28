@@ -258,18 +258,22 @@ if (BeginSelectableSettingsNestedTabItem(trc("ninjabrain.title"))) {
                 changed = true;
             }
         }
-        if (ImGui::Checkbox((std::string(trc("ninjabrain.only_on_my_screen")) + "##nb").c_str(), &nb.onlyOnMyScreen)) {
-            if (nb.onlyOnMyScreen) nb.onlyOnObs = false;
-            changed = true;
+        if (ShowSeparateCapture(nb.onlyOnMyScreen)) {
+            if (ImGui::Checkbox((std::string(trc("ninjabrain.only_on_my_screen")) + "##nb").c_str(), &nb.onlyOnMyScreen)) {
+                if (nb.onlyOnMyScreen) nb.onlyOnObs = false;
+                changed = true;
+            }
+            if (ImGui::IsItemHovered())
+                ImGui::SetTooltip("%s", trc("ninjabrain.tooltip_only_on_my_screen"));
         }
-        if (ImGui::IsItemHovered())
-            ImGui::SetTooltip("%s", trc("ninjabrain.tooltip_only_on_my_screen"));
-        if (ImGui::Checkbox((std::string(trc("ninjabrain.only_on_obs")) + "##nb").c_str(), &nb.onlyOnObs)) {
-            if (nb.onlyOnObs) nb.onlyOnMyScreen = false;
-            changed = true;
+        if (ShowSeparateCapture(nb.onlyOnObs)) {
+            if (ImGui::Checkbox((std::string(trc("ninjabrain.only_on_obs")) + "##nb").c_str(), &nb.onlyOnObs)) {
+                if (nb.onlyOnObs) nb.onlyOnMyScreen = false;
+                changed = true;
+            }
+            if (ImGui::IsItemHovered())
+                ImGui::SetTooltip("%s", trc("ninjabrain.tooltip_only_on_obs"));
         }
-        if (ImGui::IsItemHovered())
-            ImGui::SetTooltip("%s", trc("ninjabrain.tooltip_only_on_obs"));
         if (ImGui::Checkbox((std::string(trc("ninjabrain.hide_if_stale")) + "##nb").c_str(), &nb.hideIfStale)) {
             changed = true;
         }
@@ -512,7 +516,7 @@ if (BeginSelectableSettingsNestedTabItem(trc("ninjabrain.title"))) {
                         if (ImGui::Checkbox("##show", &show)) { col.show = show; changed = true; }
 
                         ImGui::TableSetColumnIndex(2);
-                        char buf[32]; strncpy_s(buf, col.header.c_str(), sizeof(buf) - 1);
+                        char buf[32]; snprintf(buf, sizeof(buf), "%s", col.header.c_str());
                         ImGui::SetNextItemWidth(-1);
                         if (ImGui::InputText("##hdr", buf, sizeof(buf))) { col.header = buf; changed = true; }
 

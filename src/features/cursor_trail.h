@@ -3,7 +3,8 @@
 #include <algorithm>
 #include <cstdint>
 #include <vector>
-#include <windows.h>
+
+#include "platform/platform_types.h"
 
 struct CursorTrailConfig;
 
@@ -32,4 +33,4 @@ inline CursorTrailSteps PlaceCursorTrailStamps(float distance, float spacing, in
 constexpr int kCursorTrailDotSize = 64;
 std::vector<unsigned char> BuildCursorTrailDot(); // RGBA
 
-void RenderCursorTrail(HWND hwnd, int windowWidth, int windowHeight, const CursorTrailConfig& cfg, uint64_t frameTag = 0);
+void RenderCursorTrail(platform::WindowHandle window, int windowWidth, int windowHeight, const CursorTrailConfig& cfg, uint64_t frameTag = 0);

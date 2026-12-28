@@ -1,7 +1,8 @@
 #pragma once
 
 
-#include <Windows.h>
+#include "platform/key_codes.h"
+
 #include <string>
 #include <vector>
 
@@ -205,15 +206,15 @@ constexpr bool KEY_REBIND_ENABLED = true;
 constexpr bool KEY_REBIND_TRIGGER_OUTPUT_DISABLED = false;
 constexpr bool KEY_REBIND_USE_CUSTOM_OUTPUT = false;
 constexpr bool KEY_REBIND_BASE_OUTPUT_DISABLED = false;
-constexpr DWORD KEY_REBIND_CUSTOM_OUTPUT_VK = 0;
-constexpr DWORD KEY_REBIND_CUSTOM_OUTPUT_UNICODE = 0;
-constexpr DWORD KEY_REBIND_CUSTOM_OUTPUT_SCANCODE = 0;
+constexpr KeyCode KEY_REBIND_CUSTOM_OUTPUT_VK = 0;
+constexpr KeyCode KEY_REBIND_CUSTOM_OUTPUT_UNICODE = 0;
+constexpr KeyCode KEY_REBIND_CUSTOM_OUTPUT_SCANCODE = 0;
 constexpr bool KEY_REBIND_BASE_OUTPUT_SHIFTED = false;
 constexpr bool KEY_REBIND_SHIFT_LAYER_ENABLED = false;
 constexpr bool KEY_REBIND_SHIFT_LAYER_USES_CAPS_LOCK = false;
 constexpr bool KEY_REBIND_SHIFT_LAYER_OUTPUT_DISABLED = false;
-constexpr DWORD KEY_REBIND_SHIFT_LAYER_OUTPUT_VK = 0;
-constexpr DWORD KEY_REBIND_SHIFT_LAYER_OUTPUT_UNICODE = 0;
+constexpr KeyCode KEY_REBIND_SHIFT_LAYER_OUTPUT_VK = 0;
+constexpr KeyCode KEY_REBIND_SHIFT_LAYER_OUTPUT_UNICODE = 0;
 constexpr bool KEY_REBIND_SHIFT_LAYER_OUTPUT_SHIFTED = false;
 
 constexpr bool KEY_REBINDS_ENABLED = false;
@@ -223,13 +224,11 @@ constexpr int KEY_REBINDS_INDICATOR_MODE = 0;
 constexpr int KEY_REBINDS_INDICATOR_POSITION = 1;
 constexpr bool KEY_REBINDS_ALLOW_SYSTEM_ALT_F4 = false;
 constexpr bool KEY_REBINDS_SUPPRESS_CAPS_LOCK_TOGGLE = false;
-inline std::vector<DWORD> GetDefaultKeyRebindsToggleHotkey() { return {}; }
+inline std::vector<KeyCode> GetDefaultKeyRebindsToggleHotkey() { return {}; }
 
 constexpr int DEFAULT_CONFIG_VERSION = 6;
 inline const std::string CONFIG_DEFAULT_MODE = "Fullscreen";
 inline const std::string CONFIG_FONT_PATH = "fonts/OpenSans-Regular.ttf";
-inline const std::string CONFIG_FALLBACK_FONT_PATH = R"(c:\Windows\Fonts\Arial.ttf)";
-inline const std::string CONFIG_DEFAULT_GUI_FONT_PATH = CONFIG_FALLBACK_FONT_PATH;
 constexpr float CONFIG_GUI_FONT_SCALE = 1.0f;
 inline const std::string CONFIG_LANG = "en";
 constexpr int CONFIG_FPS_LIMIT = 0;
@@ -261,16 +260,16 @@ constexpr float STARTUP_INDICATOR_SCALE_MAX = 5.0f;
 inline const std::string CONFIG_MIRROR_MATCH_COLORSPACE = "Auto";
 inline const std::string CONFIG_NINJABRAIN_API_BASE_URL = "http://127.0.0.1:52533";
 
-constexpr DWORD CONFIG_GUI_HOTKEY_MODIFIER = VK_LCONTROL;
-constexpr DWORD CONFIG_GUI_HOTKEY_KEY = 'I';
-inline std::vector<DWORD> GetDefaultGuiHotkey() { return { CONFIG_GUI_HOTKEY_MODIFIER, CONFIG_GUI_HOTKEY_KEY }; }
+constexpr KeyCode CONFIG_GUI_HOTKEY_MODIFIER = Key::LeftControl;
+constexpr KeyCode CONFIG_GUI_HOTKEY_KEY = 'I';
+inline std::vector<KeyCode> GetDefaultGuiHotkey() { return { CONFIG_GUI_HOTKEY_MODIFIER, CONFIG_GUI_HOTKEY_KEY }; }
 
-inline std::vector<DWORD> GetDefaultBorderlessHotkey() { return {}; }
+inline std::vector<KeyCode> GetDefaultBorderlessHotkey() { return {}; }
 constexpr bool CONFIG_AUTO_BORDERLESS = false;
 
-inline std::vector<DWORD> GetDefaultImageOverlaysHotkey() { return {}; }
-inline std::vector<DWORD> GetDefaultWindowOverlaysHotkey() { return {}; }
-inline std::vector<DWORD> GetDefaultNinjabrainOverlayHotkey() { return {}; }
+inline std::vector<KeyCode> GetDefaultImageOverlaysHotkey() { return {}; }
+inline std::vector<KeyCode> GetDefaultWindowOverlaysHotkey() { return {}; }
+inline std::vector<KeyCode> GetDefaultNinjabrainOverlayHotkey() { return {}; }
 
 inline const std::string GAME_TRANSITION_CUT = "Cut";
 inline const std::string GAME_TRANSITION_BOUNCE = "Bounce";

@@ -4,22 +4,19 @@
 #include "common/profiler.h"
 #include "render/render.h"
 #include "common/utils.h"
-#include <GL/wglew.h>
+#include "platform/crash_handler.h"
+#include "platform/game_window.h"
+#include "platform/gl_platform.h"
+#include "platform/window_capture.h"
 #include <algorithm>
 #include <cmath>
-#include <dwmapi.h>
 #include <iostream>
 #include <memory>
 #include <mutex>
 #include <shared_mutex>
+#include <sstream>
 #include <tuple>
-
-#pragma comment(lib, "dwmapi.lib")
-#pragma comment(lib, "msimg32.lib")
-
-#ifndef DWMWA_CLOAKED
-#define DWMWA_CLOAKED 14
-#endif
+#include <utility>
 
 // Global variables for window overlay cache and thread management
 std::map<std::string, std::shared_ptr<WindowOverlayCacheEntry>> g_windowOverlayCache;
@@ -45,43 +42,12 @@ constexpr size_t kMaxWindowCaptureBytes = 100 * 1024 * 1024;
 constexpr auto kWindowCapturePassInterval = std::chrono::milliseconds(16);
 constexpr auto kMinWindowCapturePause = std::chrono::milliseconds(4);
 
-WindowOverlayCacheEntry::~WindowOverlayCacheEntry() {
-    if (hBitmap) {
-        DeleteObject(hBitmap);
-        hBitmap = NULL;
-    }
-    if (hdcMem) {
-        DeleteDC(hdcMem);
-        hdcMem = NULL;
-    }
-    if (pixelData) {
-        delete[] pixelData;
-        pixelData = nullptr;
-    }
-    // Note: OpenGL texture cleanup should be done on the OpenGL thread
-}
-
-std::string GetExecutableNameFromWindow(HWND hwnd);
-
-static std::string GetWindowTitleUtf8(HWND hwnd) {
-    wchar_t title[256] = {};
-    return WideToUtf8(std::wstring(title, GetWindowTextW(hwnd, title, static_cast<int>(std::size(title)))));
-}
-
-static std::string GetWindowClassUtf8(HWND hwnd) {
-    wchar_t className[256] = {};
-    return WideToUtf8(std::wstring(className, GetClassNameW(hwnd, className, static_cast<int>(std::size(className)))));
-}
-
 // Older versions read window text in the ANSI code page and wrote those bytes to config.toml as if they were UTF-8.
 // Returns what such a config holds for this text after it was saved and loaded.
 static std::string GetLegacySavedWindowText(const std::string& text) {
     if (std::all_of(text.begin(), text.end(), [](unsigned char c) { return c < 0x80; })) { return text; }
 
-    const std::wstring wide = Utf8ToWide(text);
-    const int size = WideCharToMultiByte(CP_ACP, 0, wide.data(), static_cast<int>(wide.size()), NULL, 0, NULL, NULL);
-    std::string ansi((std::max)(0, size), '\0');
-    WideCharToMultiByte(CP_ACP, 0, wide.data(), static_cast<int>(wide.size()), ansi.data(), size, NULL, NULL);
+    const std::string ansi = platform::ToLegacyText(text);
 
     try {
         toml::table saved;
@@ -97,82 +63,47 @@ bool MatchesSavedWindowText(const std::string& savedText, const std::string& cur
     return !savedText.empty() && (savedText == currentText || savedText == GetLegacySavedWindowText(currentText));
 }
 
-HWND FindWindowByTitleAndClass(const std::string& title, const std::string& className, const std::string& executableName = "",
-                               const std::string& matchPriority = "title") {
-    struct EnumData {
-        std::string targetTitle;
-        std::string targetClass;
-        std::string targetExecutable;
-        std::string matchPriority;
-        HWND exactMatch = nullptr;
-        HWND legacyTitleMatch = nullptr;
-        HWND classMatch = nullptr;
-        HWND executableMatch = nullptr;
-    };
+static platform::ForeignWindowId FindWindowByTitleAndClass(const std::string& title, const std::string& className, const std::string& executableName,
+                                                           const std::string& matchPriority) {
+    platform::ForeignWindowId exactMatch = platform::kNoForeignWindow;
+    platform::ForeignWindowId legacyTitleMatch = platform::kNoForeignWindow;
+    platform::ForeignWindowId classMatch = platform::kNoForeignWindow;
+    platform::ForeignWindowId executableMatch = platform::kNoForeignWindow;
 
-    EnumData data{ title, className, executableName, matchPriority };
+    platform::VisitForeignWindows([&](platform::ForeignWindowId id, const std::string& windowTitle, const std::string& windowClass) {
+        const bool isTitleMatch = !title.empty() && windowTitle == title;
 
-    EnumWindows(
-        [](HWND hwnd, LPARAM lParam) -> BOOL {
-            EnumData* data = reinterpret_cast<EnumData*>(lParam);
+        const bool isClassMatch = MatchesSavedWindowText(className, windowClass);
 
-            HWND gameHwnd = g_minecraftHwnd.load(std::memory_order_relaxed);
-            if (gameHwnd && hwnd == gameHwnd) { return TRUE; }
-            DWORD pid = 0;
-            GetWindowThreadProcessId(hwnd, &pid);
-            if (pid != 0 && pid == GetCurrentProcessId()) { return TRUE; }
+        const bool isExecutableMatch =
+            matchPriority == "title_executable" && MatchesSavedWindowText(executableName, platform::GetForeignWindowExecutable(id));
 
-            // Skip invisible windows
-            if (!IsWindowVisible(hwnd)) { return TRUE; }
+        if (isTitleMatch) {
+            exactMatch = id;
+            return false;
+        }
 
-            std::string title = GetWindowTitleUtf8(hwnd);
-            std::string className = GetWindowClassUtf8(hwnd);
+        if (!legacyTitleMatch && MatchesSavedWindowText(title, windowTitle)) { legacyTitleMatch = id; }
 
-            bool titleMatch = !data->targetTitle.empty() && title == data->targetTitle;
+        if (isClassMatch && !classMatch) { classMatch = id; }
 
-            bool classMatch = MatchesSavedWindowText(data->targetClass, className);
+        if (isExecutableMatch && !executableMatch) { executableMatch = id; }
 
-            bool executableMatch = data->matchPriority == "title_executable" &&
-                                   MatchesSavedWindowText(data->targetExecutable, GetExecutableNameFromWindow(hwnd));
+        return true;
+    });
 
-            if (titleMatch) {
-                data->exactMatch = hwnd;
-                return FALSE;
-            }
+    if (exactMatch) { return exactMatch; }
 
-            if (data->legacyTitleMatch == NULL && MatchesSavedWindowText(data->targetTitle, title)) { data->legacyTitleMatch = hwnd; }
+    if (legacyTitleMatch) { return legacyTitleMatch; }
 
-            if (classMatch && data->classMatch == NULL) { data->classMatch = hwnd; }
+    if (matchPriority == "title_class" && classMatch) { return classMatch; }
 
-            if (executableMatch && data->executableMatch == NULL) { data->executableMatch = hwnd; }
+    if (matchPriority == "title_executable" && executableMatch) { return executableMatch; }
 
-            return TRUE;
-        },
-        reinterpret_cast<LPARAM>(&data));
-
-    if (data.exactMatch) { return data.exactMatch; }
-
-    if (data.legacyTitleMatch) { return data.legacyTitleMatch; }
-
-    if (matchPriority == "title_class" && data.classMatch) { return data.classMatch; }
-
-    if (matchPriority == "title_executable" && data.executableMatch) { return data.executableMatch; }
-
-    return NULL;
+    return platform::kNoForeignWindow;
 }
 
 std::atomic<bool> g_windowOverlaysInitialized{ false };
-
-static void ForceWindowOverlayRedraw(HWND targetHwnd) {
-    if (!targetHwnd || !IsWindow(targetHwnd)) { return; }
-
-    InvalidateRect(targetHwnd, NULL, FALSE);
-    RedrawWindow(targetHwnd, NULL, NULL, RDW_INVALIDATE | RDW_FRAME | RDW_ALLCHILDREN);
-
-    constexpr UINT kForceUpdateMessageTimeoutMs = 16;
-    SendMessageTimeoutW(targetHwnd, WM_PAINT, 0, 0, SMTO_ABORTIFHUNG | SMTO_NORMAL, kForceUpdateMessageTimeoutMs, nullptr);
-    SendMessageTimeoutW(targetHwnd, WM_CAPTURECHANGED, 0, 0, SMTO_ABORTIFHUNG | SMTO_NORMAL, kForceUpdateMessageTimeoutMs, nullptr);
-}
 
 // NOTE: This is called from the window capture background thread
 // to avoid blocking the render thread during expensive window searching
@@ -332,10 +263,10 @@ void UpdateAllWindowOverlays() {
         std::lock_guard<std::mutex> lock(g_windowOverlayCacheMutex);
 
         for (auto& [overlayId, entry] : g_windowOverlayCache) {
-            HWND target = entry->targetWindow.load(std::memory_order_relaxed);
-            if (target && !IsWindow(target)) {
-                entry->targetWindow.store(NULL, std::memory_order_relaxed);
-                target = NULL;
+            platform::ForeignWindowId target = entry->targetWindow.load(std::memory_order_relaxed);
+            if (target && !platform::IsForeignWindowAlive(target)) {
+                entry->targetWindow.store(platform::kNoForeignWindow, std::memory_order_relaxed);
+                target = platform::kNoForeignWindow;
             }
 
             if (!target) {
@@ -352,7 +283,8 @@ void UpdateAllWindowOverlays() {
     }
 
     for (const auto& search : searchesToRun) {
-        HWND found = FindWindowByTitleAndClass(search.windowTitle, search.windowClass, search.executableName, search.windowMatchPriority);
+        const platform::ForeignWindowId found =
+            FindWindowByTitleAndClass(search.windowTitle, search.windowClass, search.executableName, search.windowMatchPriority);
 
         std::lock_guard<std::mutex> lock(g_windowOverlayCacheMutex);
         auto it = g_windowOverlayCache.find(search.overlayId);
@@ -425,8 +357,10 @@ void UpdateWindowOverlay(const std::string& overlayId) {
     WindowOverlayCacheEntry& entry = *it->second;
 
     {
-        HWND target = entry.targetWindow.load(std::memory_order_relaxed);
-        if (target && !IsWindow(target)) { entry.targetWindow.store(NULL, std::memory_order_relaxed); }
+        const platform::ForeignWindowId target = entry.targetWindow.load(std::memory_order_relaxed);
+        if (target && !platform::IsForeignWindowAlive(target)) {
+            entry.targetWindow.store(platform::kNoForeignWindow, std::memory_order_relaxed);
+        }
     }
 
     // Mark for update - the background thread will find the window
@@ -436,6 +370,12 @@ void UpdateWindowOverlay(const std::string& overlayId) {
 }
 
 bool TryGetWindowOverlayStatus(const WindowOverlayConfig& config, WindowOverlayStatus& outStatus) {
+    // macOS hides the window titles without it, so the search would never end.
+    if (!platform::HasWindowCapturePermission()) {
+        outStatus = WindowOverlayStatus::PermissionDenied;
+        return true;
+    }
+
     std::unique_lock<std::mutex> lock(g_windowOverlayCacheMutex, std::try_to_lock);
     if (!lock.owns_lock()) { return false; }
 
@@ -444,9 +384,9 @@ bool TryGetWindowOverlayStatus(const WindowOverlayConfig& config, WindowOverlayS
     if (it == g_windowOverlayCache.end() || !it->second) { return true; }
 
     const WindowOverlayCacheEntry& entry = *it->second;
-    const HWND target = entry.targetWindow.load(std::memory_order_relaxed);
+    const platform::ForeignWindowId target = entry.targetWindow.load(std::memory_order_relaxed);
     // Other window names mean that the capture thread has not followed the config yet.
-    if (target && IsWindow(target) && entry.windowTitle == config.windowTitle && entry.windowClass == config.windowClass &&
+    if (target && platform::IsForeignWindowAlive(target) && entry.windowTitle == config.windowTitle && entry.windowClass == config.windowClass &&
         entry.executableName == config.executableName) {
         outStatus = entry.captureStatus.load(std::memory_order_relaxed);
     }
@@ -455,14 +395,6 @@ bool TryGetWindowOverlayStatus(const WindowOverlayConfig& config, WindowOverlayS
 
 bool IsWindowCaptureTooLarge(int width, int height) {
     return static_cast<size_t>(width) * static_cast<size_t>(height) * 4 >= kMaxWindowCaptureBytes;
-}
-
-bool IsWindowResponding(HWND hwnd) {
-    if (IsHungAppWindow(hwnd)) { return false; }
-    constexpr UINT kResponseTimeoutMs = 500;
-    SetLastError(ERROR_SUCCESS);
-    return SendMessageTimeoutW(hwnd, WM_NULL, 0, 0, SMTO_ABORTIFHUNG | SMTO_NORMAL, kResponseTimeoutMs, nullptr) != 0 ||
-           GetLastError() != ERROR_TIMEOUT;
 }
 
 static std::chrono::microseconds GetWindowCaptureInterval(const WindowOverlayCacheEntry& entry, const WindowOverlayConfig& config) {
@@ -507,35 +439,90 @@ static void PublishWindowCaptureErrorFrame(WindowOverlayCacheEntry& entry) {
     entry.hasNewFrame.store(true, std::memory_order_release);
 }
 
+// Copies a captured image into the write buffer as RGBA and hands it to the render thread.
+static void PublishWindowCapture(WindowOverlayCacheEntry& entry, const WindowOverlayConfig& config, const platform::WindowCaptureImage& image) {
+    if (!entry.writeBuffer->pixelData || entry.writeBuffer->width != image.width || entry.writeBuffer->height != image.height) {
+        if (entry.writeBuffer->pixelData) {
+            delete[] entry.writeBuffer->pixelData;
+            entry.writeBuffer->pixelData = nullptr;
+        }
+        entry.writeBuffer->width = image.width;
+        entry.writeBuffer->height = image.height;
+        size_t bufferSize = static_cast<size_t>(image.width) * static_cast<size_t>(image.height) * 4;
+        entry.writeBuffer->pixelData = new (std::nothrow) unsigned char[bufferSize];
+    }
+    if (!entry.writeBuffer->pixelData) { return; }
+
+    const int totalPixels = image.width * image.height;
+
+    if (image.drawn && config.enableColorKey && !config.colorKeys.empty()) {
+        for (int i = 0; i < totalPixels; i++) {
+            const unsigned char* source = &image.bgra[i * 4];
+            unsigned char* pixel = &entry.writeBuffer->pixelData[i * 4];
+            pixel[0] = source[2];
+            pixel[1] = source[1];
+            pixel[2] = source[0];
+
+            float r = pixel[0] / 255.0f;
+            float g = pixel[1] / 255.0f;
+            float b = pixel[2] / 255.0f;
+
+            bool matchesAnyKey = false;
+            for (const auto& key : config.colorKeys) {
+                float dr = r - key.color.r;
+                float dg = g - key.color.g;
+                float db = b - key.color.b;
+                float distanceSq = dr * dr + dg * dg + db * db;
+                float sensitivitySq = key.sensitivity * key.sensitivity;
+
+                if (distanceSq <= sensitivitySq) {
+                    matchesAnyKey = true;
+                    break;
+                }
+            }
+
+            pixel[3] = matchesAnyKey ? 0 : image.hasAlpha ? source[3] : 255;
+        }
+    } else {
+        for (int i = 0; i < totalPixels; i++) {
+            const unsigned char* source = &image.bgra[i * 4];
+            unsigned char* pixel = &entry.writeBuffer->pixelData[i * 4];
+            pixel[0] = source[2];
+            pixel[1] = source[1];
+            pixel[2] = source[0];
+            pixel[3] = image.hasAlpha ? source[3] : 255;
+        }
+    }
+
+    // Swap write and ready buffers under lock, then signal new frame available
+    std::lock_guard<std::mutex> lock(entry.swapMutex);
+    entry.writeBuffer.swap(entry.readyBuffer);
+    // Signal that a new frame is available for the render thread
+    entry.hasNewFrame.store(true, std::memory_order_release);
+}
+
 bool CaptureWindowContent(WindowOverlayCacheEntry& entry, const WindowOverlayConfig& config) {
     std::lock_guard<std::mutex> lock(entry.captureMutex);
 
-    HWND targetHwnd = entry.targetWindow.load(std::memory_order_relaxed);
-    if (!targetHwnd || !IsWindow(targetHwnd)) { return false; }
-    if (!IsWindowVisible(targetHwnd)) {
+    platform::ForeignWindowId target = entry.targetWindow.load(std::memory_order_relaxed);
+    if (!target || !platform::IsForeignWindowAlive(target)) {
+        if (entry.capturer) { entry.capturer->Suspend(); }
+        return false;
+    }
+    if (!platform::IsForeignWindowShown(target)) {
         entry.captureStatus.store(WindowOverlayStatus::NotShown, std::memory_order_relaxed);
         return false;
     }
 
-    {
-        HWND gameHwnd = g_minecraftHwnd.load(std::memory_order_relaxed);
-        if (gameHwnd && targetHwnd == gameHwnd) {
-            Log("[WindowOverlay] Refusing to capture the game window (self-capture). Clearing target.");
-            entry.targetWindow.store(NULL, std::memory_order_relaxed);
-            entry.needsUpdate.store(true, std::memory_order_relaxed);
-            entry.lastSearchTime = std::chrono::steady_clock::now() - std::chrono::seconds(100);
-            return false;
-        }
-
-        DWORD pid = 0;
-        GetWindowThreadProcessId(targetHwnd, &pid);
-        if (pid != 0 && pid == GetCurrentProcessId()) {
-            Log("[WindowOverlay] Refusing to capture a same-process window (self-capture). Clearing target.");
-            entry.targetWindow.store(NULL, std::memory_order_relaxed);
-            entry.needsUpdate.store(true, std::memory_order_relaxed);
-            entry.lastSearchTime = std::chrono::steady_clock::now() - std::chrono::seconds(100);
-            return false;
-        }
+    if (platform::IsForeignWindowOfThisProcess(target)) {
+        // Only Windows uses one kind of id for both.
+        const bool isGameWindow = target == reinterpret_cast<platform::ForeignWindowId>(platform::GetGameWindow());
+        Log(isGameWindow ? "[WindowOverlay] Refusing to capture the game window (self-capture). Clearing target."
+                         : "[WindowOverlay] Refusing to capture a same-process window (self-capture). Clearing target.");
+        entry.targetWindow.store(platform::kNoForeignWindow, std::memory_order_relaxed);
+        entry.needsUpdate.store(true, std::memory_order_relaxed);
+        entry.lastSearchTime = std::chrono::steady_clock::now() - std::chrono::seconds(100);
+        return false;
     }
 
     auto now = std::chrono::steady_clock::now();
@@ -550,8 +537,8 @@ bool CaptureWindowContent(WindowOverlayCacheEntry& entry, const WindowOverlayCon
     entry.lastCaptureTime = config.fpsExact ? GetScheduledWindowCaptureTime(entry.lastCaptureTime, now, captureInterval) : now;
     entry.needsUpdate.store(false, std::memory_order_relaxed);
 
-    targetHwnd = entry.targetWindow.load(std::memory_order_relaxed);
-    if (!targetHwnd || !IsWindow(targetHwnd)) { return false; }
+    target = entry.targetWindow.load(std::memory_order_relaxed);
+    if (!target || !platform::IsForeignWindowAlive(target)) { return false; }
 
     struct StatusOnExit {
         std::atomic<WindowOverlayStatus>& target;
@@ -559,217 +546,74 @@ bool CaptureWindowContent(WindowOverlayCacheEntry& entry, const WindowOverlayCon
         ~StatusOnExit() { target.store(value, std::memory_order_relaxed); }
     } status{ entry.captureStatus };
 
-    BOOL isCloaked = FALSE;
-    HRESULT hr = DwmGetWindowAttribute(targetHwnd, DWMWA_CLOAKED, &isCloaked, sizeof(isCloaked));
-    bool windowIsCloaked = SUCCEEDED(hr) && isCloaked;
-    bool windowIsIconic = IsIconic(targetHwnd);
-    if (windowIsIconic) { status.value = WindowOverlayStatus::NotShown; }
+    if (!entry.capturer) { entry.capturer = platform::CreateWindowCapturer(); }
+    const platform::WindowCaptureOptions options{ config.captureMethod, config.captureWindowFrame, config.forceUpdate,
+                                                  std::max(1, entry.fps.load(std::memory_order_relaxed)) };
+    platform::WindowCaptureImage image;
+    const platform::WindowCaptureResult result = entry.capturer->Capture(target, options, image);
 
-    // We avoid it for cloaked/iconic windows since they may not render properly
-    bool shouldAvoidPrintWindow = windowIsCloaked || windowIsIconic;
+    if (image.minimized) { status.value = WindowOverlayStatus::NotShown; }
 
-    if (config.captureMethod != "BitBlt" && !shouldAvoidPrintWindow) {
-        const auto checkStart = std::chrono::steady_clock::now();
-        const bool fullCheck = checkStart >= entry.nextResponseCheck;
-        const bool responding = fullCheck ? IsWindowResponding(targetHwnd) : !IsHungAppWindow(targetHwnd);
-        const auto checkEnd = std::chrono::steady_clock::now();
-        if (!responding) {
-            status.value = WindowOverlayStatus::NotResponding;
-            entry.notRespondingUntil = checkEnd + std::chrono::seconds(1);
-            return false;
-        }
-        // A program that handles messages once per frame answers late, so asking it before every capture would slow the captures down.
-        if (fullCheck && checkEnd - checkStart > std::chrono::milliseconds(2)) {
-            entry.nextResponseCheck = checkEnd + std::chrono::seconds(1);
-        }
-    }
-
-    if (config.forceUpdate) { ForceWindowOverlayRedraw(targetHwnd); }
-
-    RECT clientRect;
-    if (!GetClientRect(targetHwnd, &clientRect)) { return false; }
-
-    int windowWidth = clientRect.right - clientRect.left;
-    int windowHeight = clientRect.bottom - clientRect.top;
-
-    if (windowWidth <= 0 || windowHeight <= 0) { return false; }
-
-    int captureWidth = windowWidth;
-    int captureHeight = windowHeight;
-
-    if (IsWindowCaptureTooLarge(captureWidth, captureHeight)) {
+    if (result == platform::WindowCaptureResult::TooLarge) {
         status.value = WindowOverlayStatus::TooLarge;
-        const bool newSize = entry.tooLargeWidth != captureWidth || entry.tooLargeHeight != captureHeight;
+        const bool newSize = entry.tooLargeWidth != image.width || entry.tooLargeHeight != image.height;
         if (newSize) {
-            entry.tooLargeWidth = captureWidth;
-            entry.tooLargeHeight = captureHeight;
-            Log("[WindowOverlay] The window of '" + config.name + "' is too large to capture: " + std::to_string(captureWidth) + "x" +
-                std::to_string(captureHeight));
+            entry.tooLargeWidth = image.width;
+            entry.tooLargeHeight = image.height;
+            Log("[WindowOverlay] The window of '" + config.name + "' is too large to capture: " + std::to_string(image.width) + "x" +
+                std::to_string(image.height));
         }
         if ((newSize || updateRequested) && config.captureMethod != "BitBlt") { PublishWindowCaptureErrorFrame(entry); }
         return false;
     }
-    entry.tooLargeWidth = 0;
-    entry.tooLargeHeight = 0;
+    if (image.width > 0 && image.height > 0) {
+        entry.tooLargeWidth = 0;
+        entry.tooLargeHeight = 0;
+    }
 
-    HDC hdcScreen = GetDC(NULL);
-    HDC hdcMem = CreateCompatibleDC(hdcScreen);
-
-    if (!hdcScreen || !hdcMem) {
-        if (hdcScreen) ReleaseDC(NULL, hdcScreen);
-        if (hdcMem) DeleteDC(hdcMem);
+    switch (result) {
+    case platform::WindowCaptureResult::Captured:
+        PublishWindowCapture(entry, config, image);
+        if (image.drawn && !image.minimized) { status.value = WindowOverlayStatus::Capturing; }
+        return true;
+    case platform::WindowCaptureResult::Unchanged:
+        status.value = WindowOverlayStatus::Capturing;
+        return true;
+    case platform::WindowCaptureResult::Pending:
+        status.value = WindowOverlayStatus::Unknown;
+        return false;
+    case platform::WindowCaptureResult::NotShown:
+        status.value = WindowOverlayStatus::NotShown;
+        return false;
+    case platform::WindowCaptureResult::NotResponding:
+        status.value = WindowOverlayStatus::NotResponding;
+        entry.notRespondingUntil = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+        return false;
+    case platform::WindowCaptureResult::PermissionDenied:
+        status.value = WindowOverlayStatus::PermissionDenied;
+        return false;
+    case platform::WindowCaptureResult::Failed:
+        // If Windows 10+ method failed and capture failed, show error texture
+        if (config.captureMethod != "BitBlt") { PublishWindowCaptureErrorFrame(entry); }
+        return false;
+    case platform::WindowCaptureResult::TooLarge:
+    case platform::WindowCaptureResult::NothingToCapture:
         return false;
     }
+    return false;
+}
 
-    HBITMAP hBitmap = CreateCompatibleBitmap(hdcScreen, captureWidth, captureHeight);
-    if (!hBitmap) {
-        ReleaseDC(NULL, hdcScreen);
-        DeleteDC(hdcMem);
-        return false;
+// Called when the overlays are hidden.
+static void SuspendWindowCaptures() {
+    std::vector<std::shared_ptr<WindowOverlayCacheEntry>> entries;
+    {
+        std::lock_guard<std::mutex> cacheLock(g_windowOverlayCacheMutex);
+        for (const auto& [overlayId, entry] : g_windowOverlayCache) { entries.push_back(entry); }
     }
-
-    HBITMAP hOldBitmap = (HBITMAP)SelectObject(hdcMem, hBitmap);
-
-    // If BitBlt/PrintWindow fails, we don't want uninitialized memory showing other windows
-    RECT clearRect = { 0, 0, captureWidth, captureHeight };
-    HBRUSH hBlackBrush = (HBRUSH)GetStockObject(DKGRAY_BRUSH);
-    FillRect(hdcMem, &clearRect, hBlackBrush);
-
-    int oldROP = SetROP2(hdcMem, R2_COPYPEN);
-
-    BOOL result = FALSE;
-    HDC hdcWindow = NULL;
-    bool usedPrintWindow = false;
-
-    if (config.captureMethod == "BitBlt") {
-        // Note: BitBlt requires GetDC which CAN cause flicker on some windows
-        hdcWindow = GetDC(targetHwnd);
-        if (hdcWindow) { result = BitBlt(hdcMem, 0, 0, captureWidth, captureHeight, hdcWindow, 0, 0, SRCCOPY); }
-    } else {
-        // Windows 10+ method (default): Uses PrintWindow with PW_RENDERFULLCONTENT
-        if (!shouldAvoidPrintWindow) {
-            result = PrintWindow(targetHwnd, hdcMem, PW_RENDERFULLCONTENT | (config.captureWindowFrame ? 0 : PW_CLIENTONLY));
-            usedPrintWindow = true;
-        }
-        if (!result) {
-            hdcWindow = GetDC(targetHwnd);
-            if (hdcWindow) { result = BitBlt(hdcMem, 0, 0, captureWidth, captureHeight, hdcWindow, 0, 0, SRCCOPY); }
-        }
+    for (const auto& entry : entries) {
+        std::lock_guard<std::mutex> lock(entry->captureMutex);
+        if (entry->capturer) { entry->capturer->Suspend(); }
     }
-
-    SetROP2(hdcMem, oldROP);
-
-    bool success = false;
-
-    // A buffer is also missing if there was not enough memory for it last time.
-    if (!entry.pixelData || entry.width != captureWidth || entry.height != captureHeight) {
-        if (entry.pixelData) {
-            delete[] entry.pixelData;
-            entry.pixelData = nullptr;
-        }
-        entry.width = captureWidth;
-        entry.height = captureHeight;
-        size_t bufferSize = static_cast<size_t>(captureWidth) * static_cast<size_t>(captureHeight) * 4;
-        entry.pixelData = new (std::nothrow) unsigned char[bufferSize];
-        if (!entry.pixelData) {
-            Log("[WindowOverlay] Not enough memory for a buffer of " + std::to_string(bufferSize) + " bytes");
-            SelectObject(hdcMem, hOldBitmap);
-            DeleteObject(hBitmap);
-            DeleteDC(hdcMem);
-            if (hdcWindow) { ReleaseDC(targetHwnd, hdcWindow); }
-            ReleaseDC(NULL, hdcScreen);
-            return false;
-        }
-    }
-
-    BITMAPINFO bmi = {};
-    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-    bmi.bmiHeader.biWidth = captureWidth;
-    bmi.bmiHeader.biHeight = -captureHeight;
-    bmi.bmiHeader.biPlanes = 1;
-    bmi.bmiHeader.biBitCount = 32;
-    bmi.bmiHeader.biCompression = BI_RGB;
-
-    int scanlines = GetDIBits(hdcScreen, hBitmap, 0, captureHeight, entry.pixelData, &bmi, DIB_RGB_COLORS);
-
-    if (scanlines == captureHeight) {
-        const int totalPixels = captureWidth * captureHeight;
-
-        if (result && config.enableColorKey && !config.colorKeys.empty()) {
-            for (int i = 0; i < totalPixels; i++) {
-                unsigned char* pixel = &entry.pixelData[i * 4];
-                std::swap(pixel[0], pixel[2]);
-
-                float r = pixel[0] / 255.0f;
-                float g = pixel[1] / 255.0f;
-                float b = pixel[2] / 255.0f;
-
-                bool matchesAnyKey = false;
-                for (const auto& key : config.colorKeys) {
-                    float dr = r - key.color.r;
-                    float dg = g - key.color.g;
-                    float db = b - key.color.b;
-                    float distanceSq = dr * dr + dg * dg + db * db;
-                    float sensitivitySq = key.sensitivity * key.sensitivity;
-
-                    if (distanceSq <= sensitivitySq) {
-                        matchesAnyKey = true;
-                        break;
-                    }
-                }
-
-                pixel[3] = matchesAnyKey ? 0 : 255;
-            }
-        } else {
-            for (int i = 0; i < totalPixels; i++) {
-                unsigned char* pixel = &entry.pixelData[i * 4];
-                std::swap(pixel[0], pixel[2]);
-                pixel[3] = 255;
-            }
-        }
-
-        success = true;
-    }
-
-    if (success) {
-        // Copy to write buffer for thread-safe transfer to render thread (OpenGL path)
-        if (!entry.writeBuffer->pixelData || entry.writeBuffer->width != entry.width || entry.writeBuffer->height != entry.height) {
-            if (entry.writeBuffer->pixelData) {
-                delete[] entry.writeBuffer->pixelData;
-                entry.writeBuffer->pixelData = nullptr;
-            }
-            entry.writeBuffer->width = entry.width;
-            entry.writeBuffer->height = entry.height;
-            size_t bufferSize = static_cast<size_t>(entry.width) * static_cast<size_t>(entry.height) * 4;
-            entry.writeBuffer->pixelData = new (std::nothrow) unsigned char[bufferSize];
-        }
-
-        if (entry.writeBuffer->pixelData && entry.pixelData) {
-            size_t copySize = static_cast<size_t>(entry.width) * static_cast<size_t>(entry.height) * 4;
-            memcpy(entry.writeBuffer->pixelData, entry.pixelData, copySize);
-
-            // Swap write and ready buffers under lock, then signal new frame available
-            {
-                std::lock_guard<std::mutex> lock(entry.swapMutex);
-                entry.writeBuffer.swap(entry.readyBuffer);
-                // Signal that a new frame is available for the render thread
-                entry.hasNewFrame.store(true, std::memory_order_release);
-            }
-        }
-    }
-
-    SelectObject(hdcMem, hOldBitmap);
-    DeleteObject(hBitmap);
-    DeleteDC(hdcMem);
-    if (hdcWindow) { ReleaseDC(targetHwnd, hdcWindow); }
-    ReleaseDC(NULL, hdcScreen);
-
-    if (success && result && !windowIsIconic) { status.value = WindowOverlayStatus::Capturing; }
-
-    // If Windows 10+ method failed and capture failed, show error texture
-    if (!success && config.captureMethod != "BitBlt") { PublishWindowCaptureErrorFrame(entry); }
-
-    return success;
 }
 
 const WindowOverlayConfig* FindWindowOverlayConfig(const std::string& overlayId) {
@@ -909,8 +753,7 @@ void CleanupWindowOverlayCacheEntry(const std::string& overlayId) {
 void CleanupWindowOverlayCache() {
     std::lock_guard<std::mutex> lock(g_windowOverlayCacheMutex);
 
-    HGLRC currentContext = wglGetCurrentContext();
-    if (currentContext) {
+    if (platform::gl::HasCurrentContext()) {
         for (auto& [id, entry] : g_windowOverlayCache) {
             if (entry && entry->glTextureId != 0) {
                 try {
@@ -930,8 +773,8 @@ std::atomic<bool> g_windowOverlayInteractionActive{ false };
 std::string g_focusedWindowOverlayName;
 std::mutex g_focusedWindowOverlayMutex;
 
-RECT GetWindowOverlayScreenRect(const WindowOverlayConfig& config, const ModeConfig& mode, const ModeViewportInfo& viewport, int croppedW,
-                                int croppedH, int screenWidth, int screenHeight) {
+ScreenRect GetWindowOverlayScreenRect(const WindowOverlayConfig& config, const ModeConfig& mode, const ModeViewportInfo& viewport, int croppedW,
+                                      int croppedH, int screenWidth, int screenHeight) {
     int displayW = (std::max)(1, static_cast<int>(croppedW * (config.separateScale ? config.scaleX : config.scale)));
     int displayH = (std::max)(1, static_cast<int>(croppedH * (config.separateScale ? config.scaleY : config.scale)));
     if (mode.relativeStretching && IsViewportRelativeAnchor(config.relativeTo) && viewport.valid && viewport.width > 0 &&
@@ -990,24 +833,24 @@ std::string GetWindowOverlayAtPoint(int x, int y, int screenWidth, int screenHei
     for (const auto& [overlayId, config] : activeOverlays) {
         int croppedW, croppedH;
         GetCroppedWindowOverlaySize(config, croppedW, croppedH);
-        const RECT rect = GetWindowOverlayScreenRect(config, *mode, viewport, croppedW, croppedH, screenWidth, screenHeight);
-        if (PtInRect(&rect, { x, y })) { return overlayId; }
+        const ScreenRect rect = GetWindowOverlayScreenRect(config, *mode, viewport, croppedW, croppedH, screenWidth, screenHeight);
+        if (IsInside({ x, y }, rect)) { return overlayId; }
     }
 
     return "";
 }
 
-HWND GetWindowOverlayHWND(const std::string& overlayName) {
+platform::ForeignWindowId GetWindowOverlayTarget(const std::string& overlayName) {
     std::lock_guard<std::mutex> lock(g_windowOverlayCacheMutex);
     auto it = g_windowOverlayCache.find(overlayName);
     if (it != g_windowOverlayCache.end() && it->second) { return it->second->targetWindow.load(std::memory_order_relaxed); }
-    return NULL;
+    return platform::kNoForeignWindow;
 }
 
 bool TranslateToWindowOverlayCoords(const std::string& overlayName, int screenX, int screenY, int screenWidth, int screenHeight, int& outX,
                                     int& outY) {
     int texWidth = 0, texHeight = 0;
-    HWND targetHwnd = NULL;
+    platform::ForeignWindowId target = platform::kNoForeignWindow;
 
     // Get config and texture dimensions (use snapshot for thread safety)
     auto translateSnap = GetConfigSnapshot();
@@ -1022,7 +865,7 @@ bool TranslateToWindowOverlayCoords(const std::string& overlayName, int screenX,
         if (it == g_windowOverlayCache.end() || !it->second) return false;
         texWidth = it->second->glTextureWidth;
         texHeight = it->second->glTextureHeight;
-        targetHwnd = it->second->targetWindow.load(std::memory_order_relaxed);
+        target = it->second->targetWindow.load(std::memory_order_relaxed);
     }
 
     if (texWidth <= 0 || texHeight <= 0) return false;
@@ -1032,7 +875,7 @@ bool TranslateToWindowOverlayCoords(const std::string& overlayName, int screenX,
     int croppedWidth = (std::max)(1, texWidth - cc.left - cc.right);
     int croppedHeight = (std::max)(1, texHeight - cc.top - cc.bottom);
 
-    const RECT rect = GetWindowOverlayScreenRect(config, *mode, GetCurrentModeViewport(), croppedWidth, croppedHeight, screenWidth, screenHeight);
+    const ScreenRect rect = GetWindowOverlayScreenRect(config, *mode, GetCurrentModeViewport(), croppedWidth, croppedHeight, screenWidth, screenHeight);
     float relX = static_cast<float>(screenX - rect.left) / (rect.right - rect.left);
     float relY = static_cast<float>(screenY - rect.top) / (rect.bottom - rect.top);
 
@@ -1044,29 +887,24 @@ bool TranslateToWindowOverlayCoords(const std::string& overlayName, int screenX,
 
     if (config.captureWindowFrame && config.captureMethod != "BitBlt") {
         // The capture starts at the window corner, but the target expects client coordinates.
-        RECT windowRect;
-        POINT clientOrigin = { 0, 0 };
-        if (GetWindowRect(targetHwnd, &windowRect) && ClientToScreen(targetHwnd, &clientOrigin)) {
-            outX -= clientOrigin.x - windowRect.left;
-            outY -= clientOrigin.y - windowRect.top;
-        }
+        int offsetX = 0, offsetY = 0;
+        platform::GetForeignWindowContentOffset(target, offsetX, offsetY);
+        outX -= offsetX;
+        outY -= offsetY;
     }
 
     return true;
 }
 
 void FocusWindowOverlay(const std::string& overlayName) {
-    HWND targetHwnd = GetWindowOverlayHWND(overlayName);
+    const platform::ForeignWindowId target = GetWindowOverlayTarget(overlayName);
 
     std::lock_guard<std::mutex> lock(g_focusedWindowOverlayMutex);
     g_focusedWindowOverlayName = overlayName;
     g_windowOverlayInteractionActive.store(true);
     Log("[WindowOverlay] Focused overlay for interaction: " + overlayName);
 
-    if (targetHwnd && IsWindow(targetHwnd)) {
-        PostMessage(targetHwnd, WM_SETFOCUS, 0, 0);
-        PostMessage(targetHwnd, WM_ACTIVATE, WA_ACTIVE, 0);
-    }
+    if (target && platform::IsForeignWindowAlive(target)) { platform::NotifyForeignWindowFocus(target, true); }
 }
 
 void UnfocusWindowOverlay() {
@@ -1081,13 +919,10 @@ void UnfocusWindowOverlay() {
         g_windowOverlayInteractionActive.store(false);
     }
 
-    // Get HWND outside the lock to avoid deadlock (GetWindowOverlayHWND acquires g_windowOverlayCacheMutex)
+    // Get the window outside the lock to avoid deadlock (GetWindowOverlayTarget acquires g_windowOverlayCacheMutex)
     if (!overlayToUnfocus.empty()) {
-        HWND targetHwnd = GetWindowOverlayHWND(overlayToUnfocus);
-        if (targetHwnd && IsWindow(targetHwnd)) {
-            PostMessage(targetHwnd, WM_KILLFOCUS, 0, 0);
-            PostMessage(targetHwnd, WM_ACTIVATE, WA_INACTIVE, 0);
-        }
+        const platform::ForeignWindowId target = GetWindowOverlayTarget(overlayToUnfocus);
+        if (target && platform::IsForeignWindowAlive(target)) { platform::NotifyForeignWindowFocus(target, false); }
     }
 }
 
@@ -1098,7 +933,7 @@ std::string GetFocusedWindowOverlayName() {
     return g_focusedWindowOverlayName;
 }
 
-bool ForwardMouseToWindowOverlay(UINT uMsg, int screenX, int screenY, WPARAM wParam, int screenWidth, int screenHeight) {
+bool ForwardMouseToWindowOverlay(const InputEvent& event, int screenX, int screenY, int screenWidth, int screenHeight) {
     if (!g_windowOverlayInteractionActive.load()) return false;
 
     std::string overlayName;
@@ -1109,47 +944,22 @@ bool ForwardMouseToWindowOverlay(UINT uMsg, int screenX, int screenY, WPARAM wPa
 
     if (overlayName.empty()) return false;
 
-    HWND targetHwnd = GetWindowOverlayHWND(overlayName);
-    if (!targetHwnd || !IsWindow(targetHwnd)) {
+    const platform::ForeignWindowId target = GetWindowOverlayTarget(overlayName);
+    if (!target || !platform::IsForeignWindowAlive(target)) {
         UnfocusWindowOverlay();
         return false;
-    }
-
-    // Handle WM_MOUSEWHEEL and WM_MOUSEHWHEEL specially
-    if (uMsg == WM_MOUSEWHEEL || uMsg == WM_MOUSEHWHEEL) {
-        int windowX, windowY;
-        if (!TranslateToWindowOverlayCoords(overlayName, screenX, screenY, screenWidth, screenHeight, windowX, windowY)) {
-            RECT clientRect;
-            if (GetClientRect(targetHwnd, &clientRect)) {
-                windowX = (clientRect.right - clientRect.left) / 2;
-                windowY = (clientRect.bottom - clientRect.top) / 2;
-            } else {
-                windowX = 0;
-                windowY = 0;
-            }
-        }
-
-        POINT targetScreenPos = { windowX, windowY };
-        ClientToScreen(targetHwnd, &targetScreenPos);
-
-        LPARAM wheelLParam = MAKELPARAM(targetScreenPos.x, targetScreenPos.y);
-
-        // Unlike SendMessage, this does not wait for the target, which may be busy.
-        SendNotifyMessage(targetHwnd, uMsg, wParam, wheelLParam);
-        return true;
     }
 
     int windowX, windowY;
-    if (!TranslateToWindowOverlayCoords(overlayName, screenX, screenY, screenWidth, screenHeight, windowX, windowY)) { return false; }
-
-    LPARAM lParam = MAKELPARAM(windowX, windowY);
-
-    PostMessage(targetHwnd, uMsg, wParam, lParam);
-
-    return true;
+    const bool translated = TranslateToWindowOverlayCoords(overlayName, screenX, screenY, screenWidth, screenHeight, windowX, windowY);
+    if (event.type == InputEventType::Scroll) {
+        const ScreenPoint position = translated ? ScreenPoint{ windowX, windowY } : ScreenPoint{};
+        return platform::ForwardScrollToWindow(target, event, translated ? &position : nullptr);
+    }
+    return translated && platform::ForwardMouseToWindow(target, event, windowX, windowY);
 }
 
-bool ForwardKeyboardToWindowOverlay(UINT uMsg, WPARAM wParam, LPARAM lParam) {
+bool ForwardKeyboardToWindowOverlay(const InputEvent& event) {
     if (!g_windowOverlayInteractionActive.load()) return false;
 
     std::string overlayName;
@@ -1160,95 +970,26 @@ bool ForwardKeyboardToWindowOverlay(UINT uMsg, WPARAM wParam, LPARAM lParam) {
 
     if (overlayName.empty()) return false;
 
-    if (uMsg == WM_KEYDOWN && wParam == VK_ESCAPE) {
+    if (event.type == InputEventType::KeyDown && !event.altContext && event.rawKey == Key::Escape) {
         UnfocusWindowOverlay();
         return true;
     }
 
-    HWND targetHwnd = GetWindowOverlayHWND(overlayName);
-    if (!targetHwnd || !IsWindow(targetHwnd)) {
+    const platform::ForeignWindowId target = GetWindowOverlayTarget(overlayName);
+    if (!target || !platform::IsForeignWindowAlive(target)) {
         UnfocusWindowOverlay();
         return false;
     }
 
-    // The target's own message loop turns this into WM_CHAR.
-    PostMessage(targetHwnd, uMsg, wParam, lParam);
-
-    return true;
-}
-
-std::string GetExecutableNameFromWindow(HWND hwnd) {
-    DWORD processId = 0;
-    GetWindowThreadProcessId(hwnd, &processId);
-
-    if (processId == 0) { return ""; }
-
-    HANDLE hProcess = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, processId);
-    if (!hProcess) { return ""; }
-
-    std::wstring exePath(MAX_PATH, L'\0');
-    DWORD size = MAX_PATH;
-    bool success = QueryFullProcessImageNameW(hProcess, 0, exePath.data(), &size);
-    if (!success && GetLastError() == ERROR_INSUFFICIENT_BUFFER) {
-        size = 32768; // The longest path Windows allows
-        exePath.resize(size);
-        success = QueryFullProcessImageNameW(hProcess, 0, exePath.data(), &size);
-    }
-    CloseHandle(hProcess);
-
-    if (!success) { return ""; }
-    exePath.resize(size);
-    return WideToUtf8(exePath.substr(exePath.find_last_of(L"\\/") + 1));
-}
-
-BOOL CALLBACK EnumWindowsCallback(HWND hwnd, LPARAM lParam) {
-    std::vector<WindowInfo>* windows = reinterpret_cast<std::vector<WindowInfo>*>(lParam);
-
-    // Prevent selecting our own game window / helper windows as capture targets.
-    // Since Toolscreen is injected, windows owned by this process are the game (and any of our helpers).
-    HWND gameHwnd = g_minecraftHwnd.load(std::memory_order_relaxed);
-    if (gameHwnd && hwnd == gameHwnd) { return TRUE; }
-    DWORD pid = 0;
-    GetWindowThreadProcessId(hwnd, &pid);
-    if (pid != 0 && pid == GetCurrentProcessId()) { return TRUE; }
-
-    // Skip invisible windows
-    if (!IsWindowVisible(hwnd)) { return TRUE; }
-
-    // Skip windows without titles (unless they have interesting classes)
-    std::string title = GetWindowTitleUtf8(hwnd);
-    std::string className = GetWindowClassUtf8(hwnd);
-    std::string executableName = GetExecutableNameFromWindow(hwnd);
-
-    static const std::vector<std::string> excludedExecutables = { "TextInputHost.exe", "RazerAppEngine.exe" };
-
-    for (const auto& excluded : excludedExecutables) {
-        if (executableName == excluded) { return TRUE; }
-    }
-
-    if (title.empty() && className.find("Chrome") == std::string::npos && className.find("Firefox") == std::string::npos &&
-        className.find("Notepad") == std::string::npos) {
-        return TRUE;
-    }
-
-    // Skip desktop and shell windows
-    if (className == "Shell_TrayWnd" || className == "Progman" || className == "WorkerW" || className == "DV2ControlHost") { return TRUE; }
-
-    WindowInfo info;
-    info.title = title;
-    info.className = className;
-    info.executableName = executableName;
-    info.hwnd = hwnd;
-
-    windows->push_back(info);
-
-    return TRUE;
+    return platform::ForwardKeyToWindow(target, event);
 }
 
 // Get list of currently open windows
 std::vector<WindowInfo> GetCurrentlyOpenWindows() {
     std::vector<WindowInfo> windows;
-    EnumWindows(EnumWindowsCallback, reinterpret_cast<LPARAM>(&windows));
+    for (auto& window : platform::ListSelectableWindows()) {
+        windows.push_back({ std::move(window.title), std::move(window.className), std::move(window.executableName), window.id });
+    }
 
     std::sort(windows.begin(), windows.end(),
               [](const WindowInfo& a, const WindowInfo& b) { return a.GetDisplayName() < b.GetDisplayName(); });
@@ -1256,13 +997,13 @@ std::vector<WindowInfo> GetCurrentlyOpenWindows() {
     return windows;
 }
 
-bool IsWindowInfoValid(const WindowInfo& windowInfo) { return IsWindow(windowInfo.hwnd) && IsWindowVisible(windowInfo.hwnd); }
+bool IsWindowInfoValid(const WindowInfo& windowInfo) {
+    return platform::IsForeignWindowAlive(windowInfo.id) && platform::IsForeignWindowShown(windowInfo.id);
+}
 
 // Background capture thread function
 void WindowCaptureThreadFunc() {
-    _set_se_translator(SEHTranslator);
-
-    try {
+    platform::RunGuarded("WindowCaptureThreadFunc", [] {
         Log("Window capture thread started");
 
         // Initialize window overlays on the background thread (avoids blocking render thread)
@@ -1284,6 +1025,7 @@ void WindowCaptureThreadFunc() {
 
         std::chrono::steady_clock::time_point nextFixedPass;
 
+        bool suspended = false;
         uint64_t lastConfigVersion = UINT64_MAX;
         std::vector<std::pair<std::string, WindowOverlayConfig>> overlaysToCapture;
         while (!g_stopWindowCaptureThread) {
@@ -1318,9 +1060,12 @@ void WindowCaptureThreadFunc() {
 
                 // (We still keep the thread alive for quick re-enable.)
                 if (!g_windowOverlaysVisible.load(std::memory_order_acquire)) {
+                    if (!std::exchange(suspended, true)) { SuspendWindowCaptures(); }
                     std::this_thread::sleep_for(std::chrono::milliseconds(100));
                     continue;
                 }
+
+                suspended = false;
 
                 // Process deferred overlay reloads (from GUI thread)
                 {
@@ -1411,11 +1156,7 @@ void WindowCaptureThreadFunc() {
                 Log("Unknown error in window capture thread");
             }
         }
-    } catch (const SE_Exception& e) {
-        LogException("WindowCaptureThreadFunc (SEH)", e.getCode(), e.getInfo());
-    } catch (const std::exception& e) { LogException("WindowCaptureThreadFunc", e); } catch (...) {
-        Log("EXCEPTION in WindowCaptureThreadFunc: Unknown exception");
-    }
+    });
 
     Log("Window capture thread stopped");
 }

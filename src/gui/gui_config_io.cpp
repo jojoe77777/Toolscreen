@@ -2,13 +2,23 @@
 
 #include "common/font_assets.h"
 #include "common/mode_dimensions.h"
+#include "common/number_text.h"
 #include "common/profiler.h"
 #include "common/utils.h"
 #include "config/config_migration.h"
 #include "config/config_file_safety.h"
 #include "config/config_toml.h"
+#include "platform/crash_handler.h"
+#include "platform/cursor.h"
+#include "platform/file_system.h"
+#include "platform/game_window.h"
+#include "platform/imgui_platform.h"
+#include "platform/paths.h"
+#include "platform/process.h"
+#include "platform/timing.h"
 #include "render/render.h"
 #include "render/mirror_thread.h"
+#include "runtime/app_state.h"
 #include "runtime/logic_thread.h"
 
 #include <algorithm>
@@ -96,7 +106,7 @@ void PublishGuiConfigSnapshot() {
     PublishConfigSnapshot(runtimeResolvedConfig);
 }
 
-void PublishConfigAndResizeActiveMode(HWND hwnd, const char* resizeSource) {
+void PublishConfigAndResizeActiveMode(platform::WindowHandle window, const char* resizeSource) {
     PublishGuiConfigSnapshot();
 
     // Publishing resolves relative and expression sizes, so g_config can still hold a different size.
@@ -105,7 +115,7 @@ void PublishConfigAndResizeActiveMode(HWND hwnd, const char* resizeSource) {
     if (!mode) { return; }
 
     RetargetActiveModeTransition(*mode);
-    RequestWindowClientResize(hwnd, mode->width, mode->height, resizeSource);
+    platform::RequestGameResize(window, mode->width, mode->height, resizeSource);
 }
 
 bool WaitForConfigSaveIdle(int timeoutMs) {
@@ -234,46 +244,6 @@ bool RemoveInvalidHotkeyModeReferences(Config& config) {
     return RemoveMissingHotkeyModes(config, true);
 }
 
-void CopyToClipboard(HWND hwnd, const std::string& text) {
-    if (!OpenClipboard(hwnd)) {
-        Log("ERROR: Could not open clipboard. Error code: " + std::to_string(GetLastError()));
-        return;
-    }
-
-    struct ClipboardGuard {
-        ~ClipboardGuard() { CloseClipboard(); }
-    } guard;
-
-    if (!EmptyClipboard()) {
-        Log("ERROR: Could not empty clipboard. Error code: " + std::to_string(GetLastError()));
-        return;
-    }
-
-    std::wstring wideText = Utf8ToWide(text);
-    size_t size = (wideText.length() + 1) * sizeof(WCHAR);
-
-    HGLOBAL hg = GlobalAlloc(GMEM_MOVEABLE, size);
-    if (!hg) {
-        Log("ERROR: GlobalAlloc failed. Error code: " + std::to_string(GetLastError()));
-        return;
-    }
-
-    void* globalData = GlobalLock(hg);
-    if (!globalData) {
-        Log("ERROR: GlobalLock failed. Error code: " + std::to_string(GetLastError()));
-        GlobalFree(hg);
-        return;
-    }
-
-    memcpy(globalData, wideText.c_str(), size);
-    GlobalUnlock(hg);
-
-    if (!SetClipboardData(CF_UNICODETEXT, hg)) {
-        Log("ERROR: SetClipboardData failed. Error code: " + std::to_string(GetLastError()));
-        GlobalFree(hg);
-    }
-}
-
 void ParseColorString(const std::string& input, Color& outColor) {
     std::string s = input;
     s.erase(std::remove(s.begin(), s.end(), ' '), s.end());
@@ -293,7 +263,7 @@ void ParseColorString(const std::string& input, Color& outColor) {
     int i = 0;
     while (std::getline(ss, item, ',') && i < 3) {
         try {
-            components[i++] = std::stof(item);
+            components[i++] = static_cast<float>(ParseDouble(item));
         } catch (...) {
             goto error_case;
         }
@@ -326,7 +296,7 @@ static void StartConfigSave(bool publishSnapshot) {
         return;
     }
 
-    std::wstring configPath = g_toolscreenPath + L"\\config.toml";
+    std::wstring configPath = platform::JoinPath(g_toolscreenPath, L"config.toml");
     try {
         Config sharedSnapshot;
         Config profileSnapshot;
@@ -343,10 +313,9 @@ static void StartConfigSave(bool publishSnapshot) {
 
         std::thread([configPath, sharedSnapshot = std::move(sharedSnapshot), activeProfileName, activeProfileTracked,
                      profileSnapshot = std::move(profileSnapshot)]() {
-            _set_se_translator(SEHTranslator);
             bool saveSucceeded = true;
             bool profileSkipped = false;
-            try {
+            const bool finished = platform::RunGuarded("ConfigSaveThread", [&] {
                 try {
                     if (!SaveConfigToTomlFile(sharedSnapshot, configPath)) {
                         Log("ERROR: Failed to write config file.");
@@ -366,16 +335,8 @@ static void StartConfigSave(bool publishSnapshot) {
                         profileSkipped = true;
                     }
                 }
-            } catch (const SE_Exception& e) {
-                LogException("ConfigSaveThread (SEH)", e.getCode(), e.getInfo());
-                saveSucceeded = false;
-            } catch (const std::exception& e) {
-                LogException("ConfigSaveThread", e);
-                saveSucceeded = false;
-            } catch (...) {
-                Log("EXCEPTION in ConfigSaveThread: Unknown exception");
-                saveSucceeded = false;
-            }
+            });
+            if (!finished) { saveSucceeded = false; }
             if (!saveSucceeded || profileSkipped) { g_configIsDirty.store(true, std::memory_order_release); }
             g_configSaveFailed.store(!saveSucceeded, std::memory_order_release);
             s_isConfigSaving.store(false, std::memory_order_release);
@@ -415,12 +376,12 @@ void SaveConfigAfterGuiClose() {
 static std::atomic<uint64_t> s_deferredSaveRequestedMs{ 0 };
 static uint64_t s_deferredSaveDelayMs = 2000;
 
-void RequestDeferredConfigSave() { s_deferredSaveRequestedMs.store(GetTickCount64(), std::memory_order_release); }
+void RequestDeferredConfigSave() { s_deferredSaveRequestedMs.store(platform::GetTickMs(), std::memory_order_release); }
 
 void ProcessDeferredConfigSave() {
     uint64_t requestedMs = s_deferredSaveRequestedMs.load(std::memory_order_acquire);
     if (requestedMs == 0 || g_showGui.load() || g_configLoadFailed.load()) return;
-    const uint64_t nowMs = GetTickCount64();
+    const uint64_t nowMs = platform::GetTickMs();
     if (nowMs - requestedMs < s_deferredSaveDelayMs) return;
 
     // The hotkey published its change already, see SaveConfigAfterGuiClose.
@@ -460,7 +421,7 @@ void SaveConfigImmediate(bool processExiting) {
         return;
     }
 
-    std::wstring configPath = g_toolscreenPath + L"\\config.toml";
+    std::wstring configPath = platform::JoinPath(g_toolscreenPath, L"config.toml");
     try {
         Log("SaveConfigImmediate: Starting config copy...");
         Config sharedSnapshot;
@@ -550,18 +511,15 @@ void WriteDefaultConfig(const std::wstring& path) {
 
         for (auto& image : defaultConfig.images) {
             if (image.name == "Ninjabrain Bot" && image.path.empty()) {
-                WCHAR tempPath[MAX_PATH];
-                if (GetTempPathW(MAX_PATH, tempPath) > 0) {
-                    std::wstring nbImagePath = std::wstring(tempPath) + L"nb-overlay.png";
+                const std::wstring tempPath = platform::GetTempDirectory();
+                if (!tempPath.empty()) {
+                    std::wstring nbImagePath = tempPath + L"nb-overlay.png";
                     image.path = WideToUtf8(nbImagePath);
                 }
             }
         }
 
-        HDC hdc = GetDC(NULL);
-        int dpi = GetDeviceCaps(hdc, LOGPIXELSY);
-        ReleaseDC(NULL, hdc);
-        int systemCursorSize = GetSystemMetricsForDpi(SM_CYCURSOR, dpi);
+        int systemCursorSize = platform::imgui::GetDefaultCursorSize();
         systemCursorSize = std::clamp(systemCursorSize, ConfigDefaults::CURSOR_MIN_SIZE, ConfigDefaults::CURSOR_MAX_SIZE);
         defaultConfig.cursors.title.cursorSize = systemCursorSize;
         defaultConfig.cursors.wall.cursorSize = systemCursorSize;
@@ -613,11 +571,11 @@ void LoadConfig() {
         return;
     }
 
-    std::wstring configPath = g_toolscreenPath + L"\\config.toml";
+    std::wstring configPath = platform::JoinPath(g_toolscreenPath, L"config.toml");
 
     const auto fail = [](const std::string& errorMessage) {
         Log(errorMessage);
-        if (!logFile.is_open()) { OutputDebugStringA(("Toolscreen: " + errorMessage + "\n").c_str()); }
+        if (!logFile.is_open()) { platform::WriteDebugOutput("Toolscreen: " + errorMessage + "\n"); }
         ReleaseHeldInitLines(true);
         g_configLoadFailed = true;
         std::lock_guard<std::mutex> lock(g_configErrorMutex);
@@ -631,7 +589,7 @@ void LoadConfig() {
 
     try {
         RestoreFilesLeftAside(g_toolscreenPath);
-        RestoreFilesLeftAside(g_toolscreenPath + L"\\profiles");
+        RestoreFilesLeftAside(platform::JoinPath(g_toolscreenPath, L"profiles"));
         if (isMissing()) {
             Log("config.toml not found. Writing a default config file.");
             WriteDefaultConfig(configPath);
@@ -642,9 +600,9 @@ void LoadConfig() {
         }
 
         RemoveStaleConfigTempFiles(g_toolscreenPath);
-        RemoveStaleConfigTempFiles(g_toolscreenPath + L"\\profiles");
-        RemoveStaleConfigTempFiles(g_toolscreenPath + L"\\backups");
-        ExtractBundledFontAssets(std::filesystem::path(g_toolscreenPath), &LoadConfig);
+        RemoveStaleConfigTempFiles(platform::JoinPath(g_toolscreenPath, L"profiles"));
+        RemoveStaleConfigTempFiles(platform::JoinPath(g_toolscreenPath, L"backups"));
+        ExtractBundledFontAssets(std::filesystem::path(g_toolscreenPath));
 
         g_config = Config();
         g_sharedConfig = Config();
@@ -682,7 +640,7 @@ void LoadConfig() {
 
         auto normalizeConfigFontPaths = [](Config& config, const std::wstring& toolscreenPath) {
             if (config.fontPath.empty()) {
-                config.fontPath = ConfigDefaults::CONFIG_DEFAULT_GUI_FONT_PATH;
+                config.fontPath = platform::GetDefaultFontPath();
             } else {
                 NormalizeBundledFontPathInPlace(config.fontPath, toolscreenPath);
             }
@@ -836,9 +794,8 @@ void LoadConfig() {
         int clientHeight = 0;
         bool hasClientMetrics = false;
         {
-            RECT clientRect{};
-            HWND hwnd = g_minecraftHwnd.load(std::memory_order_relaxed);
-            if (GetWindowClientRectInScreen(hwnd, clientRect)) {
+            ScreenRect clientRect;
+            if (platform::GetClientRectOnScreen(platform::GetGameWindow(), clientRect)) {
                 clientWidth = clientRect.right - clientRect.left;
                 clientHeight = clientRect.bottom - clientRect.top;
                 hasClientMetrics = clientWidth > 0 && clientHeight > 0;
@@ -949,9 +906,8 @@ void LoadConfig() {
         SetOverlayTextFontSize(g_config.eyezoom.textFontSize);
 
         {
-            RECT startupClientRect{};
-            HWND startupHwnd = g_minecraftHwnd.load(std::memory_order_relaxed);
-            const bool hasValidStartupClient = GetWindowClientRectInScreen(startupHwnd, startupClientRect);
+            ScreenRect startupClientRect;
+            const bool hasValidStartupClient = platform::GetClientRectOnScreen(platform::GetGameWindow(), startupClientRect);
             if (hasValidStartupClient) {
                 RecalculateModeDimensions();
             } else {
@@ -961,11 +917,10 @@ void LoadConfig() {
         RequestScreenMetricsRecalculation();
 
         PublishGuiConfigSnapshot();
-        ApplyConfineCursorToGameWindow();
+        platform::ApplyCursorConfinement();
         SetGlobalMirrorGammaMode(g_config.mirrorGammaMode);
         DiscardUnusedUserImageCaches();
 
-        extern std::atomic<bool> g_configLoaded;
         g_configLoaded = true;
         ReleaseHeldInitLines(g_config.debug.logInit);
         Log("Config loaded successfully and marked as ready.");
@@ -973,7 +928,7 @@ void LoadConfig() {
         const std::string reason = SanitizePathForDisplay(std::string(e.what()));
         // The file can be free again by now.
         const bool notReadable = reason.starts_with("could not read file") || dynamic_cast<const std::filesystem::filesystem_error*>(&e);
-        if (notReadable || IsFileHeldByOtherProgram(configPath)) {
+        if (notReadable || platform::IsFileHeldByOtherProgram(configPath)) {
             fail("Could not open config.toml: " + reason +
                  "\n\nAnother program is using the file, or you have no permission to read it. Your settings have not been changed.");
         } else {

@@ -26,10 +26,10 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.other"))) {
     const bool showAllSettingsSections = MatchesConfigTopTabCategorySearch(ConfigTopTabId::Settings, s_configGuiSearchState.query);
     const bool showCaptureStreamingSection = ShouldRenderConfigSearchSection(showAllSettingsSections, {
         trc("settings.capture_streaming"),
-        trc("settings.hide_animations_in_game"),
+        SearchTerm(ShowHideAnimations(), trc("settings.hide_animations_in_game")),
         trc("settings.enable_virtual_camera"),
         trc("settings.capture_fake_cursor_overlay"),
-        "hide animations",
+        SearchTerm(ShowHideAnimations(), "hide animations"),
         "capture",
         "streaming",
         "discord",
@@ -104,7 +104,7 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.other"))) {
         trc("settings.show_hotkey_debug"),
         trc("settings.fake_cursor_overlay"),
         trc("settings.show_texture_grid"),
-        trc("settings.disable_hook_chaining"),
+        SearchTerm(ShowHookChaining(), trc("settings.disable_hook_chaining")),
         "gamma",
         "profiler",
         "debug"
@@ -143,9 +143,11 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.other"))) {
         ImGui::Spacing();
         ImGui::SeparatorText(trc("settings.capture_streaming"));
         RecordConfigSearchSectionInteractionRect("config.section.settings.capture_streaming");
-        if (ImGui::Checkbox(trc("settings.hide_animations_in_game"), &g_config.hideAnimationsInGame)) { g_configIsDirty = true; }
-        ImGui::SameLine();
-        HelpMarker(trc("tooltip.hide_animations_in_game"));
+        if (ShowHideAnimations()) {
+            if (ImGui::Checkbox(trc("settings.hide_animations_in_game"), &g_config.hideAnimationsInGame)) { g_configIsDirty = true; }
+            ImGui::SameLine();
+            HelpMarker(trc("tooltip.hide_animations_in_game"));
+        }
 
         bool driverInstalled = IsVirtualCameraDriverInstalled();
         bool inUseByOBS = driverInstalled && IsVirtualCameraInUseByOBS();
@@ -281,7 +283,7 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.other"))) {
             ImGui::TextUnformatted(trc("startup_indicator.image_path"));
 
             if (ImGui::Button(trc("button.browse"))) {
-                ImagePickerResult result = OpenImagePickerAndValidate(g_minecraftHwnd.load(), g_toolscreenPath, g_toolscreenPath);
+                ImagePickerResult result = OpenImagePickerAndValidate(g_toolscreenPath, g_toolscreenPath);
                 if (result.completed && result.success) {
                     if (DetectVisualMediaKindFromPath(result.path) == VisualMediaKind::VideoMpeg1) {
                         SetImageError("startup_indicator", trc("startup_indicator.error.video_unsupported"));
@@ -533,12 +535,14 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.other"))) {
             if (ImGui::Checkbox(trc("settings.show_texture_grid"), &g_config.debug.showTextureGrid)) { g_configIsDirty = true; }
             ImGui::SameLine();
             HelpMarker(trc("settings.tooltip.show_texture_grid"));
-            ImGui::BeginDisabled(GetRenderBackend() == RenderBackend::Vulkan);
-            if (ImGui::Checkbox(trc("settings.disable_hook_chaining"), &g_config.disableHookChaining)) { g_configIsDirty = true; }
-            RecordConfigSearchSectionInteractionRect("settings.disable_hook_chaining");
-            ImGui::EndDisabled();
-            ImGui::SameLine();
-            HelpMarker(trc("settings.tooltip.disable_hook_chaining"));
+            if (ShowHookChaining()) {
+                ImGui::BeginDisabled(GetRenderBackend() == RenderBackend::Vulkan);
+                if (ImGui::Checkbox(trc("settings.disable_hook_chaining"), &g_config.disableHookChaining)) { g_configIsDirty = true; }
+                RecordConfigSearchSectionInteractionRect("settings.disable_hook_chaining");
+                ImGui::EndDisabled();
+                ImGui::SameLine();
+                HelpMarker(trc("settings.tooltip.disable_hook_chaining"));
+            }
         }
 
         if (showDebugVideoMemorySection) {

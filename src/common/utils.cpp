@@ -3,7 +3,13 @@
 #include "common/video_media.h"
 #include "features/game_state_source.h"
 #include "gui/gui.h"
-#include "hooks/input_hook.h"
+#include "platform/crash_handler.h"
+#include "platform/cursor.h"
+#include "platform/file_system.h"
+#include "platform/game_window.h"
+#include "platform/log_names.h"
+#include "platform/timing.h"
+#include "runtime/app_state.h"
 #include "runtime/logic_thread.h"
 #include "render/mirror_thread.h"
 #include "render/render_backend.h"
@@ -15,21 +21,17 @@
 #include <optional>
 
 extern std::atomic<GLuint> g_cachedGameTextureId;
-extern std::atomic<void*> g_lastSdlCursorWindow;
-extern std::atomic<bool> g_nativeCursorGrabbed;
 
 #include "third_party/stb_image.h"
-#include <DbgHelp.h>
-#include <ShlObj.h>
-#include <Shlwapi.h>
 #include <algorithm>
 #include <array>
 #include <cctype>
-#include <csignal>
+#include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <cwctype>
-#include <eh.h>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
@@ -43,13 +45,6 @@ extern std::atomic<bool> g_nativeCursorGrabbed;
 #include <unordered_set>
 #include <utility>
 #include <vector>
-
-#pragma comment(lib, "Shlwapi.lib")
-#pragma comment(lib, "DbgHelp.lib")
-
-static std::atomic<bool> g_symbolsInitialized{ false };
-static std::atomic<bool> g_symbolInitAttempted{ false };
-static std::mutex g_symbolMutex;
 
 namespace {
 constexpr size_t kMaxGifLoadBytes = 256ull * 1024ull * 1024ull;
@@ -87,151 +82,18 @@ size_t GetConfiguredVideoCacheBudgetBytes(int budgetMiB) {
 }
 } // namespace
 
-void EnsureSymbolsInitialized();
-
-std::string ResolveStackFrame(void* address) {
-    EnsureSymbolsInitialized();
-
-    if (!g_symbolsInitialized.load()) {
-        std::stringstream ss;
-        ss << "0x" << std::hex << reinterpret_cast<uintptr_t>(address);
-        return ss.str();
-    }
-
-    std::lock_guard<std::mutex> lock(g_symbolMutex);
-
-    HANDLE process = GetCurrentProcess();
-    DWORD64 addr64 = reinterpret_cast<DWORD64>(address);
-
-    char buffer[sizeof(SYMBOL_INFO) + MAX_SYM_NAME * sizeof(TCHAR)];
-    PSYMBOL_INFO symbol = reinterpret_cast<PSYMBOL_INFO>(buffer);
-    symbol->SizeOfStruct = sizeof(SYMBOL_INFO);
-    symbol->MaxNameLen = MAX_SYM_NAME;
-
-    std::stringstream result;
-    result << "0x" << std::hex << addr64;
-
-    DWORD64 displacement = 0;
-    if (SymFromAddr(process, addr64, &displacement, symbol)) {
-        result << " " << symbol->Name;
-        if (displacement != 0) { result << "+0x" << std::hex << displacement; }
-
-        IMAGEHLP_LINE64 line;
-        line.SizeOfStruct = sizeof(IMAGEHLP_LINE64);
-        DWORD lineDisplacement = 0;
-        if (SymGetLineFromAddr64(process, addr64, &lineDisplacement, &line)) {
-            const char* filename = strrchr(line.FileName, '\\');
-            if (!filename)
-                filename = line.FileName;
-            else
-                filename++;
-
-            result << " [" << filename << ":" << std::dec << line.LineNumber << "]";
-        }
-    }
-
-    return result.str();
-}
-
-// Helper to format full stack trace with symbols
-std::string FormatStackTraceWithSymbols(void** stack, USHORT frames, int skipFrames = 0) {
-    std::stringstream ss;
-    ss << "Stack trace (" << std::dec << (frames - skipFrames) << " frames):";
-    for (USHORT i = skipFrames; i < frames; i++) { ss << "\n  [" << std::dec << (i - skipFrames) << "] " << ResolveStackFrame(stack[i]); }
-    return ss.str();
-}
-
-void SignalHandler(int sig) {
-    if (sig == SIGABRT) {
-        Log("!!! SIGABRT SIGNAL RECEIVED - ABNORMAL TERMINATION !!!");
-        FlushLogsBestEffort(500);
-
-        // Capture stack trace
-        void* stack[64];
-        USHORT frames = CaptureStackBackTrace(1, 64, stack, NULL);
-        Log(FormatStackTraceWithSymbols(stack, frames));
-        FlushLogsBestEffort(500); // Force flush after stack trace
-    }
-
-    signal(sig, SIG_DFL);
-    raise(sig);
-}
-
-extern "C" void abort() {
-    static std::atomic<bool> abortInProgress{ false };
-    if (abortInProgress.exchange(true)) {
-        signal(SIGABRT, SIG_DFL);
-        raise(SIGABRT);
-        TerminateProcess(GetCurrentProcess(), 3);
-    }
-
-    DWORD lastError = GetLastError();
-    DWORD threadId = GetCurrentThreadId();
-    DWORD processId = GetCurrentProcessId();
-
-    std::stringstream contextSs;
-    contextSs << "=== ABORT() CALLED ===" << std::endl;
-    contextSs << "Thread ID: " << threadId << std::endl;
-    contextSs << "Process ID: " << processId << std::endl;
-    if (lastError != 0) {
-        contextSs << "GetLastError: " << lastError << " (0x" << std::hex << lastError << std::dec << ")";
-
-        const std::string errorMsg = WindowsErrorText(lastError);
-        if (!errorMsg.empty()) { contextSs << " - " << errorMsg; }
-        contextSs << std::endl;
-    }
-
-    std::exception_ptr eptr = std::current_exception();
-    if (eptr) {
-        try {
-            std::rethrow_exception(eptr);
-        } catch (const std::exception& e) { contextSs << "Active C++ Exception: " << e.what() << std::endl; } catch (...) {
-            contextSs << "Active C++ Exception: (unknown type)" << std::endl;
-        }
-    }
-
-    Log(contextSs.str());
-    FlushLogsBestEffort(500);
-
-    // Capture stack trace at abort point
-    void* stack[64];
-    USHORT frames = CaptureStackBackTrace(1, 64, stack, NULL);
-    Log(FormatStackTraceWithSymbols(stack, frames));
-    FlushLogsBestEffort(500); // Force flush after stack trace
-
-    signal(SIGABRT, SIG_DFL);
-    raise(SIGABRT);
-
-    TerminateProcess(GetCurrentProcess(), 3);
-}
-
 std::string GetTimestamp() {
     auto now = std::chrono::system_clock::now();
     auto time_t = std::chrono::system_clock::to_time_t(now);
     auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()) % 1000;
 
     struct tm timeinfo;
-    localtime_s(&timeinfo, &time_t);
+    platform::ToLocalTime(time_t, timeinfo);
 
     std::stringstream ss;
     ss << std::put_time(&timeinfo, "%H:%M:%S");
     ss << '.' << std::setfill('0') << std::setw(3) << ms.count();
     return ss.str();
-}
-
-bool IsWindowInForegroundTree(HWND hwnd) {
-    if (hwnd == NULL || !IsWindow(hwnd)) { return false; }
-
-    HWND foreground = GetForegroundWindow();
-    if (foreground == NULL || !IsWindow(foreground)) { return false; }
-
-    HWND hwndRootOwner = GetAncestor(hwnd, GA_ROOTOWNER);
-    if (hwndRootOwner == NULL) { hwndRootOwner = hwnd; }
-
-    HWND foregroundRootOwner = GetAncestor(foreground, GA_ROOTOWNER);
-    if (foregroundRootOwner == NULL) { foregroundRootOwner = foreground; }
-
-    return hwndRootOwner == foregroundRootOwner;
 }
 
 
@@ -253,11 +115,6 @@ static uint32_t Crc32(const uint8_t* data, size_t size) {
     uint32_t crc = 0xFFFFFFFFu;
     for (size_t i = 0; i < size; i++) { crc = g_crc32Table[(crc ^ data[i]) & 0xFFu] ^ (crc >> 8); }
     return crc ^ 0xFFFFFFFFu;
-}
-
-static bool FileExistsW(const std::wstring& path) {
-    DWORD attrs = GetFileAttributesW(path.c_str());
-    return (attrs != INVALID_FILE_ATTRIBUTES) && ((attrs & FILE_ATTRIBUTE_DIRECTORY) == 0);
 }
 
 static bool ReadFileBytes(const std::wstring& path, std::vector<uint8_t>& out) {
@@ -522,7 +379,7 @@ static bool WriteFixedDeflateStream(const std::vector<uint8_t>& input, std::vect
 }
 
 bool CompressFileToGzip(const std::wstring& srcPath, const std::wstring& dstPath) {
-    if (!FileExistsW(srcPath)) return false;
+    if (platform::GetPathKind(srcPath) != platform::PathKind::File) return false;
 
     std::vector<uint8_t> input;
     if (!ReadFileBytes(srcPath, input)) return false;
@@ -531,7 +388,7 @@ bool CompressFileToGzip(const std::wstring& srcPath, const std::wstring& dstPath
     if (!WriteFixedDeflateStream(input, deflate)) return false;
 
     std::wstring tempPath = dstPath + L".tmp";
-    DeleteFileW(tempPath.c_str());
+    platform::RemoveFile(tempPath);
 
     // Open via std::filesystem::path so wide Win32 APIs are used.
     std::ofstream out(std::filesystem::path(tempPath), std::ios::binary | std::ios::trunc);
@@ -556,12 +413,12 @@ bool CompressFileToGzip(const std::wstring& srcPath, const std::wstring& dstPath
     bool good = out.good();
     out.close();
     if (!good) {
-        DeleteFileW(tempPath.c_str());
+        platform::RemoveFile(tempPath);
         return false;
     }
 
-    if (!MoveFileExW(tempPath.c_str(), dstPath.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
-        DeleteFileW(tempPath.c_str());
+    if (!platform::TryMovePath(tempPath, dstPath, true)) {
+        platform::RemoveFile(tempPath);
         return false;
     }
 
@@ -573,25 +430,8 @@ constexpr wchar_t kLogOwnerSuffix[] = L".owner";
 constexpr size_t kLogOwnerSuffixLength = (sizeof(kLogOwnerSuffix) / sizeof(kLogOwnerSuffix[0])) - 1;
 constexpr uint64_t kTransientOwnerGraceMs = 5000;
 
-uint64_t FileTimeToUint64(const FILETIME& fileTime) {
-    ULARGE_INTEGER value{};
-    value.LowPart = fileTime.dwLowDateTime;
-    value.HighPart = fileTime.dwHighDateTime;
-    return value.QuadPart;
-}
-
-bool GetFileLastWriteTime(const std::wstring& path, FILETIME& outLastWriteTime) {
-    WIN32_FILE_ATTRIBUTE_DATA attributes{};
-    if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &attributes)) {
-        return false;
-    }
-
-    outLastWriteTime = attributes.ftLastWriteTime;
-    return true;
-}
-
 bool PathExists(const std::wstring& path) {
-    return GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES;
+    return platform::GetPathKind(path) != platform::PathKind::Missing;
 }
 
 std::wstring BuildLatestLogFilename(size_t slotIndex) {
@@ -646,27 +486,6 @@ std::wstring BuildOwnerFilePath(const std::wstring& logFilePath) {
     return logFilePath + kLogOwnerSuffix;
 }
 
-bool GetProcessStartFileTime(DWORD processId, uint64_t& outProcessStartFileTime) {
-    HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, processId);
-    if (!process) {
-        return false;
-    }
-
-    FILETIME creationTime{};
-    FILETIME exitTime{};
-    FILETIME kernelTime{};
-    FILETIME userTime{};
-    const BOOL success = GetProcessTimes(process, &creationTime, &exitTime, &kernelTime, &userTime);
-    CloseHandle(process);
-
-    if (!success) {
-        return false;
-    }
-
-    outProcessStartFileTime = FileTimeToUint64(creationTime);
-    return true;
-}
-
 bool TryParseUint64(const std::string& text, uint64_t& outValue) {
     if (text.empty()) {
         return false;
@@ -705,11 +524,11 @@ bool TryParseOwnerFile(const std::wstring& ownerFilePath, LogInstanceInfo& outIn
         const std::string value = line.substr(equalsPos + 1);
         if (key == "pid") {
             uint64_t parsedPid = 0;
-            if (!TryParseUint64(value, parsedPid) || parsedPid > static_cast<uint64_t>(std::numeric_limits<DWORD>::max())) {
+            if (!TryParseUint64(value, parsedPid) || parsedPid > static_cast<uint64_t>(std::numeric_limits<uint32_t>::max())) {
                 return false;
             }
 
-            outInfo.processId = static_cast<DWORD>(parsedPid);
+            outInfo.processId = static_cast<uint32_t>(parsedPid);
             foundPid = true;
         } else if (key == "processStartFileTime") {
             if (!TryParseUint64(value, outInfo.processStartFileTime)) {
@@ -736,7 +555,7 @@ bool IsLiveLogInstance(const LogInstanceInfo& info) {
     }
 
     uint64_t currentProcessStartFileTime = 0;
-    return GetProcessStartFileTime(info.processId, currentProcessStartFileTime) &&
+    return platform::GetProcessStartTicks(info.processId, currentProcessStartFileTime) &&
            currentProcessStartFileTime == info.processStartFileTime;
 }
 
@@ -764,16 +583,13 @@ OwnerFileState InspectOwnerFile(const std::wstring& ownerFilePath) {
         return state;
     }
 
-    FILETIME lastWriteTime{};
-    if (!GetFileLastWriteTime(ownerFilePath, lastWriteTime)) {
+    uint64_t lastWrite = 0;
+    if (!platform::GetFileWriteTicks(ownerFilePath, lastWrite)) {
         state.live = true;
         return state;
     }
 
-    FILETIME nowFileTime{};
-    GetSystemTimeAsFileTime(&nowFileTime);
-    const uint64_t now = FileTimeToUint64(nowFileTime);
-    const uint64_t lastWrite = FileTimeToUint64(lastWriteTime);
+    const uint64_t now = platform::GetSystemTicks();
     const uint64_t ageMs = now > lastWrite ? (now - lastWrite) / 10000u : 0;
     if (ageMs > kTransientOwnerGraceMs) {
         state.stale = true;
@@ -808,44 +624,16 @@ std::vector<size_t> GatherKnownLatestLogSlots(const std::wstring& logsDirectory)
     return slots;
 }
 
-std::wstring GetArchiveTimestampString(const std::wstring& logFilePath) {
-    FILETIME lastWriteTime{};
-    if (!GetFileLastWriteTime(logFilePath, lastWriteTime)) {
-        GetSystemTimeAsFileTime(&lastWriteTime);
-    }
-
-    FILETIME localFileTime{};
-    if (!FileTimeToLocalFileTime(&lastWriteTime, &localFileTime)) {
-        localFileTime = lastWriteTime;
-    }
-
-    SYSTEMTIME localSystemTime{};
-    if (!FileTimeToSystemTime(&localFileTime, &localSystemTime)) {
-        GetLocalTime(&localSystemTime);
-    }
-
-    wchar_t timestamp[32]{};
-    swprintf_s(timestamp,
-               L"%04d%02d%02d_%02d%02d%02d",
-               localSystemTime.wYear,
-               localSystemTime.wMonth,
-               localSystemTime.wDay,
-               localSystemTime.wHour,
-               localSystemTime.wMinute,
-               localSystemTime.wSecond);
-    return timestamp;
-}
-
 std::wstring MakeUniqueArchivedLogPath(const std::wstring& logsDirectory, const std::wstring& timestamp) {
     for (int counter = 0; counter < 1000; ++counter) {
         const std::wstring suffix = counter == 0 ? L"" : (L"_" + std::to_wstring(counter));
-        const std::wstring archivedLogPath = logsDirectory + L"\\" + timestamp + suffix + L".log";
+        const std::wstring archivedLogPath = platform::JoinPath(logsDirectory, timestamp + suffix + L".log");
         if (!PathExists(archivedLogPath) && !PathExists(archivedLogPath + L".gz")) {
             return archivedLogPath;
         }
     }
 
-    return logsDirectory + L"\\" + timestamp + L"_" + std::to_wstring(GetTickCount64()) + L".log";
+    return platform::JoinPath(logsDirectory, timestamp + L"_" + std::to_wstring(platform::GetTickMs()) + L".log");
 }
 
 std::wstring ArchiveLatestLogFile(const std::wstring& logsDirectory, const std::wstring& logFilePath) {
@@ -853,8 +641,8 @@ std::wstring ArchiveLatestLogFile(const std::wstring& logsDirectory, const std::
         return std::wstring();
     }
 
-    const std::wstring archivedLogPath = MakeUniqueArchivedLogPath(logsDirectory, GetArchiveTimestampString(logFilePath));
-    if (!MoveFileW(logFilePath.c_str(), archivedLogPath.c_str())) {
+    const std::wstring archivedLogPath = MakeUniqueArchivedLogPath(logsDirectory, platform::GetFileWriteStamp(logFilePath));
+    if (!platform::TryMovePath(logFilePath, archivedLogPath, false)) {
         return std::wstring();
     }
 
@@ -863,7 +651,7 @@ std::wstring ArchiveLatestLogFile(const std::wstring& logsDirectory, const std::
 
 void CleanupStaleLatestLogs(const std::wstring& logsDirectory) {
     for (const size_t slotIndex : GatherKnownLatestLogSlots(logsDirectory)) {
-        const std::wstring logFilePath = logsDirectory + L"\\" + BuildLatestLogFilename(slotIndex);
+        const std::wstring logFilePath = platform::JoinPath(logsDirectory, BuildLatestLogFilename(slotIndex));
         const std::wstring ownerFilePath = BuildOwnerFilePath(logFilePath);
         const OwnerFileState ownerState = InspectOwnerFile(ownerFilePath);
         if (ownerState.live) {
@@ -871,7 +659,7 @@ void CleanupStaleLatestLogs(const std::wstring& logsDirectory) {
         }
 
         if (ownerState.exists) {
-            DeleteFileW(ownerFilePath.c_str());
+            platform::RemoveFile(ownerFilePath);
         }
 
         const std::wstring archivedLogPath = ArchiveLatestLogFile(logsDirectory, logFilePath);
@@ -884,7 +672,7 @@ void CleanupStaleLatestLogs(const std::wstring& logsDirectory) {
 std::vector<LogInstanceInfo> EnumerateLiveLogInstances(const std::wstring& logsDirectory) {
     std::vector<LogInstanceInfo> instances;
     for (const size_t slotIndex : GatherKnownLatestLogSlots(logsDirectory)) {
-        const std::wstring logFilePath = logsDirectory + L"\\" + BuildLatestLogFilename(slotIndex);
+        const std::wstring logFilePath = platform::JoinPath(logsDirectory, BuildLatestLogFilename(slotIndex));
         const OwnerFileState ownerState = InspectOwnerFile(BuildOwnerFilePath(logFilePath));
         if (!ownerState.live) {
             continue;
@@ -903,21 +691,10 @@ std::vector<LogInstanceInfo> EnumerateLiveLogInstances(const std::wstring& logsD
     return instances;
 }
 
-bool WriteOwnerFile(HANDLE ownerHandle, const LogSession& session) {
-    const std::string contents = "pid=" + std::to_string(session.processId) + "\n" +
-                                 "processStartFileTime=" + std::to_string(session.processStartFileTime) + "\n" +
-                                 "logFile=" + WideToUtf8(session.logFilePath) + "\n";
-
-    DWORD bytesWritten = 0;
-    if (!WriteFile(ownerHandle, contents.data(), static_cast<DWORD>(contents.size()), &bytesWritten, nullptr)) {
-        return false;
-    }
-
-    if (bytesWritten != contents.size()) {
-        return false;
-    }
-
-    return FlushFileBuffers(ownerHandle) == TRUE;
+std::string BuildOwnerFileContents(const LogSession& session) {
+    return "pid=" + std::to_string(session.processId) + "\n" +
+           "processStartFileTime=" + std::to_string(session.processStartFileTime) + "\n" +
+           "logFile=" + WideToUtf8(session.logFilePath) + "\n";
 }
 
 std::string FormatLocalDateTimeForHeader() {
@@ -925,7 +702,7 @@ std::string FormatLocalDateTimeForHeader() {
     const auto timeValue = std::chrono::system_clock::to_time_t(now);
 
     std::tm localTime{};
-    localtime_s(&localTime, &timeValue);
+    platform::ToLocalTime(timeValue, localTime);
 
     std::ostringstream stream;
     stream << std::put_time(&localTime, "%Y-%m-%d %H:%M:%S");
@@ -947,14 +724,14 @@ bool AcquireLatestLogSession(const std::wstring& logsDirectory, LogSession& outS
 
     LogSession session;
     session.logsDirectory = logsDirectory;
-    session.processId = GetCurrentProcessId();
-    GetProcessStartFileTime(session.processId, session.processStartFileTime);
+    session.processId = platform::GetOwnProcessId();
+    platform::GetProcessStartTicks(session.processId, session.processStartFileTime);
 
     CleanupStaleLatestLogs(logsDirectory);
 
     for (size_t slotIndex = 0; slotIndex < 1024; ++slotIndex) {
         session.slotIndex = slotIndex;
-        session.logFilePath = logsDirectory + L"\\" + BuildLatestLogFilename(slotIndex);
+        session.logFilePath = platform::JoinPath(logsDirectory, BuildLatestLogFilename(slotIndex));
         session.ownerFilePath = BuildOwnerFilePath(session.logFilePath);
 
         const OwnerFileState ownerState = InspectOwnerFile(session.ownerFilePath);
@@ -963,7 +740,7 @@ bool AcquireLatestLogSession(const std::wstring& logsDirectory, LogSession& outS
         }
 
         if (ownerState.exists) {
-            DeleteFileW(session.ownerFilePath.c_str());
+            platform::RemoveFile(session.ownerFilePath);
 
             const std::wstring archivedLogPath = ArchiveLatestLogFile(logsDirectory, session.logFilePath);
             if (!archivedLogPath.empty()) {
@@ -976,21 +753,7 @@ bool AcquireLatestLogSession(const std::wstring& logsDirectory, LogSession& outS
             }
         }
 
-        HANDLE ownerHandle =
-            CreateFileW(session.ownerFilePath.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
-        if (ownerHandle == INVALID_HANDLE_VALUE) {
-            const DWORD lastError = GetLastError();
-            if (lastError == ERROR_FILE_EXISTS || lastError == ERROR_ALREADY_EXISTS) {
-                continue;
-            }
-
-            continue;
-        }
-
-        const bool wroteOwnerFile = WriteOwnerFile(ownerHandle, session);
-        CloseHandle(ownerHandle);
-        if (!wroteOwnerFile) {
-            DeleteFileW(session.ownerFilePath.c_str());
+        if (!platform::CreateNewFile(session.ownerFilePath, BuildOwnerFileContents(session))) {
             continue;
         }
 
@@ -1013,7 +776,7 @@ bool AcquireLatestLogSession(const std::wstring& logsDirectory, LogSession& outS
 
 void ReleaseLatestLogSession(LogSession& session) {
     if (!session.ownerFilePath.empty()) {
-        DeleteFileW(session.ownerFilePath.c_str());
+        platform::RemoveFile(session.ownerFilePath);
     }
 
     session = LogSession{};
@@ -1025,9 +788,9 @@ bool GetCurrentProcessLogFilePath(const std::wstring& logsDirectory, std::wstrin
         return false;
     }
 
-    const DWORD currentProcessId = GetCurrentProcessId();
+    const uint32_t currentProcessId = platform::GetOwnProcessId();
     uint64_t currentProcessStartFileTime = 0;
-    if (!GetProcessStartFileTime(currentProcessId, currentProcessStartFileTime)) {
+    if (!platform::GetProcessStartTicks(currentProcessId, currentProcessStartFileTime)) {
         return false;
     }
 
@@ -1099,7 +862,7 @@ static void ProcessPendingLogArchives() {
     for (const std::wstring& archiveSrc : pendingArchives) {
         const std::wstring gzPath = archiveSrc + L".gz";
         if (CompressFileToGzip(archiveSrc, gzPath)) {
-            DeleteFileW(archiveSrc.c_str());
+            platform::RemoveFile(archiveSrc);
         }
     }
 }
@@ -1149,10 +912,10 @@ static void WriteLogsToFile(int lockTimeoutMs) {
     if (lockTimeoutMs < 0) {
         lock.lock();
     } else {
-        const ULONGLONG deadline = GetTickCount64() + static_cast<ULONGLONG>(lockTimeoutMs);
+        const uint64_t deadline = platform::GetTickMs() + static_cast<uint64_t>(lockTimeoutMs);
         while (!lock.try_lock()) {
-            if (GetTickCount64() >= deadline) return;
-            Sleep(5);
+            if (platform::GetTickMs() >= deadline) return;
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
         }
     }
     if (!logFile.is_open()) return;
@@ -1299,302 +1062,12 @@ void Log(const std::string& message) { SubmitLogLine("[" + GetTimestamp() + "] "
 
 void Log(const std::wstring& message) { Log(WideToUtf8(message)); }
 
-std::wstring Utf8ToWide(const std::string& utf8_string) {
-    if (utf8_string.empty()) return std::wstring();
-    int size_needed = MultiByteToWideChar(CP_UTF8, 0, &utf8_string[0], (int)utf8_string.size(), NULL, 0);
-    std::wstring wstr_to(size_needed, 0);
-    MultiByteToWideChar(CP_UTF8, 0, &utf8_string[0], (int)utf8_string.size(), &wstr_to[0], size_needed);
-    return wstr_to;
-}
-
-std::wstring GetEnvironmentVariableWide(const wchar_t* name) {
-    std::wstring value;
-    DWORD length = GetEnvironmentVariableW(name, nullptr, 0);
-    while (length > value.size()) {
-        value.resize(length);
-        length = GetEnvironmentVariableW(name, value.data(), static_cast<DWORD>(value.size()));
-    }
-    value.resize(length);
-    return value;
-}
-
-std::string WideToUtf8(const std::wstring& wstr) {
-    if (wstr.empty()) return std::string();
-    int size_needed = WideCharToMultiByte(CP_UTF8, 0, &wstr[0], (int)wstr.size(), NULL, 0, NULL, NULL);
-    std::string strTo(size_needed, 0);
-    WideCharToMultiByte(CP_UTF8, 0, &wstr[0], (int)wstr.size(), &strTo[0], size_needed, NULL, NULL);
-    return strTo;
-}
-
-std::string WindowsErrorText(DWORD error) {
-    wchar_t text[512];
-    DWORD length = FormatMessageW(FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS, NULL, error, 0, text,
-                                  static_cast<DWORD>(std::size(text)), NULL);
-    while (length > 0 && (text[length - 1] == L'\n' || text[length - 1] == L'\r')) { length--; }
-    return WideToUtf8(std::wstring(text, length));
-}
-
 #include "common/path_sanitize.inl"
 
 void LogException(const std::string& context, const std::exception& e) {
     std::stringstream ss;
     ss << "EXCEPTION in " << context << ": " << e.what();
     Log(ss.str());
-}
-
-void LogException(const std::string& context, DWORD exceptionCode, EXCEPTION_POINTERS* exceptionInfo) {
-    // If an exception occurs repeatedly (e.g. every frame inside SwapBuffers), logging + stack traces + FlushLogs()
-
-    const uint64_t nowMs = GetTickCount64();
-    const uintptr_t addr = (exceptionInfo && exceptionInfo->ExceptionRecord)
-                               ? reinterpret_cast<uintptr_t>(exceptionInfo->ExceptionRecord->ExceptionAddress)
-                               : 0;
-
-    // Per-process spam guard for repeated identical SEH events.
-    static std::atomic<uint64_t> s_lastSehLogMs{ 0 };
-    static std::atomic<DWORD> s_lastSehCode{ 0 };
-    static std::atomic<uintptr_t> s_lastSehAddr{ 0 };
-    static std::atomic<uint32_t> s_suppressedSehCount{ 0 };
-
-    const DWORD lastCode = s_lastSehCode.load(std::memory_order_relaxed);
-    const uintptr_t lastAddr = s_lastSehAddr.load(std::memory_order_relaxed);
-    const uint64_t lastMs = s_lastSehLogMs.load(std::memory_order_relaxed);
-
-    constexpr uint64_t kRepeatSuppressWindowMs = 250;
-    const bool isRepeatBurst = (exceptionCode == lastCode) && (addr == lastAddr) && (lastMs != 0) && ((nowMs - lastMs) < kRepeatSuppressWindowMs);
-    if (isRepeatBurst) {
-        s_suppressedSehCount.fetch_add(1, std::memory_order_relaxed);
-        return;
-    }
-
-    const uint32_t suppressed = s_suppressedSehCount.exchange(0, std::memory_order_relaxed);
-    if (suppressed > 0) {
-        Log("(Suppressed " + std::to_string(suppressed) + " repeat structured exceptions in last " +
-            std::to_string(kRepeatSuppressWindowMs) + "ms)");
-    }
-
-    s_lastSehCode.store(exceptionCode, std::memory_order_relaxed);
-    s_lastSehAddr.store(addr, std::memory_order_relaxed);
-    s_lastSehLogMs.store(nowMs, std::memory_order_relaxed);
-
-    std::stringstream ss;
-    ss << "STRUCTURED EXCEPTION in " << context << ": Code=0x" << std::hex << exceptionCode;
-    if (addr != 0) { ss << " Address=0x" << std::hex << addr; }
-    Log(ss.str());
-
-    // Try to get a simple stack trace, but do it at most once per second.
-    static std::atomic<uint64_t> s_lastStackMs{ 0 };
-    const uint64_t lastStack = s_lastStackMs.load(std::memory_order_relaxed);
-    constexpr uint64_t kStackTraceMinIntervalMs = 1000;
-    if (exceptionInfo && (lastStack == 0 || (nowMs - lastStack) >= kStackTraceMinIntervalMs)) {
-        s_lastStackMs.store(nowMs, std::memory_order_relaxed);
-        void* stack[32];
-        USHORT frames = CaptureStackBackTrace(0, 32, stack, NULL);
-        Log(FormatStackTraceWithSymbols(stack, frames));
-    }
-
-    static std::atomic<uint64_t> s_lastFlushMs{ 0 };
-    constexpr uint64_t kFlushMinIntervalMs = 1000;
-    const uint64_t lastFlush = s_lastFlushMs.load(std::memory_order_relaxed);
-    if (lastFlush == 0 || (nowMs - lastFlush) >= kFlushMinIntervalMs) {
-        s_lastFlushMs.store(nowMs, std::memory_order_relaxed);
-        FlushLogsBestEffort(500);
-    }
-}
-
-static std::atomic<LPTOP_LEVEL_EXCEPTION_FILTER> g_previousUnhandledExceptionFilter{ nullptr };
-
-LONG WINAPI CustomUnhandledExceptionFilter(EXCEPTION_POINTERS* exceptionInfo) {
-    FlushLogsBestEffort(500);
-
-    std::cerr << "[Toolscreen] EXCEPTION FILTER TRIGGERED" << std::endl;
-    std::cerr.flush();
-
-    if (exceptionInfo && exceptionInfo->ExceptionRecord) {
-        DWORD code = exceptionInfo->ExceptionRecord->ExceptionCode;
-        std::stringstream ss;
-        ss << "=== UNHANDLED EXCEPTION ===";
-        ss << "\nException Code: 0x" << std::hex << code;
-        ss << "\nException Address: 0x" << std::hex << reinterpret_cast<uintptr_t>(exceptionInfo->ExceptionRecord->ExceptionAddress);
-        ss << "\nFlags: 0x" << std::hex << exceptionInfo->ExceptionRecord->ExceptionFlags;
-
-        switch (code) {
-        case EXCEPTION_ACCESS_VIOLATION:
-            ss << "\nType: ACCESS_VIOLATION";
-            if (exceptionInfo->ExceptionRecord->NumberParameters >= 2) {
-                ss << "\nAccess Type: "
-                   << (exceptionInfo->ExceptionRecord->ExceptionInformation[0] == 0   ? "Read"
-                       : exceptionInfo->ExceptionRecord->ExceptionInformation[0] == 1 ? "Write"
-                                                                                      : "Execute");
-                ss << "\nAddress: 0x" << std::hex << exceptionInfo->ExceptionRecord->ExceptionInformation[1];
-            }
-            break;
-        case EXCEPTION_ARRAY_BOUNDS_EXCEEDED:
-            ss << "\nType: ARRAY_BOUNDS_EXCEEDED";
-            break;
-        case EXCEPTION_BREAKPOINT:
-            ss << "\nType: BREAKPOINT";
-            break;
-        case EXCEPTION_DATATYPE_MISALIGNMENT:
-            ss << "\nType: DATATYPE_MISALIGNMENT";
-            break;
-        case EXCEPTION_FLT_DENORMAL_OPERAND:
-        case EXCEPTION_FLT_DIVIDE_BY_ZERO:
-        case EXCEPTION_FLT_INEXACT_RESULT:
-        case EXCEPTION_FLT_INVALID_OPERATION:
-        case EXCEPTION_FLT_OVERFLOW:
-        case EXCEPTION_FLT_STACK_CHECK:
-        case EXCEPTION_FLT_UNDERFLOW:
-            ss << "\nType: FLOATING_POINT_EXCEPTION";
-            break;
-        case EXCEPTION_ILLEGAL_INSTRUCTION:
-            ss << "\nType: ILLEGAL_INSTRUCTION";
-            break;
-        case EXCEPTION_IN_PAGE_ERROR:
-            ss << "\nType: IN_PAGE_ERROR";
-            break;
-        case EXCEPTION_INT_DIVIDE_BY_ZERO:
-            ss << "\nType: INTEGER_DIVIDE_BY_ZERO";
-            break;
-        case EXCEPTION_INT_OVERFLOW:
-            ss << "\nType: INTEGER_OVERFLOW";
-            break;
-        case EXCEPTION_INVALID_DISPOSITION:
-            ss << "\nType: INVALID_DISPOSITION";
-            break;
-        case EXCEPTION_NONCONTINUABLE_EXCEPTION:
-            ss << "\nType: NONCONTINUABLE_EXCEPTION";
-            break;
-        case EXCEPTION_PRIV_INSTRUCTION:
-            ss << "\nType: PRIVILEGED_INSTRUCTION";
-            break;
-        case EXCEPTION_STACK_OVERFLOW:
-            ss << "\nType: STACK_OVERFLOW";
-            break;
-        default:
-            ss << "\nType: UNKNOWN";
-            break;
-        }
-
-        Log(ss.str());
-
-        // Capture stack trace
-        void* stack[64];
-        USHORT frames = CaptureStackBackTrace(0, 64, stack, NULL);
-        Log(FormatStackTraceWithSymbols(stack, frames));
-    }
-
-    Log("=== END EXCEPTION DETAILS ===");
-
-    FlushLogsBestEffort(500);
-
-    std::cerr << "[Toolscreen] EXCEPTION LOGGED - Check log file" << std::endl;
-    std::cerr.flush();
-
-#if defined(_M_ARM64)
-    // Java writes its crash report from this filter on ARM64. On x64 it does not need the filter.
-    if (const auto previousFilter = g_previousUnhandledExceptionFilter.load()) { return previousFilter(exceptionInfo); }
-#endif
-    return EXCEPTION_CONTINUE_SEARCH;
-}
-
-void SEHTranslator(unsigned int code, EXCEPTION_POINTERS* info) {
-    LogException("SEH_Translator", code, info);
-    throw SE_Exception(code, info);
-}
-
-void EnsureSymbolsInitialized() {
-    std::lock_guard<std::mutex> lock(g_symbolMutex);
-
-    if (g_symbolsInitialized.load()) { return; }
-
-    /*// Check if PDB file exists before doing any symbol initialization work
-    const char* pdbPath = "C:\\Toolscreen.pdb";
-    if (GetFileAttributesA(pdbPath) == INVALID_FILE_ATTRIBUTES) {
-        Log("WARNING: PDB file not found at C:\\Toolscreen.pdb - symbols will not be available");
-        return;
-    }*/
-
-    HANDLE process = GetCurrentProcess();
-
-    HMODULE hCurrentModule = NULL;
-    if (!GetModuleHandleEx(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                           (LPCTSTR)&EnsureSymbolsInitialized, &hCurrentModule)) {
-        Log("FAILED: Could not determine current module handle.");
-        return;
-    }
-
-    DWORD64 dllBaseAddr = (DWORD64)hCurrentModule;
-
-    std::stringstream ssAddr;
-    ssAddr << "Detected DLL loaded at address: 0x" << std::hex << dllBaseAddr;
-    Log(ssAddr.str());
-    g_symbolsInitialized.store(true);
-    return;
-    /*
-
-    DWORD options = SymGetOptions();
-    options |= SYMOPT_LOAD_LINES;
-    options |= SYMOPT_UNDNAME;
-    options |= SYMOPT_DEFERRED_LOADS;
-    options |= SYMOPT_FAIL_CRITICAL_ERRORS;
-    SymSetOptions(options);
-
-    if (!SymInitialize(process, NULL, FALSE)) {
-        DWORD error = GetLastError();
-        std::stringstream ss;
-        ss << "FAILED: SymInitialize error " << error;
-        Log(ss.str());
-        return;
-    }
-
-    Log(std::string("Force loading PDB: ") + pdbPath);
-
-    DWORD pdbFileSize = 0;
-    WIN32_FILE_ATTRIBUTE_DATA fileInfo;
-    if (GetFileAttributesExA(pdbPath, GetFileExInfoStandard, &fileInfo)) { pdbFileSize = fileInfo.nFileSizeLow; }
-
-    DWORD64 baseAddr = SymLoadModuleEx(process, NULL, pdbPath, NULL, dllBaseAddr, pdbFileSize, NULL, 0);
-
-    if (baseAddr == 0) {
-        DWORD error = GetLastError();
-        std::stringstream ss;
-        ss << "FAILED: SymLoadModuleEx error " << error << " (0x" << std::hex << error << ")";
-        Log(ss.str());
-    } else {
-        g_symbolsInitialized.store(true);
-        Log("SUCCESS: Symbols loaded manually from Toolscreen.pdb mapped to Toolscreen memory.");
-    }*/
-}
-
-void InstallGlobalExceptionHandlers() {
-    EnsureSymbolsInitialized();
-
-    signal(SIGABRT, SignalHandler);
-
-    const LPTOP_LEVEL_EXCEPTION_FILTER previousFilter = SetUnhandledExceptionFilter(CustomUnhandledExceptionFilter);
-    if (previousFilter != CustomUnhandledExceptionFilter) { g_previousUnhandledExceptionFilter = previousFilter; }
-
-    // Install SEH to C++ exception translator
-    _set_se_translator(SEHTranslator);
-
-    Log("Global exception handlers installed (SEH + SIGABRT + Symbols)");
-}
-
-std::wstring GetToolscreenPath() {
-    WCHAR currentDir[MAX_PATH];
-    if (GetCurrentDirectoryW(MAX_PATH, currentDir)) {
-        std::wstring localPath = std::wstring(currentDir) + L"\\toolscreen";
-        DWORD attrs = GetFileAttributesW(localPath.c_str());
-        if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY)) { return localPath; }
-    }
-
-    WCHAR userProfile[MAX_PATH];
-    if (SUCCEEDED(SHGetFolderPathW(NULL, CSIDL_PROFILE, NULL, 0, userProfile))) {
-        std::wstring path = std::wstring(userProfile) + L"\\.config\\toolscreen";
-        if (SHCreateDirectoryExW(NULL, path.c_str(), NULL) == ERROR_SUCCESS || GetLastError() == ERROR_ALREADY_EXISTS) { return path; }
-    }
-    return L"";
 }
 
 // Async version - fire and forget, no blocking
@@ -1870,8 +1343,9 @@ bool SwitchToMode(const std::string& newModeId, const std::string& source, bool 
     // The window thread replaces this size with that of the published mode, so post it only after publishing the new one.
     const int wmWidth = toModeCopy.width > 0 ? toModeCopy.width : toWidth;
     const int wmHeight = toModeCopy.height > 0 ? toModeCopy.height : toHeight;
-    if (RequestWindowClientResize(g_minecraftHwnd.load(), wmWidth, wmHeight, "mode_transition:start")) {
-        LogCategory("animation", "[ANIMATION] WM_SIZE sent immediately: " + std::to_string(wmWidth) + "x" + std::to_string(wmHeight));
+    if (platform::RequestGameResize(platform::GetGameWindow(), wmWidth, wmHeight, "mode_transition:start")) {
+        LogCategory("animation", std::string("[ANIMATION] ") + platform::GetLogNames().windowResize + " sent immediately: " + std::to_string(wmWidth) + "x" +
+                                     std::to_string(wmHeight));
     }
 
     modeLock.unlock();
@@ -1883,50 +1357,12 @@ bool SwitchToMode(const std::string& newModeId, const std::string& source, bool 
     return true;
 }
 
-bool GetMonitorRectForWindow(HWND hwnd, RECT& outRect) {
-    if (!hwnd) { return false; }
-
-    HMONITOR mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
-    if (!mon) {
-        RECT wr{};
-        if (GetWindowRect(hwnd, &wr)) {
-            mon = MonitorFromRect(&wr, MONITOR_DEFAULTTONEAREST);
-        }
-    }
-    if (!mon) { return false; }
-
-    MONITORINFO mi{};
-    mi.cbSize = sizeof(mi);
-    if (!GetMonitorInfo(mon, &mi)) { return false; }
-
-    outRect = mi.rcMonitor;
-    return true;
-}
-
-bool GetMonitorSizeForWindow(HWND hwnd, int& outW, int& outH) {
-    RECT r{};
-    if (!GetMonitorRectForWindow(hwnd, r)) { return false; }
+bool GetMonitorSizeForWindow(platform::WindowHandle window, int& outW, int& outH) {
+    ScreenRect r;
+    if (!platform::GetDisplayRect(window, r)) { return false; }
     outW = (r.right - r.left);
     outH = (r.bottom - r.top);
     return (outW > 0 && outH > 0);
-}
-
-bool GetWindowClientRectInScreen(HWND hwnd, RECT& outRect) {
-    if (!hwnd) { return false; }
-
-    RECT clientRect{};
-    if (!GetClientRect(hwnd, &clientRect)) { return false; }
-
-    POINT topLeft{ clientRect.left, clientRect.top };
-    POINT bottomRight{ clientRect.right, clientRect.bottom };
-    if (!ClientToScreen(hwnd, &topLeft) || !ClientToScreen(hwnd, &bottomRight)) { return false; }
-
-    outRect.left = topLeft.x;
-    outRect.top = topLeft.y;
-    outRect.right = bottomRight.x;
-    outRect.bottom = bottomRight.y;
-
-    return (outRect.right > outRect.left) && (outRect.bottom > outRect.top);
 }
 
 #if defined(TOOLSCREEN_GUI_INTEGRATION_TESTS)
@@ -1946,19 +1382,7 @@ bool IsCursorVisible() {
         s_testCursorVisibilityOverride.load(std::memory_order_acquire);
     if (testOverride >= 0) { return testOverride != 0; }
 #endif
-    if (g_gameVersion >= GameVersion(1, 13, 0)) {
-        CURSORINFO ci = { sizeof(CURSORINFO) };
-        if (!GetCursorInfo(&ci)) {
-            Log("Failed to get cursor info");
-            return false;
-        }
-        return (ci.flags & CURSOR_SHOWING) != 0;
-    }
-
-    if (g_specialCursorHandle.load() == NULL) { return true; }
-
-    HCURSOR cur = GetCursor();
-    return cur != NULL && cur != g_specialCursorHandle.load();
+    return platform::IsSystemCursorShown();
 }
 
 bool IsGameCursorFree() {
@@ -2250,45 +1674,6 @@ ModeViewportInfo GetCurrentModeViewport() {
     return GetCurrentModeViewport_Internal();
 }
 
-GLuint CompileShader(GLenum type, const char* source) {
-    GLuint shader = glCreateShader(type);
-    glShaderSource(shader, 1, &source, NULL);
-    glCompileShader(shader);
-    GLint ok;
-    glGetShaderiv(shader, GL_COMPILE_STATUS, &ok);
-    if (!ok) {
-        char log[512];
-        glGetShaderInfoLog(shader, 512, NULL, log);
-        Log("ERROR: Shader compile failed: " + std::string(log));
-        glDeleteShader(shader);
-        return 0;
-    }
-    return shader;
-}
-
-GLuint CreateShaderProgram(const char* vert, const char* frag) {
-    PROFILE_SCOPE_CAT("Shader Program Creation", "GPU Operations");
-    GLuint v = CompileShader(GL_VERTEX_SHADER, vert);
-    GLuint f = CompileShader(GL_FRAGMENT_SHADER, frag);
-    if (v == 0 || f == 0) return 0;
-    GLuint p = glCreateProgram();
-    glAttachShader(p, v);
-    glAttachShader(p, f);
-    glLinkProgram(p);
-    GLint ok;
-    glGetProgramiv(p, GL_LINK_STATUS, &ok);
-    if (!ok) {
-        char log[512];
-        glGetProgramInfoLog(p, 512, NULL, log);
-        Log("ERROR: Shader link failed: " + std::string(log));
-        glDeleteProgram(p);
-        p = 0;
-    }
-    glDeleteShader(v);
-    glDeleteShader(f);
-    return p;
-}
-
 // Numbers the image loads, so a slow older decode cannot replace a newer one. Guarded by g_decodedImagesMutex.
 static uint64_t s_imageLoadCount = 0;
 static uint64_t s_cancelledImageLoads = 0; // Loads up to this number are dropped.
@@ -2333,21 +1718,15 @@ void LoadImageAsync(DecodedImageData::Type type, std::string id, std::string pat
     }
 
     std::thread([type, request, id, path, toolscreenPath, videoCacheBudgetMiB, videoCacheBudgetBytes]() {
-        _set_se_translator(SEHTranslator);
-        stbi_set_flip_vertically_on_load_thread(1);
+        const auto logCompleted = [&]() { LogCategory("image_monitor", "Image load thread for '" + id + "' has completed."); };
+        const bool finished = platform::RunGuarded("ImageLoadThread for '" + id + "'", [&]() {
+            stbi_set_flip_vertically_on_load_thread(1);
 
-        try {
             LogCategory("image_monitor", "Started thread for loading image '" + id + "' from path '" + path + "'");
             try {
                 if (g_isShuttingDown.load()) { return; }
 
-                std::wstring final_path;
-                std::wstring image_wpath = Utf8ToWide(path);
-                if (PathIsRelativeW(image_wpath.c_str()) && !toolscreenPath.empty()) {
-                    final_path = toolscreenPath + L"\\" + image_wpath;
-                } else {
-                    final_path = image_wpath;
-                }
+                const std::wstring final_path = platform::ResolveConfiguredPath(toolscreenPath, Utf8ToWide(path));
                 std::string path_utf8 = WideToUtf8(final_path);
 
                 const VisualMediaKind mediaKind = DetectVisualMediaKindFromPath(path);
@@ -2400,8 +1779,8 @@ void LoadImageAsync(DecodedImageData::Type type, std::string id, std::string pat
                 // stb's own fopen uses the ANSI code page; open via the wide path so non-ASCII paths work.
                 bool stillImageOpenFailed = false;
                 auto loadStillImage = [&]() -> unsigned char* {
-                    FILE* imageFile = nullptr;
-                    if (_wfopen_s(&imageFile, final_path.c_str(), L"rb") != 0 || !imageFile) {
+                    FILE* imageFile = platform::OpenFileForReading(final_path);
+                    if (!imageFile) {
                         stillImageOpenFailed = true;
                         return nullptr;
                     }
@@ -2411,9 +1790,8 @@ void LoadImageAsync(DecodedImageData::Type type, std::string id, std::string pat
                 };
 
                 if (!isVideo && isGif) {
-                    FILE* f = nullptr;
-                    errno_t err = _wfopen_s(&f, final_path.c_str(), L"rb");
-                    if (err == 0 && f) {
+                    FILE* f = platform::OpenFileForReading(final_path);
+                    if (f) {
                         fseek(f, 0, SEEK_END);
                         long fileSize = ftell(f);
                         fseek(f, 0, SEEK_SET);
@@ -2574,12 +1952,9 @@ void LoadImageAsync(DecodedImageData::Type type, std::string id, std::string pat
             } catch (const std::exception& ex) {
                 Log("ERROR: Exception during image load for '" + id + "' from '" + path + "': " + ex.what());
             }
-        } catch (const SE_Exception& e) {
-            LogException("ImageLoadThread (SEH) for '" + id + "'", e.getCode(), e.getInfo());
-        } catch (const std::exception& e) { LogException("ImageLoadThread for '" + id + "'", e); } catch (...) {
-            Log("EXCEPTION in ImageLoadThread for '" + id + "': Unknown exception");
-        }
-        LogCategory("image_monitor", "Image load thread for '" + id + "' has completed.");
+            logCompleted();
+        });
+        if (!finished) { logCompleted(); }
     }).detach();
 }
 
@@ -2619,49 +1994,42 @@ void LoadAllImages() {
 }
 
 namespace {
+constexpr size_t kMaxStateFileSize = 65536;
+
 long long NowEpochMillis() {
     return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
 }
 
 bool ReadAliveFileBytes(const std::wstring& alivePath, unsigned char (&bytes)[16]) {
-    HANDLE file = CreateFileW(alivePath.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING,
-                              FILE_ATTRIBUTE_NORMAL, NULL);
-    if (file == INVALID_HANDLE_VALUE) { return false; }
-    DWORD bytesRead = 0;
-    const bool readWholeFile = ReadFile(file, bytes, sizeof(bytes), &bytesRead, NULL) && bytesRead == sizeof(bytes);
-    CloseHandle(file);
-    return readWholeFile;
+    platform::SharedFileReader file;
+    std::string contents;
+    if (!file.Open(alivePath) || !file.Read(contents, kMaxStateFileSize) || contents.size() < sizeof(bytes)) { return false; }
+    std::memcpy(bytes, contents.data(), sizeof(bytes));
+    return true;
 }
 
 bool IsHermesAlive(const std::wstring& alivePath) {
     if (alivePath.empty()) { return false; }
     unsigned char bytes[16] = {};
     if (!ReadAliveFileBytes(alivePath, bytes)) { return false; }
-    return game_state_source::EvaluateHermesAlive(bytes, static_cast<uint64_t>(GetCurrentProcessId()), NowEpochMillis());
+    return game_state_source::EvaluateHermesAlive(bytes, static_cast<uint64_t>(platform::GetOwnProcessId()), NowEpochMillis());
 }
 
 bool StateOutputFileAvailable(const std::wstring& path) {
     if (path.empty()) { return false; }
-    HANDLE file = CreateFileW(path.c_str(), FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
-                              OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
-    if (file == INVALID_HANDLE_VALUE) { return false; }
-    FILETIME writeTime{};
-    const bool haveWriteTime = GetFileTime(file, NULL, NULL, &writeTime) != FALSE;
-    CloseHandle(file);
+    uint64_t writeTicks = 0;
+    if (!platform::GetFileWriteTicks(path, writeTicks)) { return false; }
 
-    FILETIME processStart{}, exitTime{}, kernelTime{}, userTime{};
-    if (!haveWriteTime || !GetProcessTimes(GetCurrentProcess(), &processStart, &exitTime, &kernelTime, &userTime)) { return true; }
+    uint64_t processStartTicks = 0;
+    if (!platform::GetProcessStartTicks(platform::GetOwnProcessId(), processStartTicks)) { return true; }
 
     static uint64_t s_oldWriteTime = 0;
-    const auto ticks = [](const FILETIME& time) { return (static_cast<uint64_t>(time.dwHighDateTime) << 32) | time.dwLowDateTime; };
-    return game_state_source::IsStateFileFromThisRun(ticks(writeTime), ticks(processStart), s_oldWriteTime);
+    return game_state_source::IsStateFileFromThisRun(writeTicks, processStartTicks, s_oldWriteTime);
 }
 }  // namespace
 
-DWORD WINAPI FileMonitorThread(LPVOID lpParam) {
-    _set_se_translator(SEHTranslator);
-
-    try {
+void FileMonitorThread() {
+    platform::RunGuarded("FileMonitorThread", [] {
         Log("[FMON] FileMonitorThread started.");
         g_isStateOutputAvailable.store(false, std::memory_order_release);
         g_activeGameStateSource.store(GameStateSourceKind::None, std::memory_order_release);
@@ -2670,32 +2038,28 @@ DWORD WINAPI FileMonitorThread(LPVOID lpParam) {
             return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
         };
 
-        std::vector<char> buffer;
-        buffer.reserve(512);
+        std::string content;
+        content.reserve(512);
 
-        HANDLE hFile = INVALID_HANDLE_VALUE;
+        platform::SharedFileReader file;
         GameStateSourceKind openSource = GameStateSourceKind::None;
-        FILETIME lastWriteTime{};
+        uint64_t lastWriteTime = 0;
         bool haveLastWriteTime = false;
 
-        constexpr DWORD kFileMonitorSleepMs = 8;
-        constexpr DWORD kMaxStateFileSize = 65536;
+        constexpr auto kFileMonitorSleep = std::chrono::milliseconds(8);
         constexpr long long kSourceCheckIntervalMs = 1000;
         long long lastSourceCheckMs = steadyNowMs() - kSourceCheckIntervalMs;
         GameStateSourceKind activeSource = GameStateSourceKind::None;
 
         auto closeActiveFile = [&]() {
-            if (hFile != INVALID_HANDLE_VALUE) {
-                CloseHandle(hFile);
-                hFile = INVALID_HANDLE_VALUE;
-            }
+            file.Close();
             openSource = GameStateSourceKind::None;
             haveLastWriteTime = false;
             g_isModernLoadingScreen.store(false, std::memory_order_release);
         };
 
         while (!g_stopMonitoring) {
-            Sleep(kFileMonitorSleepMs);
+            std::this_thread::sleep_for(kFileMonitorSleep);
 
             const long long nowMs = steadyNowMs();
             if (nowMs - lastSourceCheckMs >= kSourceCheckIntervalMs) {
@@ -2715,27 +2079,17 @@ DWORD WINAPI FileMonitorThread(LPVOID lpParam) {
             if (activeSource != openSource) {
                 closeActiveFile();
                 const std::wstring& path = (activeSource == GameStateSourceKind::Hermes) ? g_stateFilePath : g_stateOutputFilePath;
-                hFile = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING,
-                                    FILE_ATTRIBUTE_NORMAL, NULL);
-                if (hFile == INVALID_HANDLE_VALUE) { continue; }
+                if (!file.Open(path)) { continue; }
                 openSource = activeSource;
             }
 
-            FILETIME curWriteTime{};
-            if (GetFileTime(hFile, NULL, NULL, &curWriteTime)) {
-                if (haveLastWriteTime && CompareFileTime(&lastWriteTime, &curWriteTime) == 0) { continue; }
+            uint64_t curWriteTime = 0;
+            if (file.GetWriteTicks(curWriteTime)) {
+                if (haveLastWriteTime && lastWriteTime == curWriteTime) { continue; }
             }
 
-            if (SetFilePointer(hFile, 0, NULL, FILE_BEGIN) == INVALID_SET_FILE_POINTER) { continue; }
+            if (!file.Read(content, kMaxStateFileSize)) { continue; }
 
-            DWORD fileSize = GetFileSize(hFile, NULL);
-            if (fileSize == 0 || fileSize >= kMaxStateFileSize) { continue; }
-
-            buffer.resize(fileSize);
-            DWORD bytesRead = 0;
-            if (!ReadFile(hFile, buffer.data(), fileSize, &bytesRead, NULL) || bytesRead != fileSize) { continue; }
-
-            std::string content(buffer.data(), bytesRead);
             std::optional<std::string> state = (openSource == GameStateSourceKind::Hermes)
                                                    ? game_state_source::DeriveStateFromHermesJson(content)
                                                    : game_state_source::DeriveStateFromStateOutputText(content);
@@ -2752,66 +2106,47 @@ DWORD WINAPI FileMonitorThread(LPVOID lpParam) {
 
         closeActiveFile();
         Log("[FMON] FileMonitorThread stopped.");
-        return 0;
-    } catch (const SE_Exception& e) {
-        LogException("FileMonitorThread (SEH)", e.getCode(), e.getInfo());
-        return 1;
-    } catch (const std::exception& e) {
-        LogException("FileMonitorThread", e);
-        return 1;
-    } catch (...) {
-        Log("EXCEPTION in FileMonitorThread: Unknown exception");
-        return 1;
-    }
+    });
 }
 
 // One check of the image monitor. Returns the images whose file changed, or appeared after it was missing.
 std::vector<ImageConfig> FindImagesToReload(const std::vector<ImageConfig>& imagesToCheck) {
-    static std::map<std::string, FILETIME> s_lastWriteTimes;
+    static std::map<std::string, uint64_t> s_lastWriteTimes;
     static std::unordered_set<std::string> s_missingImages;
     std::vector<ImageConfig> changedImages;
 
     for (const auto& img : imagesToCheck) {
         if (img.path.empty()) continue;
 
-        std::wstring final_path = Utf8ToWide(img.path);
-        if (PathIsRelativeW(final_path.c_str())) { final_path = g_toolscreenPath + L"\\" + final_path; }
-
-        HANDLE hFile = CreateFileW(final_path.c_str(), GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
-        if (hFile == INVALID_HANDLE_VALUE) {
+        uint64_t currentWriteTime = 0;
+        if (!platform::GetSettledFileWriteTicks(platform::ResolveConfiguredPath(g_toolscreenPath, Utf8ToWide(img.path)), currentWriteTime)) {
             s_missingImages.insert(img.name);
             continue;
         }
 
-        FILETIME currentWriteTime;
-        if (GetFileTime(hFile, NULL, NULL, &currentWriteTime)) {
-            auto it = s_lastWriteTimes.find(img.name);
-            if (it != s_lastWriteTimes.end()) {
-                if (CompareFileTime(&it->second, &currentWriteTime) != 0) {
-                    changedImages.push_back(img);
-                    it->second = currentWriteTime;
-                }
-            } else if (!s_missingImages.contains(img.name)) {
-                // LoadAllImages loads the files that exist at startup.
-                s_lastWriteTimes[img.name] = currentWriteTime;
-            } else if (g_allImagesLoaded) {
+        auto it = s_lastWriteTimes.find(img.name);
+        if (it != s_lastWriteTimes.end()) {
+            if (it->second != currentWriteTime) {
                 changedImages.push_back(img);
-                s_lastWriteTimes[img.name] = currentWriteTime;
+                it->second = currentWriteTime;
             }
+        } else if (!s_missingImages.contains(img.name)) {
+            // LoadAllImages loads the files that exist at startup.
+            s_lastWriteTimes[img.name] = currentWriteTime;
+        } else if (g_allImagesLoaded) {
+            changedImages.push_back(img);
+            s_lastWriteTimes[img.name] = currentWriteTime;
         }
-        CloseHandle(hFile);
     }
     return changedImages;
 }
 
-DWORD WINAPI ImageMonitorThread(LPVOID lpParam) {
-    _set_se_translator(SEHTranslator);
-
-    try {
+void ImageMonitorThread() {
+    platform::RunGuarded("ImageMonitorThread", [] {
         Log("[IMON] ImageMonitorThread started.");
 
         while (!g_stopImageMonitoring) {
-            Sleep(250);
+            std::this_thread::sleep_for(std::chrono::milliseconds(250));
 
             // Use snapshot to avoid racing GUI edits and to allow future lock-free snapshot impls.
             auto cfgSnap = GetConfigSnapshot();
@@ -2823,470 +2158,7 @@ DWORD WINAPI ImageMonitorThread(LPVOID lpParam) {
             }
         }
         Log("[IMON] ImageMonitorThread stopped.");
-        return 0;
-    } catch (const SE_Exception& e) {
-        LogException("ImageMonitorThread (SEH)", e.getCode(), e.getInfo());
-        return 1;
-    } catch (const std::exception& e) {
-        LogException("ImageMonitorThread", e);
-        return 1;
-    } catch (...) {
-        Log("EXCEPTION in ImageMonitorThread: Unknown exception");
-        return 1;
-    }
-}
-
-bool MatchesConfiguredInputKeyEvent(DWORD incomingVk, DWORD incomingRawVk, DWORD configuredKey) {
-    if (configuredKey == 0) return false;
-    if (incomingVk == configuredKey) return true;
-
-    if (configuredKey == VK_CONTROL) {
-        return incomingVk == VK_LCONTROL || incomingVk == VK_RCONTROL || incomingRawVk == VK_CONTROL;
-    }
-    if (configuredKey == VK_SHIFT) {
-        return incomingVk == VK_LSHIFT || incomingVk == VK_RSHIFT || incomingRawVk == VK_SHIFT;
-    }
-    if (configuredKey == VK_MENU) {
-        return incomingVk == VK_LMENU || incomingVk == VK_RMENU || incomingRawVk == VK_MENU;
-    }
-
-    if (incomingRawVk == VK_CONTROL && incomingVk == VK_CONTROL && (configuredKey == VK_LCONTROL || configuredKey == VK_RCONTROL)) {
-        return true;
-    }
-    if (incomingRawVk == VK_SHIFT && incomingVk == VK_SHIFT && (configuredKey == VK_LSHIFT || configuredKey == VK_RSHIFT)) {
-        return true;
-    }
-    if (incomingRawVk == VK_MENU && incomingVk == VK_MENU && (configuredKey == VK_LMENU || configuredKey == VK_RMENU)) {
-        return true;
-    }
-
-    return false;
-}
-
-bool IsConfiguredInputKeyDown(DWORD key) {
-    auto isKeyboardKeyDown = [](int vk) {
-        return (GetKeyState(vk) & 0x8000) != 0;
-    };
-    auto isMouseKeyDown = [](DWORD vk) {
-        return (GetLogicalAsyncKeyState(vk) & 0x8000) != 0;
-    };
-
-    switch (key) {
-    case VK_CONTROL:
-        return isKeyboardKeyDown(VK_LCONTROL) || isKeyboardKeyDown(VK_RCONTROL);
-    case VK_LCONTROL:
-        return isKeyboardKeyDown(VK_LCONTROL);
-    case VK_RCONTROL:
-        return isKeyboardKeyDown(VK_RCONTROL);
-    case VK_SHIFT:
-        return isKeyboardKeyDown(VK_LSHIFT) || isKeyboardKeyDown(VK_RSHIFT);
-    case VK_LSHIFT:
-        return isKeyboardKeyDown(VK_LSHIFT);
-    case VK_RSHIFT:
-        return isKeyboardKeyDown(VK_RSHIFT);
-    case VK_MENU:
-        return isKeyboardKeyDown(VK_LMENU) || isKeyboardKeyDown(VK_RMENU);
-    case VK_LMENU:
-        return isKeyboardKeyDown(VK_LMENU);
-    case VK_RMENU:
-        return isKeyboardKeyDown(VK_RMENU);
-    case VK_LBUTTON:
-    case VK_RBUTTON:
-    case VK_MBUTTON:
-    case VK_XBUTTON1:
-    case VK_XBUTTON2:
-        return isMouseKeyDown(key);
-    default:
-        return isKeyboardKeyDown(static_cast<int>(key));
-    }
-}
-
-bool CheckHotkeyMatch(const std::vector<DWORD>& keys, WPARAM wParam, const std::vector<DWORD>& exclusionKeys, bool skipLiveKeyStateChecks,
-                      size_t minKeyCount, WPARAM rawWParam, bool hasIncomingKeyState, bool incomingIsKeyDown, bool skipExclusionChecks,
-                      bool isReleaseHotkey) {
-    PROFILE_SCOPE_CAT("Hotkey Match Check", "Game Logic");
-    if (keys.empty()) return false;
-    if (keys.size() < minKeyCount) return false;
-
-    auto isModifierKey = [](DWORD key) {
-        return key == VK_CONTROL || key == VK_LCONTROL || key == VK_RCONTROL || key == VK_SHIFT || key == VK_LSHIFT || key == VK_RSHIFT ||
-               key == VK_MENU || key == VK_LMENU || key == VK_RMENU;
-    };
-
-    const bool lctrl_down = IsConfiguredInputKeyDown(VK_LCONTROL);
-    const bool rctrl_down = IsConfiguredInputKeyDown(VK_RCONTROL);
-    const bool lshift_down = IsConfiguredInputKeyDown(VK_LSHIFT);
-    const bool rshift_down = IsConfiguredInputKeyDown(VK_RSHIFT);
-    const bool lalt_down = IsConfiguredInputKeyDown(VK_LMENU);
-    const bool ralt_down = IsConfiguredInputKeyDown(VK_RMENU);
-    const bool ctrl_down_now = lctrl_down || rctrl_down;
-    const bool shift_down_now = lshift_down || rshift_down;
-    const bool alt_down_now = lalt_down || ralt_down;
-
-    auto matchesModifierFamilyEvent = [&](DWORD key) {
-        switch (key) {
-        case VK_CONTROL:
-        case VK_LCONTROL:
-        case VK_RCONTROL:
-            return wParam == VK_CONTROL || wParam == VK_LCONTROL || wParam == VK_RCONTROL || rawWParam == VK_CONTROL;
-        case VK_SHIFT:
-        case VK_LSHIFT:
-        case VK_RSHIFT:
-            return wParam == VK_SHIFT || wParam == VK_LSHIFT || wParam == VK_RSHIFT || rawWParam == VK_SHIFT;
-        case VK_MENU:
-        case VK_LMENU:
-        case VK_RMENU:
-            return wParam == VK_MENU || wParam == VK_LMENU || wParam == VK_RMENU || rawWParam == VK_MENU;
-        default:
-            return false;
-        }
-    };
-
-    auto getGenericModifierKey = [](DWORD key) {
-        switch (key) {
-        case VK_CONTROL:
-        case VK_LCONTROL:
-        case VK_RCONTROL:
-            return static_cast<DWORD>(VK_CONTROL);
-        case VK_SHIFT:
-        case VK_LSHIFT:
-        case VK_RSHIFT:
-            return static_cast<DWORD>(VK_SHIFT);
-        case VK_MENU:
-        case VK_LMENU:
-        case VK_RMENU:
-            return static_cast<DWORD>(VK_MENU);
-        default:
-            return key;
-        }
-    };
-
-    auto isModifierDownNow = [&](DWORD key) {
-        switch (key) {
-        case VK_CONTROL:
-            return ctrl_down_now;
-        case VK_LCONTROL:
-            return lctrl_down;
-        case VK_RCONTROL:
-            return rctrl_down;
-        case VK_SHIFT:
-            return shift_down_now;
-        case VK_LSHIFT:
-            return lshift_down;
-        case VK_RSHIFT:
-            return rshift_down;
-        case VK_MENU:
-            return alt_down_now;
-        case VK_LMENU:
-            return lalt_down;
-        case VK_RMENU:
-            return ralt_down;
-        default:
-            return IsConfiguredInputKeyDown(key);
-        }
-    };
-
-    if (!skipExclusionChecks) {
-        for (DWORD excluded_key : exclusionKeys) {
-            bool excludedPressed = false;
-            if (excluded_key == VK_CONTROL) {
-                excludedPressed = ctrl_down_now || IsKeyCurrentlyLowLevelSuppressed(VK_LCONTROL) || IsKeyCurrentlyLowLevelSuppressed(VK_RCONTROL);
-            } else if (excluded_key == VK_LCONTROL) {
-                excludedPressed = lctrl_down || IsKeyCurrentlyLowLevelSuppressed(VK_LCONTROL);
-            } else if (excluded_key == VK_RCONTROL) {
-                excludedPressed = rctrl_down || IsKeyCurrentlyLowLevelSuppressed(VK_RCONTROL);
-            } else if (excluded_key == VK_SHIFT) {
-                excludedPressed = shift_down_now || IsKeyCurrentlyLowLevelSuppressed(VK_LSHIFT) || IsKeyCurrentlyLowLevelSuppressed(VK_RSHIFT);
-            } else if (excluded_key == VK_LSHIFT) {
-                excludedPressed = lshift_down || IsKeyCurrentlyLowLevelSuppressed(VK_LSHIFT);
-            } else if (excluded_key == VK_RSHIFT) {
-                excludedPressed = rshift_down || IsKeyCurrentlyLowLevelSuppressed(VK_RSHIFT);
-            } else if (excluded_key == VK_MENU) {
-                excludedPressed = alt_down_now || IsKeyCurrentlyLowLevelSuppressed(VK_LMENU) || IsKeyCurrentlyLowLevelSuppressed(VK_RMENU);
-            } else if (excluded_key == VK_LMENU) {
-                excludedPressed = lalt_down || IsKeyCurrentlyLowLevelSuppressed(VK_LMENU);
-            } else if (excluded_key == VK_RMENU) {
-                excludedPressed = ralt_down || IsKeyCurrentlyLowLevelSuppressed(VK_RMENU);
-            } else {
-                excludedPressed = IsConfiguredInputKeyDown(excluded_key) || IsKeyCurrentlyLowLevelSuppressed(excluded_key);
-            }
-            excludedPressed = excludedPressed || IsKeyDownForVulkanFastPathCopy(excluded_key);
-
-            if (excludedPressed) {
-                if (g_config.debug.showHotkeyDebug) { Log("[Hotkey] FAIL: Exclusion key " + std::to_string(excluded_key) + " is pressed"); }
-                return false;
-            }
-        }
-    }
-
-    DWORD main_key = keys.back();
-
-    bool requires_lctrl = false, requires_rctrl = false, requires_ctrl = false;
-    bool requires_lshift = false, requires_rshift = false, requires_shift = false;
-    bool requires_lalt = false, requires_ralt = false, requires_alt = false;
-
-    if (!skipLiveKeyStateChecks) {
-        for (size_t i = 0; i < keys.size() - 1; ++i) {
-            DWORD key = keys[i];
-            if (key == VK_LCONTROL)
-                requires_lctrl = true;
-            else if (key == VK_RCONTROL)
-                requires_rctrl = true;
-            else if (key == VK_CONTROL)
-                requires_ctrl = true;
-            else if (key == VK_LSHIFT)
-                requires_lshift = true;
-            else if (key == VK_RSHIFT)
-                requires_rshift = true;
-            else if (key == VK_SHIFT)
-                requires_shift = true;
-            else if (key == VK_LMENU)
-                requires_lalt = true;
-            else if (key == VK_RMENU)
-                requires_ralt = true;
-            else if (key == VK_MENU)
-                requires_alt = true;
-        }
-    }
-
-    bool s_enableHotkeyDebug = g_config.debug.showHotkeyDebug;
-    std::string keyCombo;
-
-    if (s_enableHotkeyDebug) {
-        keyCombo = GetKeyComboString(keys);
-        Log("[Hotkey] Check: " + keyCombo + " vs keypress " + std::to_string(wParam));
-    }
-
-    // Handle modifier keys specially - Windows may report generic modifiers in wParam,
-    // and release-style paths need to reason about post-event modifier state.
-    const bool isModifierReleaseEvent = skipLiveKeyStateChecks && hasIncomingKeyState && !incomingIsKeyDown && isModifierKey(main_key) &&
-                                        matchesModifierFamilyEvent(main_key);
-
-    bool main_key_pressed = false;
-
-    if (isModifierReleaseEvent) {
-        const DWORD genericModifierKey = getGenericModifierKey(main_key);
-        const bool isSpecificModifierKey = main_key != genericModifierKey;
-
-        if (isSpecificModifierKey && wParam == main_key) {
-            main_key_pressed = true;
-        } else if (isSpecificModifierKey && wParam != genericModifierKey) {
-            main_key_pressed = false;
-        } else {
-            main_key_pressed = !isModifierDownNow(main_key);
-        }
-    } else {
-        main_key_pressed = (main_key == wParam);
-    }
-
-    if (!main_key_pressed && !isModifierReleaseEvent) {
-        switch (main_key) {
-        case VK_CONTROL:
-            main_key_pressed = (wParam == VK_CONTROL || wParam == VK_LCONTROL || wParam == VK_RCONTROL);
-            break;
-        case VK_LCONTROL:
-            main_key_pressed = (wParam == VK_LCONTROL) || (wParam == VK_CONTROL && (skipLiveKeyStateChecks ? true : lctrl_down));
-            break;
-        case VK_RCONTROL:
-            main_key_pressed = (wParam == VK_RCONTROL) || (wParam == VK_CONTROL && (skipLiveKeyStateChecks ? true : rctrl_down));
-            break;
-        case VK_SHIFT:
-            main_key_pressed = (wParam == VK_SHIFT || wParam == VK_LSHIFT || wParam == VK_RSHIFT);
-            break;
-        case VK_LSHIFT:
-            main_key_pressed = (wParam == VK_LSHIFT) || (wParam == VK_SHIFT && (skipLiveKeyStateChecks ? true : lshift_down));
-            break;
-        case VK_RSHIFT:
-            main_key_pressed = (wParam == VK_RSHIFT) || (wParam == VK_SHIFT && (skipLiveKeyStateChecks ? true : rshift_down));
-            break;
-        case VK_MENU:
-            main_key_pressed = (wParam == VK_MENU || wParam == VK_LMENU || wParam == VK_RMENU);
-            break;
-        case VK_LMENU:
-            main_key_pressed = (wParam == VK_LMENU) || (wParam == VK_MENU && (skipLiveKeyStateChecks ? true : lalt_down));
-            break;
-        case VK_RMENU:
-            main_key_pressed = (wParam == VK_RMENU) || (wParam == VK_MENU && (skipLiveKeyStateChecks ? true : ralt_down));
-            break;
-        default:
-            break;
-        }
-    }
-
-    if (!main_key_pressed) {
-        if (s_enableHotkeyDebug) { Log("[Hotkey] SKIP: main key " + std::to_string(main_key) + " != " + std::to_string(wParam)); }
-        return false;
-    }
-
-    if (!skipLiveKeyStateChecks) {
-        if (s_enableHotkeyDebug) {
-            Log("[Hotkey] Modifiers - Need: LCtrl=" + std::to_string(requires_lctrl) + " RCtrl=" + std::to_string(requires_rctrl) +
-                " Ctrl=" + std::to_string(requires_ctrl) + " LShift=" + std::to_string(requires_lshift) + " RShift=" +
-                std::to_string(requires_rshift) + " Shift=" + std::to_string(requires_shift) + " LAlt=" + std::to_string(requires_lalt) +
-                " RAlt=" + std::to_string(requires_ralt) + " Alt=" + std::to_string(requires_alt));
-            Log("[Hotkey] Modifiers - Have: LCtrl=" + std::to_string(lctrl_down) + " RCtrl=" + std::to_string(rctrl_down) +
-                " LShift=" + std::to_string(lshift_down) + " RShift=" + std::to_string(rshift_down) + " LAlt=" + std::to_string(lalt_down) +
-                " RAlt=" + std::to_string(ralt_down));
-        }
-
-        if (requires_lctrl && !IsHotkeyPrefixKeyHeld(VK_LCONTROL, isReleaseHotkey)) {
-            if (s_enableHotkeyDebug) Log("[Hotkey] FAIL: Left Ctrl required but not pressed");
-            return false;
-        }
-        if (requires_rctrl && !IsHotkeyPrefixKeyHeld(VK_RCONTROL, isReleaseHotkey)) {
-            if (s_enableHotkeyDebug) Log("[Hotkey] FAIL: Right Ctrl required but not pressed");
-            return false;
-        }
-        if (requires_ctrl && !IsHotkeyPrefixKeyHeld(VK_CONTROL, isReleaseHotkey)) {
-            if (s_enableHotkeyDebug) Log("[Hotkey] FAIL: Ctrl required but not pressed");
-            return false;
-        }
-        if (requires_lshift && !IsHotkeyPrefixKeyHeld(VK_LSHIFT, isReleaseHotkey)) {
-            if (s_enableHotkeyDebug) Log("[Hotkey] FAIL: Left Shift required but not pressed");
-            return false;
-        }
-        if (requires_rshift && !IsHotkeyPrefixKeyHeld(VK_RSHIFT, isReleaseHotkey)) {
-            if (s_enableHotkeyDebug) Log("[Hotkey] FAIL: Right Shift required but not pressed");
-            return false;
-        }
-        if (requires_shift && !IsHotkeyPrefixKeyHeld(VK_SHIFT, isReleaseHotkey)) {
-            if (s_enableHotkeyDebug) Log("[Hotkey] FAIL: Shift required but not pressed");
-            return false;
-        }
-        if (requires_lalt && !IsHotkeyPrefixKeyHeld(VK_LMENU, isReleaseHotkey)) {
-            if (s_enableHotkeyDebug) Log("[Hotkey] FAIL: Left Alt required but not pressed");
-            return false;
-        }
-        if (requires_ralt && !IsHotkeyPrefixKeyHeld(VK_RMENU, isReleaseHotkey)) {
-            if (s_enableHotkeyDebug) Log("[Hotkey] FAIL: Right Alt required but not pressed");
-            return false;
-        }
-        if (requires_alt && !IsHotkeyPrefixKeyHeld(VK_MENU, isReleaseHotkey)) {
-            if (s_enableHotkeyDebug) Log("[Hotkey] FAIL: Alt required but not pressed");
-            return false;
-        }
-
-        for (size_t i = 0; i + 1 < keys.size(); ++i) {
-            DWORD requiredKey = keys[i];
-            if (isModifierKey(requiredKey)) continue;
-            if (requiredKey == 0) continue;
-
-            if (!IsHotkeyPrefixKeyHeld(requiredKey, isReleaseHotkey)) {
-                if (s_enableHotkeyDebug) {
-                    Log("[Hotkey] FAIL: Required key " + std::to_string(requiredKey) + " is not pressed");
-                }
-                return false;
-            }
-        }
-    } else {
-        if (s_enableHotkeyDebug) { Log("[Hotkey] Skipping live key-state checks for release-style hotkey evaluation"); }
-    }
-
-    if (s_enableHotkeyDebug) {
-        if (keyCombo.empty()) keyCombo = GetKeyComboString(keys);
-        Log("[Hotkey] ✓ MATCH: " + keyCombo);
-    }
-
-    return true;
-}
-
-static std::vector<DWORD> NormalizeKeysForComparison(const std::vector<DWORD>& keys, bool collapseCtrlSides, bool collapseShiftSides,
-                                                     bool collapseAltSides) {
-    if (keys.empty()) return {};
-
-    auto normalizeModifier = [collapseCtrlSides, collapseShiftSides, collapseAltSides](DWORD k) -> DWORD {
-        if (collapseCtrlSides && (k == VK_LCONTROL || k == VK_RCONTROL)) return VK_CONTROL;
-        if (collapseShiftSides && (k == VK_LSHIFT || k == VK_RSHIFT)) return VK_SHIFT;
-        if (collapseAltSides && (k == VK_LMENU || k == VK_RMENU)) return VK_MENU;
-        return k;
-    };
-
-    std::vector<DWORD> result;
-    result.reserve(keys.size());
-    for (size_t i = 0; i + 1 < keys.size(); ++i)
-        result.push_back(normalizeModifier(keys[i]));
-    std::sort(result.begin(), result.end());
-    result.push_back(normalizeModifier(keys.back()));
-    return result;
-}
-
-static bool ContainsGenericAltKey(const std::vector<DWORD>& keys) {
-    return std::find(keys.begin(), keys.end(), VK_MENU) != keys.end();
-}
-
-static bool ContainsGenericCtrlKey(const std::vector<DWORD>& keys) {
-    return std::find(keys.begin(), keys.end(), VK_CONTROL) != keys.end();
-}
-
-static bool ContainsGenericShiftKey(const std::vector<DWORD>& keys) {
-    return std::find(keys.begin(), keys.end(), VK_SHIFT) != keys.end();
-}
-
-std::string FindHotkeyConflict(const std::vector<DWORD>& newKeys, const std::string& excludeLabel) {
-    if (newKeys.empty()) return "";
-
-    struct Entry {
-        const std::vector<DWORD>* keys;
-        std::string label;
-        std::string text; // What the user sees
-    };
-
-    std::vector<Entry> all;
-
-    auto add = [&](const std::vector<DWORD>& k, std::string lbl, std::string text) {
-        if (!k.empty()) all.push_back({ &k, std::move(lbl), std::move(text) });
-    };
-
-    add(g_config.guiHotkey, "GUI Toggle", tr("hotkeys.conflict.gui"));
-    add(g_config.borderlessHotkey, "Borderless Toggle", tr("hotkeys.conflict.borderless"));
-    add(g_config.imageOverlaysHotkey, "Image Overlays Toggle", tr("hotkeys.conflict.image_overlays"));
-    add(g_config.windowOverlaysHotkey, "Window Overlays Toggle", tr("hotkeys.conflict.window_overlays"));
-    add(g_config.ninjabrainOverlayHotkey, "Ninjabrain Overlay Toggle", tr("hotkeys.conflict.ninjabrain_overlay"));
-    add(g_config.keyRebinds.toggleHotkey, "Key Rebinds Toggle", tr("hotkeys.conflict.key_rebinds"));
-
-    const auto modeName = [](const std::string& modeId) { return modeId.empty() ? tr("hotkeys.none") : modeId; };
-    for (size_t i = 0; i < g_config.hotkeys.size(); ++i) {
-        const auto& hk = g_config.hotkeys[i];
-        const size_t number = i + 1;
-        const std::string label = "Mode Hotkey #" + std::to_string(number);
-        add(hk.keys, label, tr("hotkeys.conflict.mode", number, modeName(hk.secondaryMode)));
-        for (size_t j = 0; j < hk.altSecondaryModes.size(); ++j)
-            add(hk.altSecondaryModes[j].keys, label + " Alt #" + std::to_string(j + 1),
-                tr("hotkeys.conflict.alt_mode", number, modeName(hk.altSecondaryModes[j].mode)));
-    }
-
-    for (size_t i = 0; i < g_config.sensitivityHotkeys.size(); ++i) {
-        const size_t number = i + 1;
-        add(g_config.sensitivityHotkeys[i].keys, "Sensitivity Hotkey #" + std::to_string(number),
-            tr("hotkeys.conflict.sensitivity", number));
-    }
-
-    auto normalizedStrict = NormalizeKeysForComparison(newKeys, false, false, false);
-    const bool newHasGenericAlt = ContainsGenericAltKey(newKeys);
-    const bool newHasGenericCtrl = ContainsGenericCtrlKey(newKeys);
-    const bool newHasGenericShift = ContainsGenericShiftKey(newKeys);
-
-    for (const auto& entry : all) {
-        if (entry.label == excludeLabel) continue;
-        auto existingStrict = NormalizeKeysForComparison(*entry.keys, false, false, false);
-        if (existingStrict == normalizedStrict)
-            return entry.text;
-
-        const bool existingHasGenericCtrl = ContainsGenericCtrlKey(*entry.keys);
-        const bool existingHasGenericShift = ContainsGenericShiftKey(*entry.keys);
-        const bool existingHasGenericAlt = ContainsGenericAltKey(*entry.keys);
-        const bool collapseCtrlSides = newHasGenericCtrl || existingHasGenericCtrl;
-        const bool collapseShiftSides = newHasGenericShift || existingHasGenericShift;
-        const bool collapseAltSides = newHasGenericAlt || existingHasGenericAlt;
-
-        if ((collapseCtrlSides || collapseShiftSides || collapseAltSides) &&
-            NormalizeKeysForComparison(*entry.keys, collapseCtrlSides, collapseShiftSides, collapseAltSides) ==
-                NormalizeKeysForComparison(newKeys, collapseCtrlSides, collapseShiftSides, collapseAltSides)) {
-            return entry.text;
-        }
-    }
-
-    return "";
+    });
 }
 
 void GetRelativeCoords(const std::string& type, int relX, int relY, int w, int h, int containerW, int containerH, int& outX, int& outY) {
@@ -3457,28 +2329,6 @@ void ScreenDeltaToMirrorOutputDelta(const std::string& relativeTo, int screenDx,
     ScreenDeltaToMirrorConfigDelta(relativeTo, screenDx, screenDy, 1, 1, 1, 1, outConfigDx, outConfigDy);
 }
 
-bool IsMouseButtonVk(DWORD vk) {
-    return vk == VK_LBUTTON || vk == VK_RBUTTON || vk == VK_MBUTTON || vk == VK_XBUTTON1 || vk == VK_XBUTTON2;
-}
-
-DWORD SwapLeftRightMouseButton(DWORD vk) {
-    if (vk == VK_LBUTTON) return VK_RBUTTON;
-    if (vk == VK_RBUTTON) return VK_LBUTTON;
-    return vk;
-}
-
-SHORT GetLogicalAsyncKeyState(DWORD vk) {
-    if ((vk == VK_LBUTTON || vk == VK_RBUTTON) && GetSystemMetrics(SM_SWAPBUTTON) != 0) { vk = SwapLeftRightMouseButton(vk); }
-    return GetAsyncKeyState(static_cast<int>(vk));
-}
-
-bool IsPrimaryMouseButtonDown() { return (GetLogicalAsyncKeyState(VK_LBUTTON) & 0x8000) != 0; }
-
-UINT GetToolscreenBorderlessToggleMessageId() {
-    static const UINT s_msg = RegisterWindowMessageA("Toolscreen_BorderlessToggle");
-    return s_msg;
-}
-
 static std::atomic<int> s_lastRequestedClientW{ 0 };
 static std::atomic<int> s_lastRequestedClientH{ 0 };
 static std::atomic<int> s_prevRequestedClientW{ 0 };
@@ -3509,112 +2359,8 @@ bool GetRecentRequestedWindowClientResizes(int& outCurrentW, int& outCurrentH, i
     return outCurrentW > 0 && outCurrentH > 0;
 }
 
-static bool GetCenteredWindowedRestoreRect(HWND hwnd, RECT& outRect) {
-    RECT monitorRect{};
-    if (!GetMonitorRectForWindow(hwnd, monitorRect)) {
-        if (!GetWindowRect(hwnd, &monitorRect)) { return false; }
-    }
-
-    const int monitorW = monitorRect.right - monitorRect.left;
-    const int monitorH = monitorRect.bottom - monitorRect.top;
-    if (monitorW <= 0 || monitorH <= 0) { return false; }
-
-    const int windowedW = (std::max)(1, monitorW / 2);
-    const int windowedH = (std::max)(1, monitorH / 2);
-
-    outRect.left = monitorRect.left + (monitorW - windowedW) / 2;
-    outRect.top = monitorRect.top + (monitorH - windowedH) / 2;
-    outRect.right = outRect.left + windowedW;
-    outRect.bottom = outRect.top + windowedH;
-    return true;
-}
-
-static bool ApplyCenteredWindowedRestore(HWND hwnd, UINT extraFlags, const char* source, RECT* appliedRect = nullptr) {
-    if (!hwnd || !IsWindow(hwnd)) { return false; }
-
-    if (IsIconic(hwnd) || IsZoomed(hwnd)) {
-        ShowWindow(hwnd, SW_RESTORE);
-    }
-
-    RECT targetRect{};
-    if (!GetCenteredWindowedRestoreRect(hwnd, targetRect)) { return false; }
-
-    const int targetW = targetRect.right - targetRect.left;
-    const int targetH = targetRect.bottom - targetRect.top;
-    if (!SetWindowPos(hwnd, HWND_NOTOPMOST, targetRect.left, targetRect.top, targetW, targetH, SWP_NOOWNERZORDER | extraFlags)) {
-        std::string src = source ? source : "unknown";
-        Log("[WINDOW] SetWindowPos failed while centering windowed restore (" + src + "). Error=" + std::to_string(GetLastError()));
-        return false;
-    }
-
-    if (appliedRect) { *appliedRect = targetRect; }
-    return true;
-}
-
-bool CenterWindowedRestoreOnCurrentMonitor(HWND hwnd, const char* source) {
-    RECT targetRect{};
-    if (!ApplyCenteredWindowedRestore(hwnd, 0, source, &targetRect)) { return false; }
-
-    const int targetW = targetRect.right - targetRect.left;
-    const int targetH = targetRect.bottom - targetRect.top;
-    std::string src = source ? source : "unknown";
-    Log("[WINDOW] Centered windowed restore (" + src + ") -> " + std::to_string(targetW) + "x" + std::to_string(targetH) +
-        " at " + std::to_string(targetRect.left) + "," + std::to_string(targetRect.top));
-    return true;
-}
-
-bool RequestWindowClientResize(HWND hwnd, int width, int height, const char* source) {
-    if (!hwnd || !IsWindow(hwnd) || width <= 0 || height <= 0) { return false; }
-    if (!IsResolutionChangeSupported(g_gameVersion)) { return false; }
-    // GLFW would take this WM_SIZE for the restore of its minimised fullscreen window and switch the desktop resolution.
-    // The WM_SIZE of the real restore gets the size of the current mode anyway.
-    if (IsIconic(hwnd) && (GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST)) { return false; }
-
-    static std::mutex s_resizeRequestMutex;
-    static HWND s_lastHwnd = nullptr;
-    static int s_lastWidth = 0;
-    static int s_lastHeight = 0;
-    static ULONGLONG s_lastPostedMs = 0;
-
-    const ULONGLONG nowMs = GetTickCount64();
-
-    std::lock_guard<std::mutex> lock(s_resizeRequestMutex);
-
-    RememberRequestedWindowClientResize_Internal(width, height);
-
-    if (s_lastHwnd == hwnd && s_lastWidth == width && s_lastHeight == height && (nowMs - s_lastPostedMs) <= 50) { return true; }
-
-    if (!PostMessage(hwnd, WM_SIZE, SIZE_RESTORED, MAKELPARAM(width, height))) {
-        DWORD err = GetLastError();
-        std::string src = source ? source : "unknown";
-        Log("[WINDOW] Failed to post WM_SIZE resize request (" + src + "): " + std::to_string(width) + "x" + std::to_string(height) +
-            ", error=" + std::to_string(err));
-        return false;
-    }
-
-    // The window procedure validates the GLFW generation and owner thread
-    // before replaying.  Post unconditionally so native Vulkan works when a
-    // launcher does not expose a version flag; ordinary WGL windows simply
-    // reject the message without invoking GLFW.
-    if (!PostMessage(hwnd, WM_TOOLSCREEN_INVOKE_GLFW_RESIZE_CALLBACKS, static_cast<WPARAM>(width), static_cast<LPARAM>(height))) {
-        DWORD err = GetLastError();
-        std::string src = source ? source : "unknown";
-        Log("[WINDOW] Failed to post GLFW resize callback request (" + src + "): " + std::to_string(width) + "x" +
-            std::to_string(height) + ", error=" + std::to_string(err));
-        return false;
-    }
-
-    s_lastHwnd = hwnd;
-    s_lastWidth = width;
-    s_lastHeight = height;
-    s_lastPostedMs = nowMs;
-
-    InvalidateTrackedGameTextureId(false, false);
-    return true;
-}
-
-static void RequestCurrentModeClientResizeSync(HWND hwnd, const char* source) {
-    if (!hwnd || !IsWindow(hwnd)) { return; }
+void RequestCurrentModeClientResizeSync(platform::WindowHandle window, const char* source) {
+    if (!platform::IsWindowUsable(window)) { return; }
 
     auto cfgSnap = GetConfigSnapshot();
     if (!cfgSnap) { return; }
@@ -3630,156 +2376,5 @@ static void RequestCurrentModeClientResizeSync(HWND hwnd, const char* source) {
         return;
     }
 
-    RequestWindowClientResize(hwnd, mode->width, mode->height, source);
-}
-
-void ToggleBorderlessWindowedFullscreen(HWND hwnd) {
-    if (!hwnd || !IsWindow(hwnd)) { return; }
-
-    const DWORD windowThreadId = GetWindowThreadProcessId(hwnd, nullptr);
-    const DWORD currentThreadId = GetCurrentThreadId();
-    if (windowThreadId != 0 && windowThreadId != currentThreadId) {
-        const UINT msg = GetToolscreenBorderlessToggleMessageId();
-        if (!PostMessage(hwnd, msg, 0, 0)) {
-            Log("[WINDOW] Failed to post borderless toggle request to window thread. Error=" + std::to_string(GetLastError()));
-        }
-        return;
-    }
-
-    struct BorderlessWindowState {
-        bool active = false;
-        bool saved = false;
-        DWORD savedStyle = 0;
-        DWORD savedExStyle = 0;
-    };
-
-    static std::mutex s_borderlessMutex;
-    static std::unordered_map<HWND, BorderlessWindowState> s_borderlessStateByHwnd;
-
-    std::lock_guard<std::mutex> lock(s_borderlessMutex);
-    BorderlessWindowState& state = s_borderlessStateByHwnd[hwnd];
-
-    // WS_MINIMIZE would minimise the window again when the style is written back.
-    DWORD beforeStyle = static_cast<DWORD>(GetWindowLongPtr(hwnd, GWL_STYLE)) & ~WS_MINIMIZE;
-    DWORD beforeExStyle = static_cast<DWORD>(GetWindowLongPtr(hwnd, GWL_EXSTYLE));
-
-    // The game's own fullscreen switch gave the window its border back.
-    if ((beforeStyle & WS_CAPTION) == WS_CAPTION || (beforeStyle & WS_THICKFRAME)) { state = {}; }
-
-    ResizePerf::Trigger(state.active ? "borderless_off" : "borderless_on");
-
-    RECT targetRect{};
-    if (!GetMonitorRectForWindow(hwnd, targetRect)) {
-        if (!GetWindowRect(hwnd, &targetRect)) { return; }
-    }
-
-    const int targetW = (targetRect.right - targetRect.left);
-    const int targetH = (targetRect.bottom - targetRect.top);
-
-    RECT beforeRect{};
-    if (!GetWindowRect(hwnd, &beforeRect)) { return; }
-
-    const int beforeW = beforeRect.right - beforeRect.left;
-    const int beforeH = beforeRect.bottom - beforeRect.top;
-
-    auto setWindowLongChecked = [&](int index, DWORD value) {
-        SetLastError(0);
-        LONG_PTR prev = SetWindowLongPtr(hwnd, index, static_cast<LONG_PTR>(value));
-        if (prev == 0 && GetLastError() != 0) {
-            Log("[WINDOW] SetWindowLongPtr failed (index=" + std::to_string(index) + ", error=" + std::to_string(GetLastError()) + ")");
-            return false;
-        }
-        return true;
-    };
-
-    auto rollbackWindowState = [&]() {
-        SetWindowLongPtr(hwnd, GWL_STYLE, static_cast<LONG_PTR>(beforeStyle));
-        SetWindowLongPtr(hwnd, GWL_EXSTYLE, static_cast<LONG_PTR>(beforeExStyle));
-        if (beforeW > 0 && beforeH > 0) {
-            SetWindowPos(hwnd, HWND_NOTOPMOST, beforeRect.left, beforeRect.top, beforeW, beforeH, SWP_NOOWNERZORDER | SWP_FRAMECHANGED);
-        } else {
-            SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOOWNERZORDER | SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE);
-        }
-    };
-
-    if (!state.active) {
-        state.savedStyle = beforeStyle;
-        state.savedExStyle = beforeExStyle;
-        state.saved = true;
-
-        if (IsIconic(hwnd) || IsZoomed(hwnd)) {
-            ShowWindow(hwnd, SW_RESTORE);
-        }
-
-        bool ok = true;
-
-        DWORD style = beforeStyle;
-        style &= ~(WS_POPUP | WS_CAPTION | WS_BORDER | WS_DLGFRAME | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU);
-        style |= WS_OVERLAPPED;
-        if (style != beforeStyle) {
-            ok = setWindowLongChecked(GWL_STYLE, style);
-        }
-
-        DWORD exStyle = beforeExStyle;
-        exStyle &= ~(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_WINDOWEDGE | WS_EX_CLIENTEDGE | WS_EX_DLGMODALFRAME | WS_EX_STATICEDGE);
-        exStyle |= WS_EX_APPWINDOW;
-        if (ok && exStyle != beforeExStyle) {
-            ok = setWindowLongChecked(GWL_EXSTYLE, exStyle);
-        }
-
-        if (ok) {
-            ok = SetWindowPos(hwnd, HWND_NOTOPMOST, targetRect.left, targetRect.top, targetW, targetH, SWP_NOOWNERZORDER | SWP_FRAMECHANGED) !=
-                 FALSE;
-            if (!ok) { Log("[WINDOW] SetWindowPos failed while enabling borderless. Error=" + std::to_string(GetLastError())); }
-        }
-
-        if (!ok) {
-            rollbackWindowState();
-            return;
-        }
-
-        InvalidateTrackedGameTextureId(false, false);
-        state.active = true;
-        RequestScreenMetricsRecalculation();
-        RequestCurrentModeClientResizeSync(hwnd, "window:borderless_on");
-        Log("[WINDOW] Toggled borderless ON (" + std::to_string(targetW) + "x" + std::to_string(targetH) + ")");
-    } else {
-        if (IsIconic(hwnd) || IsZoomed(hwnd)) {
-            ShowWindow(hwnd, SW_RESTORE);
-        }
-
-        bool ok = true;
-
-        DWORD targetStyle = state.saved ? state.savedStyle : beforeStyle;
-        targetStyle &= ~(WS_POPUP);
-        targetStyle |= WS_OVERLAPPEDWINDOW;
-        if (targetStyle != beforeStyle) {
-            ok = setWindowLongChecked(GWL_STYLE, targetStyle);
-        }
-
-        DWORD targetExStyle = state.saved ? state.savedExStyle : beforeExStyle;
-        targetExStyle &= ~(WS_EX_TOPMOST | WS_EX_TOOLWINDOW);
-        targetExStyle |= WS_EX_APPWINDOW;
-        if (ok && targetExStyle != beforeExStyle) {
-            ok = setWindowLongChecked(GWL_EXSTYLE, targetExStyle);
-        }
-
-        RECT centeredRect{};
-        if (ok) {
-            ok = ApplyCenteredWindowedRestore(hwnd, SWP_FRAMECHANGED, "window:borderless_off", &centeredRect);
-        }
-
-        if (!ok) {
-            rollbackWindowState();
-            return;
-        }
-
-        InvalidateTrackedGameTextureId(false, false);
-        state.active = false;
-        RequestScreenMetricsRecalculation();
-        RequestCurrentModeClientResizeSync(hwnd, "window:borderless_off");
-        const int centeredW = centeredRect.right - centeredRect.left;
-        const int centeredH = centeredRect.bottom - centeredRect.top;
-        Log("[WINDOW] Toggled borderless OFF -> windowed centered (" + std::to_string(centeredW) + "x" + std::to_string(centeredH) + ")");
-    }
+    platform::RequestGameResize(window, mode->width, mode->height, source);
 }

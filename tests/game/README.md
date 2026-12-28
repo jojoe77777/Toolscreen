@@ -10,7 +10,7 @@ These tests run Toolscreen inside a real Minecraft client instead of a test exec
 3. As soon as the game JVM starts, it injects `liblogger_x64.dll` and then `Toolscreen.dll` the way the
    EasyInjectBundled watcher does: `CreateRemoteThread(LoadLibraryW)`, then a 100 ms gap
    (`tests/game/injector/game_test_injector.cpp`).
-4. Toolscreen sees `TOOLSCREEN_GAME_TEST_RESULTS` and starts the runner in `src/testing/game_test_mode.cpp` once its
+4. Toolscreen sees `TOOLSCREEN_GAME_TEST_RESULTS` and starts the runner in `src/platform/windows/game_test_mode.cpp` once its
    game-window hooks are installed. The runner queues steps onto the real render thread (inside the hooked
    `wglSwapBuffers` / `vkQueuePresentKHR`), sends real window messages, and writes JSON lines to `results.jsonl`.
 5. The script stops the game, prints each result, and exits non-zero on any failure.
@@ -61,6 +61,6 @@ Useful options:
 
 ## Adding a test
 
-Add a function to `src/testing/game_test_mode.cpp` and list it in `kTests`. Use `Require` and `Skip` for outcomes,
+Add a function to `src/platform/windows/game_test_mode.cpp` and list it in `kTests`. Use `Require` and `Skip` for outcomes,
 `RunOnRenderThread` for anything that touches `g_config`, GL/Vulkan state or ImGui, and `WaitUntil` / `WaitForFrames`
 rather than fixed sleeps. Name tests `<area>.<behaviour>` so `-Filter` can select them.

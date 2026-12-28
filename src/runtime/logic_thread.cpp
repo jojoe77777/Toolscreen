@@ -1,13 +1,16 @@
 #include "logic_thread.h"
-#include "hooks/input_hook.h"
+#include "runtime/app_state.h"
 #include "common/mode_dimensions.h"
 #include "gui/gui.h"
 #include "render/mirror_thread.h"
 #include "common/profiler.h"
 #include "render/render.h"
 #include "common/utils.h"
+#include "platform/game_window.h"
+#include "platform/gl_capture.h"
+#include "platform/input_settings.h"
+#include "platform/timing.h"
 #include "version.h"
-#include <Windows.h>
 #include <unordered_map>
 #include <unordered_set>
 #include <thread>
@@ -18,29 +21,15 @@ std::atomic<bool> g_logicThreadRunning{ false };
 static std::thread& g_logicThread = *new std::thread; // never destroyed, see g_monitorThread
 static std::atomic<bool> g_logicThreadShouldStop{ false };
 
-extern std::atomic<bool> g_graphicsHookDetected;
-extern std::atomic<HMODULE> g_graphicsHookModule;
-extern std::chrono::steady_clock::time_point g_lastGraphicsHookCheck;
-extern const int GRAPHICS_HOOK_CHECK_INTERVAL_MS;
-
-extern std::atomic<HWND> g_minecraftHwnd;
-extern std::atomic<bool> g_configLoaded;
-
 extern std::string g_gameStateBuffers[2];
 extern std::atomic<int> g_currentGameStateIndex;
 
-extern std::atomic<bool> g_windowsMouseSpeedApplied;
-extern int g_originalWindowsMouseSpeed;
-
 extern std::atomic<bool> g_isShuttingDown;
-extern std::atomic<bool> g_gameWindowActive;
 
 extern PendingModeSwitch g_pendingModeSwitch;
 extern std::mutex g_pendingModeSwitchMutex;
 
 extern GameVersion g_gameVersion;
-
-void ApplyWindowsMouseSpeed();
 
 // Double-buffered viewport cache for lock-free access by hkglViewport
 CachedModeViewport g_viewportModeCache[2];
@@ -60,8 +49,8 @@ static std::atomic<int> s_cachedScreenHeight{ 0 };
 //   an expression-dimension recalculation which MUST occur on the logic thread.
 static std::atomic<bool> s_screenMetricsDirty{ true };
 static std::atomic<bool> s_screenMetricsRecalcRequested{ false };
-static std::atomic<ULONGLONG> s_lastScreenMetricsRefreshMs{ 0 };
-static std::atomic<ULONGLONG> s_lastLogicThreadScreenMetricsProbeMs{ 0 };
+static std::atomic<std::uint64_t> s_lastScreenMetricsRefreshMs{ 0 };
+static std::atomic<std::uint64_t> s_lastLogicThreadScreenMetricsProbeMs{ 0 };
 static std::atomic<bool> s_startupMetricsResyncPending{ true };
 
 static void ComputeScreenMetricsForGameWindow(int& outW, int& outH) {
@@ -69,12 +58,11 @@ static void ComputeScreenMetricsForGameWindow(int& outW, int& outH) {
     outW = 0;
     outH = 0;
 
-    HWND hwnd = g_minecraftHwnd.load(std::memory_order_relaxed);
-    if (hwnd && IsWindow(hwnd)) {
-        RECT clientRect{};
-        if (GetClientRect(hwnd, &clientRect)) {
-            const int clientW = clientRect.right - clientRect.left;
-            const int clientH = clientRect.bottom - clientRect.top;
+    const platform::WindowHandle window = platform::GetGameWindow();
+    if (platform::IsWindowUsable(window)) {
+        int clientW = 0;
+        int clientH = 0;
+        if (platform::GetClientSize(window, clientW, clientH)) {
             if (clientW > 0 && clientH > 0) {
                 const bool windowActive = g_gameWindowActive.load(std::memory_order_relaxed);
                 const bool isInactiveTinySize = !windowActive && (clientW < kInactiveTransientClientMin || clientH < kInactiveTransientClientMin);
@@ -93,18 +81,17 @@ static void ComputeScreenMetricsForGameWindow(int& outW, int& outH) {
 
     // Only when there is no valid game window yet, fall back to monitor/system size
     // so early startup code can still proceed.
-    if (!GetMonitorSizeForWindow(hwnd, outW, outH)) {
-        outW = GetSystemMetrics(SM_CXSCREEN);
-        outH = GetSystemMetrics(SM_CYSCREEN);
+    if (!GetMonitorSizeForWindow(window, outW, outH)) {
+        platform::GetMainDisplaySize(outW, outH);
     }
 }
 
 static bool RefreshCachedScreenMetricsIfNeeded(bool requestRecalcOnChange) {
-    constexpr ULONGLONG kPeriodicRefreshMs = 250; // fast enough to catch monitor moves, cheap enough for render thread callers
-    ULONGLONG now = GetTickCount64();
+    constexpr std::uint64_t kPeriodicRefreshMs = 250; // fast enough to catch monitor moves, cheap enough for render thread callers
+    std::uint64_t now = platform::GetTickMs();
 
     bool forced = s_screenMetricsDirty.exchange(false, std::memory_order_relaxed);
-    ULONGLONG last = s_lastScreenMetricsRefreshMs.load(std::memory_order_relaxed);
+    std::uint64_t last = s_lastScreenMetricsRefreshMs.load(std::memory_order_relaxed);
     bool periodic = (now - last) >= kPeriodicRefreshMs;
 
     if (!forced && !periodic) { return false; }
@@ -116,8 +103,7 @@ static bool RefreshCachedScreenMetricsIfNeeded(bool requestRecalcOnChange) {
         // If a game window exists but currently reports an invalid/zero client area
         // (common during startup/minimize/live-resize), invalidate cached dimensions.
         // This prevents stale monitor-sized values from being reused for relative-mode math.
-        HWND hwnd = g_minecraftHwnd.load(std::memory_order_relaxed);
-        if (hwnd && IsWindow(hwnd)) {
+        if (platform::IsWindowUsable(platform::GetGameWindow())) {
             if (!g_gameWindowActive.load(std::memory_order_relaxed)) {
                 // While inactive, transient tiny/invalid client sizes are expected during alt-tab.
                 // Keep last valid metrics to avoid collapsing mode geometry for OBS/virtual camera.
@@ -250,9 +236,9 @@ void UpdateActiveMirrorConfigs() {
 void UpdateCachedScreenMetrics() {
     PROFILE_SCOPE_CAT("LT Screen Metrics", "Logic Thread");
 
-    constexpr ULONGLONG kLogicThreadScreenMetricsProbeMs = 100;
-    const ULONGLONG nowMs = GetTickCount64();
-    const ULONGLONG lastProbeMs = s_lastLogicThreadScreenMetricsProbeMs.load(std::memory_order_relaxed);
+    constexpr std::uint64_t kLogicThreadScreenMetricsProbeMs = 100;
+    const std::uint64_t nowMs = platform::GetTickMs();
+    const std::uint64_t lastProbeMs = s_lastLogicThreadScreenMetricsProbeMs.load(std::memory_order_relaxed);
     if ((nowMs - lastProbeMs) >= kLogicThreadScreenMetricsProbeMs) {
         s_lastLogicThreadScreenMetricsProbeMs.store(nowMs, std::memory_order_relaxed);
         s_screenMetricsDirty.store(true, std::memory_order_relaxed);
@@ -261,11 +247,12 @@ void UpdateCachedScreenMetrics() {
     const bool startupPending = s_startupMetricsResyncPending.load(std::memory_order_relaxed);
     bool startupClientReady = false;
     if (startupPending) {
-        HWND hwnd = g_minecraftHwnd.load(std::memory_order_relaxed);
-        if (hwnd) {
-            RECT clientRect{};
-            if (GetClientRect(hwnd, &clientRect)) {
-                startupClientReady = (clientRect.right - clientRect.left) > 0 && (clientRect.bottom - clientRect.top) > 0;
+        const platform::WindowHandle window = platform::GetGameWindow();
+        if (window) {
+            int clientW = 0;
+            int clientH = 0;
+            if (platform::GetClientSize(window, clientW, clientH)) {
+                startupClientReady = clientW > 0 && clientH > 0;
             }
         }
 
@@ -315,12 +302,11 @@ void UpdateCachedScreenMetrics() {
         const bool modeSizeChanged = (afterModeW != beforeModeW || afterModeH != beforeModeH);
         bool clientSizeDiffersFromMode = false;
         {
-            HWND hwnd = g_minecraftHwnd.load(std::memory_order_relaxed);
-            if (hwnd && afterModeW > 0 && afterModeH > 0) {
-                RECT clientRect{};
-                if (GetClientRect(hwnd, &clientRect)) {
-                    const int clientW = clientRect.right - clientRect.left;
-                    const int clientH = clientRect.bottom - clientRect.top;
+            const platform::WindowHandle window = platform::GetGameWindow();
+            if (window && afterModeW > 0 && afterModeH > 0) {
+                int clientW = 0;
+                int clientH = 0;
+                if (platform::GetClientSize(window, clientW, clientH)) {
                     if (clientW > 0 && clientH > 0) {
                         clientSizeDiffersFromMode = (clientW != afterModeW) || (clientH != afterModeH);
                     }
@@ -340,8 +326,8 @@ void UpdateCachedScreenMetrics() {
 
         if (sourceSnapshotStillCurrent && sameModeStillActive && afterModeW > 0 && afterModeH > 0 && shouldSendWmSize &&
             IsResolutionChangeSupported(g_gameVersion)) {
-            HWND hwnd = g_minecraftHwnd.load(std::memory_order_relaxed);
-            if (hwnd) { RequestWindowClientResize(hwnd, afterModeW, afterModeH, "logic_thread:screen_metrics"); }
+            const platform::WindowHandle window = platform::GetGameWindow();
+            if (window) { platform::RequestGameResize(window, afterModeW, afterModeH, "logic_thread:screen_metrics"); }
         }
 
         if (sourceSnapshotStillCurrent) {
@@ -410,7 +396,7 @@ void UpdateCachedWindowMetricsFromSize(int clientWidth, int clientHeight) {
         s_screenMetricsRecalcRequested.store(true, std::memory_order_relaxed);
     }
 
-    s_lastScreenMetricsRefreshMs.store(GetTickCount64(), std::memory_order_relaxed);
+    s_lastScreenMetricsRefreshMs.store(platform::GetTickMs(), std::memory_order_relaxed);
     s_screenMetricsDirty.store(false, std::memory_order_relaxed);
 }
 
@@ -472,31 +458,6 @@ void UpdateCachedViewportMode() {
     s_lastViewportScreenH = screenH;
 }
 
-void PollObsGraphicsHook() {
-    PROFILE_SCOPE_CAT("LT OBS Hook Poll", "Logic Thread");
-    auto now = std::chrono::steady_clock::now();
-    auto msSinceLastCheck = std::chrono::duration_cast<std::chrono::milliseconds>(now - g_lastGraphicsHookCheck).count();
-
-    if (msSinceLastCheck >= GRAPHICS_HOOK_CHECK_INTERVAL_MS) {
-        g_lastGraphicsHookCheck = now;
-        HMODULE hookModule = GetModuleHandleA("graphics-hook64.dll");
-        bool wasDetected = g_graphicsHookDetected.load();
-        bool nowDetected = (hookModule != NULL);
-
-        if (nowDetected != wasDetected) {
-            g_graphicsHookDetected.store(nowDetected);
-            g_graphicsHookModule.store(hookModule);
-            if (nowDetected) {
-                Log("[OBS] graphics-hook64.dll DETECTED - OpenGL keeps the legacy redirect; Vulkan keeps OBS's "
-                    "native present hook and redirects only its validated export copy through the lower "
-                    "Toolscreen layer.");
-            } else {
-                Log("[OBS] graphics-hook64.dll UNLOADED - OBS capture integration inactive.");
-            }
-        }
-    }
-}
-
 void CheckWorldExitReset() {
     PROFILE_SCOPE_CAT("LT World Exit Check", "Logic Thread");
 
@@ -525,7 +486,7 @@ void CheckWindowsMouseSpeedChange() {
     auto cfgSnap = GetConfigSnapshot();
     int currentWindowsMouseSpeed = cfgSnap ? cfgSnap->windowsMouseSpeed : 0;
     if (currentWindowsMouseSpeed != s_lastAppliedWindowsMouseSpeed) {
-        ApplyWindowsMouseSpeed();
+        platform::ApplyPointerSpeed();
         s_lastAppliedWindowsMouseSpeed = currentWindowsMouseSpeed;
     }
 }
@@ -590,8 +551,8 @@ static void CheckAutoBorderless() {
     static bool s_checked = false;
     if (s_checked) { return; }
 
-    HWND hwnd = g_minecraftHwnd.load(std::memory_order_relaxed);
-    if (!hwnd) { return; }
+    const platform::WindowHandle window = platform::GetGameWindow();
+    if (!window) { return; }
 
     auto cfgSnap = GetConfigSnapshot();
     if (!cfgSnap || !cfgSnap->autoBorderless) {
@@ -599,16 +560,7 @@ static void CheckAutoBorderless() {
         return;
     }
 
-    if (g_originalWndProc == NULL) {
-        // Wait until SubclassedWndProc is active so the custom toggle message is handled on the window thread.
-        return;
-    }
-
-    const UINT toggleMsg = GetToolscreenBorderlessToggleMessageId();
-    if (!PostMessage(hwnd, toggleMsg, 0, 0)) {
-        Log("[LogicThread] Failed to queue auto-borderless message. Error=" + std::to_string(GetLastError()));
-        return;
-    }
+    if (!platform::QueueBorderlessToggle(window)) { return; }
 
     s_checked = true;
     Log("[LogicThread] Auto-borderless queued");
@@ -637,7 +589,7 @@ static void LogicThreadFunc() {
             UpdateCachedScreenMetrics();
             UpdateCachedViewportMode();
             UpdateActiveMirrorConfigs();
-            PollObsGraphicsHook();
+            platform::gl_capture::Poll();
             CheckWorldExitReset();
             CheckWindowsMouseSpeedChange();
             ProcessPendingModeSwitch();

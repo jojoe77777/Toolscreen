@@ -7,10 +7,15 @@
 #include "config/config_toml.h"
 #include "imgui_cache.h"
 #include "imgui_impl_opengl3.h"
-#include "imgui_impl_win32.h"
-#include "platform/resource.h"
+#include "imgui_input_queue.h"
+#include "platform/game_window.h"
+#include "platform/gl_platform.h"
+#include "platform/imgui_platform.h"
+#include "platform/log_names.h"
+#include "platform/paths.h"
+#include "platform/resources.h"
 #include "render/animated_texture_playback.h"
-#include "render/obs_thread.h"
+#include "render/obs_publish.h"
 #include "render/render.h"
 #include "render/render_backend.h"
 #include "runtime/logic_thread.h"
@@ -77,20 +82,6 @@ struct GuiFontPathResolutionCache {
 
 GuiFontPathResolutionCache s_guiFontPathResolutionCache;
 
-constexpr std::array<const char*, 5> kCjkFallbackFontPaths = {
-    "c:\\Windows\\Fonts\\msyh.ttc",
-    "c:\\Windows\\Fonts\\msyhbd.ttc",
-    "c:\\Windows\\Fonts\\Deng.ttf",
-    "c:\\Windows\\Fonts\\simhei.ttf",
-    "c:\\Windows\\Fonts\\simsun.ttc",
-};
-
-constexpr std::array<const char*, 3> kBroadScriptFallbackFontPaths = {
-    "c:\\Windows\\Fonts\\segoeui.ttf",
-    "c:\\Windows\\Fonts\\tahoma.ttf",
-    "c:\\Windows\\Fonts\\malgun.ttf",
-};
-
 std::string ResolveRuntimeFontPath(const std::string& path) {
     return ResolveToolscreenRelativePath(path, g_toolscreenPath);
 }
@@ -103,7 +94,7 @@ bool FontFileExists(const std::string& path) {
 }
 
 std::string GetConfiguredGuiFontPath() {
-    return g_config.fontPath.empty() ? ConfigDefaults::CONFIG_DEFAULT_GUI_FONT_PATH : g_config.fontPath;
+    return g_config.fontPath.empty() ? platform::GetDefaultFontPath() : g_config.fontPath;
 }
 
 float GetConfiguredGuiFontScale() {
@@ -140,18 +131,18 @@ void AddMergedLocalizedFallbackFont(ImFontAtlas* atlas, float size, const std::v
     const ImWchar* ranges = GetGlyphRangesOrDefault(atlas, glyphRanges);
 
     auto mergeFonts = [&](const auto& candidatePaths, bool stopAfterFirst) {
-        for (const char* fallbackPath : candidatePaths) {
+        for (const std::string& fallbackPath : candidatePaths) {
             if (!FontFileExists(fallbackPath)) {
                 continue;
             }
-            if (atlas->AddFontFromFileTTF(fallbackPath, size, &mergeCfg, ranges) != nullptr && stopAfterFirst) {
+            if (atlas->AddFontFromFileTTF(fallbackPath.c_str(), size, &mergeCfg, ranges) != nullptr && stopAfterFirst) {
                 return;
             }
         }
     };
 
-    mergeFonts(kCjkFallbackFontPaths, true);
-    mergeFonts(kBroadScriptFallbackFontPaths, false);
+    mergeFonts(platform::GetCjkFallbackFontPaths(), true);
+    mergeFonts(platform::GetBroadFallbackFontPaths(), false);
 }
 
 // The fallback fonts are large files, so load them for the Ninjabrain font only when the language needs them.
@@ -178,7 +169,7 @@ static std::string ResolveGuiFontPath(float baseFontSize) {
         const std::string bundledFontPath = ResolveRuntimeFontPath(ConfigDefaults::CONFIG_FONT_PATH);
         resolvedFontPath = IsStableGuiFontPath(bundledFontPath, baseFontSize)
             ? bundledFontPath
-            : ConfigDefaults::CONFIG_FALLBACK_FONT_PATH;
+            : platform::GetDefaultFontPath();
     }
 
     s_guiFontPathResolutionCache.valid = true;
@@ -193,7 +184,7 @@ static ImFont* AddFontWithFallback(ImFontAtlas* atlas, const std::string& fontPa
     const std::string resolvedFontPath = ResolveRuntimeFontPath(fontPath);
     std::string fallbackFontPath = ResolveRuntimeFontPath(ConfigDefaults::CONFIG_FONT_PATH);
     if (!FontFileExists(fallbackFontPath)) {
-        fallbackFontPath = ConfigDefaults::CONFIG_FALLBACK_FONT_PATH;
+        fallbackFontPath = platform::GetDefaultFontPath();
     }
 
     ImFont* font = nullptr;
@@ -203,8 +194,8 @@ static ImFont* AddFontWithFallback(ImFontAtlas* atlas, const std::string& fontPa
     if (!font && resolvedFontPath != fallbackFontPath) {
         font = atlas->AddFontFromFileTTF(fallbackFontPath.c_str(), size, config, glyphRanges);
     }
-    if (!font && fallbackFontPath != ConfigDefaults::CONFIG_FALLBACK_FONT_PATH) {
-        font = atlas->AddFontFromFileTTF(ConfigDefaults::CONFIG_FALLBACK_FONT_PATH.c_str(), size, config, glyphRanges);
+    if (!font && fallbackFontPath != platform::GetDefaultFontPath()) {
+        font = atlas->AddFontFromFileTTF(platform::GetDefaultFontPath().c_str(), size, config, glyphRanges);
     }
     return font;
 }
@@ -297,8 +288,8 @@ void ConfigureImGuiFontsAndStyleForCurrentContext(float scaleFactor) {
 }
 
 static ImGuiContext* s_mainThreadImGuiContext = nullptr;
-static HWND s_mainThreadImGuiHwnd = NULL;
-static HGLRC s_mainThreadImGuiGlContext = NULL;
+static platform::WindowHandle s_mainThreadImGuiWindow = nullptr;
+static platform::gl::Context s_mainThreadImGuiGlContext = nullptr;
 
 float ComputeGuiScaleFactorFromCachedWindowSize() {
     int screenWidth = GetCachedWindowWidth();
@@ -310,7 +301,7 @@ float ComputeGuiScaleFactorFromCachedWindowSize() {
     const float heightScale = static_cast<float>(screenHeight) / 1080.0f;
     float scaleFactor = (std::min)(widthScale, heightScale);
     scaleFactor = roundf(scaleFactor * 4.0f) / 4.0f;
-    if (scaleFactor < 1.0f) { scaleFactor = 1.0f; }
+    scaleFactor = (std::max)(scaleFactor, platform::imgui::GetMinimumGuiScale());
     return scaleFactor;
 }
 
@@ -319,21 +310,12 @@ void LoadEmbeddedResourceTexture(GLuint& tex, int resourceId, int filterMode) {
     // This is the established OpenGL texture loader. Vulkan UI resources are
     // handled by the Vulkan backend; never enter the OpenGL dispatch table
     // when Minecraft has latched Vulkan and no GL context exists.
-    if (GetRenderBackend() == RenderBackend::Vulkan || wglGetCurrentContext() == nullptr) return;
-    HMODULE hModule = NULL;
-    GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                       (LPCWSTR)&g_showGui, &hModule);
-    if (!hModule) return;
-    HRSRC hResource = FindResourceW(hModule, MAKEINTRESOURCEW(resourceId), RT_RCDATA);
-    if (!hResource) return;
-    HGLOBAL hData = LoadResource(hModule, hResource);
-    if (!hData) return;
-    DWORD dataSize = SizeofResource(hModule, hResource);
-    const unsigned char* rawData = (const unsigned char*)LockResource(hData);
-    if (!rawData || dataSize == 0) return;
+    if (GetRenderBackend() == RenderBackend::Vulkan || !platform::gl::HasCurrentContext()) return;
+    const std::span<const unsigned char> resource = platform::GetEmbeddedResource(resourceId);
+    if (resource.empty()) return;
     stbi_set_flip_vertically_on_load_thread(0);
     int w = 0, h = 0, ch = 0;
-    unsigned char* pixels = stbi_load_from_memory(rawData, (int)dataSize, &w, &h, &ch, 4);
+    unsigned char* pixels = stbi_load_from_memory(resource.data(), (int)resource.size(), &w, &h, &ch, 4);
     if (!pixels || w <= 0 || h <= 0) { if (pixels) stbi_image_free(pixels); return; }
     glGenTextures(1, &tex);
     BindTextureDirect(GL_TEXTURE_2D, tex);
@@ -456,15 +438,15 @@ void HandleImGuiContextReset() {
         s_mainGuiFontRefreshState = {};
             s_guiFontPathResolutionCache = {};
         ImGui_ImplOpenGL3_Shutdown();
-        ImGui_ImplWin32_Shutdown();
+        platform::imgui::Shutdown();
         ImGui::DestroyContext(s_mainThreadImGuiContext);
         s_mainThreadImGuiContext = nullptr;
-        s_mainThreadImGuiHwnd = NULL;
-        s_mainThreadImGuiGlContext = NULL;
+        s_mainThreadImGuiWindow = nullptr;
+        s_mainThreadImGuiGlContext = nullptr;
     }
 }
 
-// Call on the current ImGui context before ImGui_ImplWin32_NewFrame. ImGui frames also run
+// Call on the current ImGui context before platform::imgui::NewFrame. ImGui frames also run
 // for overlays while the settings GUI is closed, and the Win32 backend calls
 // SetCursor(IDC_ARROW) whenever its cursor type changes (including the first frame of a
 // new context). With the mouse grabbed in-game that puts a visible arrow on screen.
@@ -479,12 +461,12 @@ void SyncImGuiMouseCursorOwnership() {
     }
 }
 
-void InitializeImGuiContext(HWND hwnd) {
+void InitializeImGuiContext(platform::WindowHandle window) {
     std::lock_guard<std::recursive_mutex> imguiLock(GetImGuiContextMutex());
-    const HGLRC currentGlContext = wglGetCurrentContext();
-    if (s_mainThreadImGuiContext != nullptr && currentGlContext != NULL && s_mainThreadImGuiGlContext != NULL &&
+    const platform::gl::Context currentGlContext = platform::gl::GetCurrentContext();
+    if (s_mainThreadImGuiContext != nullptr && currentGlContext != nullptr && s_mainThreadImGuiGlContext != nullptr &&
         currentGlContext != s_mainThreadImGuiGlContext) {
-        Log("Main-thread ImGui detected WGL context change; recreating context.");
+        Log(std::string("Main-thread ImGui detected ") + platform::GetLogNames().openGl + " context change; recreating context.");
         HandleImGuiContextReset();
     }
 
@@ -495,21 +477,22 @@ void InitializeImGuiContext(HWND hwnd) {
         ImGui::SetCurrentContext(s_mainThreadImGuiContext);
         ImGuiIO& io = ImGui::GetIO();
         io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
-        ImGui_ImplWin32_Init(hwnd);
-        ImGui_ImplOpenGL3_Init("#version 330");
+        platform::imgui::Init(window);
+        ImGui_ImplOpenGL3_Init(platform::gl::GetImGuiGlslVersion());
+        platform::gl::OnImGuiInitialized();
         ConfigureImGuiFontsAndStyle(ComputeGuiScaleFactorFromCachedWindowSize());
-        s_mainThreadImGuiHwnd = hwnd;
+        s_mainThreadImGuiWindow = window;
         s_mainThreadImGuiGlContext = currentGlContext;
         return;
     }
 
     ImGui::SetCurrentContext(s_mainThreadImGuiContext);
-    if (hwnd != NULL && hwnd != s_mainThreadImGuiHwnd) {
-        ImGui_ImplWin32_Shutdown();
-        ImGui_ImplWin32_Init(hwnd);
-        s_mainThreadImGuiHwnd = hwnd;
+    if (window != nullptr && window != s_mainThreadImGuiWindow) {
+        platform::imgui::Shutdown();
+        platform::imgui::Init(window);
+        s_mainThreadImGuiWindow = window;
     }
-    if (currentGlContext != NULL) {
+    if (currentGlContext != nullptr) {
         s_mainThreadImGuiGlContext = currentGlContext;
     }
 }
@@ -722,7 +705,7 @@ static GLuint s_rebindIndicatorProgram = 0;
 static GLuint s_rebindIndicatorVao = 0;
 static GLuint s_rebindIndicatorVbo = 0;
 static GLint s_rebindIndicatorLocOpacity = -1;
-static HGLRC s_rebindIndicatorLastCtx = NULL;
+static platform::gl::Context s_rebindIndicatorLastCtx = nullptr;
 
 static std::atomic<bool> s_rebindIndicatorTextureInvalid{ false };
 
@@ -792,8 +775,11 @@ static bool LoadIndicatorTextureFromFile(const std::string& path, RebindIndicato
     if (path.empty()) return false;
 
     std::string resolvedPath = path;
-    if (!g_toolscreenPath.empty() && !std::filesystem::path(Utf8ToWide(path)).is_absolute()) {
-        resolvedPath = WideToUtf8(g_toolscreenPath) + "\\" + path;
+    const std::wstring widePath = Utf8ToWide(path);
+    if (!g_toolscreenPath.empty() && !std::filesystem::path(widePath).is_absolute()) {
+        // "\on.png" and "C:on.png" also start at the toolscreen folder here, unlike in ResolveConfiguredPath.
+        resolvedPath = WideToUtf8(platform::IsRelativePath(widePath) ? platform::ResolveConfiguredPath(g_toolscreenPath, widePath)
+                                                                     : platform::JoinPath(g_toolscreenPath, widePath));
     }
 
     stbi_set_flip_vertically_on_load_thread(0);
@@ -846,22 +832,11 @@ static bool LoadIndicatorTextureFromFile(const std::string& path, RebindIndicato
 static void LoadDefaultIndicatorFromResource(int resourceId, RebindIndicatorTexture& slot) {
     stbi_set_flip_vertically_on_load_thread(0);
 
-    HMODULE hModule = NULL;
-    GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                       (LPCWSTR)&RenderRebindIndicator, &hModule);
-    if (!hModule) return;
-
-    HRSRC hResource = FindResourceW(hModule, MAKEINTRESOURCEW(resourceId), RT_RCDATA);
-    if (!hResource) return;
-    HGLOBAL hData = LoadResource(hModule, hResource);
-    if (!hData) return;
-
-    DWORD dataSize = SizeofResource(hModule, hResource);
-    const unsigned char* rawData = (const unsigned char*)LockResource(hData);
-    if (!rawData || dataSize == 0) return;
+    const std::span<const unsigned char> resource = platform::GetEmbeddedResource(resourceId);
+    if (resource.empty()) return;
 
     int w = 0, h = 0, channels = 0;
-    unsigned char* pixels = stbi_load_from_memory(rawData, (int)dataSize, &w, &h, &channels, 4);
+    unsigned char* pixels = stbi_load_from_memory(resource.data(), (int)resource.size(), &w, &h, &channels, 4);
     if (!pixels || w <= 0 || h <= 0) {
         if (pixels) stbi_image_free(pixels);
         return;
@@ -903,7 +878,7 @@ void RenderRebindIndicator() {
     int vpW = viewport[2], vpH = viewport[3];
     if (vpW <= 0 || vpH <= 0) return;
 
-    HGLRC currentCtx = wglGetCurrentContext();
+    const platform::gl::Context currentCtx = platform::gl::GetCurrentContext();
     if (currentCtx != s_rebindIndicatorLastCtx) {
         s_rebindIndicatorLastCtx = currentCtx;
         s_rebindIndicatorProgram = 0;
@@ -1062,7 +1037,7 @@ static GLuint s_startupIndProgram = 0;
 static GLuint s_startupIndVao = 0;
 static GLuint s_startupIndVbo = 0;
 static GLint s_startupIndLocOpacity = -1;
-static HGLRC s_startupIndLastCtx = NULL;
+static platform::gl::Context s_startupIndLastCtx = nullptr;
 static std::string s_startupIndLoadedPath;
 static bool s_startupIndTriedAndFailed = false;
 static std::atomic<bool> s_startupIndInvalid{ false };
@@ -1091,7 +1066,7 @@ static bool EnsureStartupIndicatorTexture(const std::string& path) {
 }
 
 static void SyncStartupIndicatorContext() {
-    HGLRC currentCtx = wglGetCurrentContext();
+    const platform::gl::Context currentCtx = platform::gl::GetCurrentContext();
     if (currentCtx != s_startupIndLastCtx) {
         s_startupIndLastCtx = currentCtx;
         s_startupIndProgram = 0;
@@ -1415,18 +1390,12 @@ void RenderImGuiWithStateProtection(bool useFullProtection) {
     }
 }
 
-void SyncImGuiDisplayMetrics(HWND hwnd) {
+void SyncImGuiDisplayMetrics(platform::WindowHandle window) {
     if (!ImGui::GetCurrentContext()) { return; }
 
     int clientWidth = 0;
     int clientHeight = 0;
-    if (hwnd != NULL) {
-        RECT clientRect{};
-        if (GetClientRect(hwnd, &clientRect)) {
-            clientWidth = clientRect.right - clientRect.left;
-            clientHeight = clientRect.bottom - clientRect.top;
-        }
-    }
+    if (window != nullptr) { platform::GetClientSize(window, clientWidth, clientHeight); }
 
     if (clientWidth <= 0 || clientHeight <= 0) {
         clientWidth = GetCachedWindowWidth();
@@ -1439,27 +1408,26 @@ void SyncImGuiDisplayMetrics(HWND hwnd) {
     io.DisplaySize = ImVec2(static_cast<float>(clientWidth), static_cast<float>(clientHeight));
 }
 
-void HandleConfigLoadFailed(HDC hDc, BOOL (*oWglSwapBuffers)(HDC)) {
-    (void)hDc;
-    (void)oWglSwapBuffers;
-
+void HandleConfigLoadFailed() {
     std::lock_guard<std::recursive_mutex> imguiLock(GetImGuiContextMutex());
 
     if (ImGui::GetCurrentContext() == nullptr) {
         IMGUI_CHECKVERSION();
         ImGui::CreateContext();
-        ImGui_ImplWin32_Init(g_minecraftHwnd.load());
+        platform::imgui::Init(platform::GetGameWindow());
         // The renderer backend must be initialized before the font atlas is built: it sets
         // ImGuiBackendFlags_RendererHasTextures, and ImGui asserts if Build() ran before that flag existed.
-        ImGui_ImplOpenGL3_Init("#version 330");
+        ImGui_ImplOpenGL3_Init(platform::gl::GetImGuiGlslVersion());
+        platform::gl::OnImGuiInitialized();
         ConfigureImGuiFontsAndStyle(ComputeGuiScaleFactorFromCachedWindowSize() * 1.25f);
     }
 
     ImGui_ImplOpenGL3_NewFrame();
     // The config error screen is interactive, so ImGui keeps control of the cursor here.
     ImGui::GetIO().ConfigFlags &= ~ImGuiConfigFlags_NoMouseCursorChange;
-    ImGui_ImplWin32_NewFrame();
-    SyncImGuiDisplayMetrics(g_minecraftHwnd.load());
+    platform::imgui::NewFrame();
+    SyncImGuiDisplayMetrics(platform::GetGameWindow());
+    if (platform::imgui::IsErrorScreenInputQueued()) { ImGuiInputQueue_DrainToImGui(); }
     ImGui::NewFrame();
 
     RenderConfigErrorGUI();

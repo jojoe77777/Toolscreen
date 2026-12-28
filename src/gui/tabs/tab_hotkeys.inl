@@ -539,7 +539,7 @@
         if (ImGui::Button(trc("hotkeys.add_new_hotkey"))) {
             try {
                 HotkeyConfig newHotkey;
-                newHotkey.keys = std::vector<DWORD>();
+                newHotkey.keys = std::vector<KeyCode>();
                 newHotkey.mainMode = g_config.defaultMode.empty() ? "Fullscreen" : g_config.defaultMode;
                 newHotkey.secondaryMode = "";
                 newHotkey.altSecondaryModes = std::vector<AltSecondaryMode>();
@@ -775,7 +775,7 @@
         if (ImGui::Button(trc("hotkeys.add_sensitivity_hotkey"))) {
             try {
                 SensitivityHotkeyConfig newSensHotkey;
-                newSensHotkey.keys = std::vector<DWORD>();
+                newSensHotkey.keys = std::vector<KeyCode>();
                 newSensHotkey.sensitivity = 1.0f;
                 newSensHotkey.separateXY = false;
                 newSensHotkey.sensitivityX = 1.0f;

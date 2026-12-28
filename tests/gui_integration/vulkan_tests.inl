@@ -655,9 +655,10 @@ void RunVulkanImageBrowserAnchorsTest(TestRunMode runMode = TestRunMode::Automat
         image.y = browser.y = 10;
 
         auto expectRects = [&](int dx, int dy, const std::string& when) {
-            auto check = [&](const RECT& rect, int left, int width, const char* what) {
-                const RECT expected{ left + dx, test.top + dy, left + dx + width, test.top + dy + 90 };
-                Expect(EqualRect(&rect, &expected), std::string(what) + " should be hit where it is drawn (" +
+            auto check = [&](const ScreenRect& rect, int left, int width, const char* what) {
+                const ScreenRect expected{ left + dx, test.top + dy, left + dx + width, test.top + dy + 90 };
+                Expect(rect.left == expected.left && rect.top == expected.top && rect.right == expected.right && rect.bottom == expected.bottom,
+                       std::string(what) + " should be hit where it is drawn (" +
                                                         GetRenderBackendName(test.backend) + ", " + test.anchor + ", " + when + "), got " +
                                                         std::to_string(rect.left) + "," + std::to_string(rect.top) + " to " +
                                                         std::to_string(rect.right) + "," + std::to_string(rect.bottom) + ".");
@@ -874,6 +875,15 @@ void RunVulkanFakeDriverTrackingTest(TestRunMode runMode = TestRunMode::Automate
     surfaceInfo.hwnd = window.hwnd();
     VkSurfaceKHR surface = VK_NULL_HANDLE;
     createSurface(gameInstance, &surfaceInfo, nullptr, &surface);
+    {
+        VkSurfaceKHR foreignSurface = VK_NULL_HANDLE;
+        surfaceInfo.hwnd = GetDesktopWindow();
+        Expect(createSurface(gameInstance, &surfaceInfo, nullptr, &foreignSurface) == VK_SUCCESS, "A surface of another window should be created.");
+        const auto surfaces = VulkanHooks::GetSnapshot()->surfaces;
+        Expect(surfaces.contains(surface) && surfaces.at(surface).window == window.hwnd() && surfaces.at(surface).instance == gameInstance,
+               "The game's surface should be tracked with its window.");
+        Expect(foreignSurface != surface && !surfaces.contains(foreignSurface), "A window of another program should not be tracked.");
+    }
     VkSwapchainCreateInfoKHR swapchainInfo{ VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR };
     swapchainInfo.surface = surface;
     VkSwapchainKHR swapchain = VK_NULL_HANDLE;
@@ -926,10 +936,10 @@ void RunVulkanFakeDriverTrackingTest(TestRunMode runMode = TestRunMode::Automate
         Expect(VulkanHooks::IsDxgiPresentImage(imageInfo), "Minecraft's Direct3D 12 image should be recognised.");
         VkImage presented = VK_NULL_HANDLE;
         createImage(device, &imageInfo, nullptr, &presented);
-        const auto tracked = VulkanHooks::GetSnapshot()->dxgiPresentImages;
+        const auto tracked = VulkanHooks::GetSnapshot()->indirectPresentImages;
         Expect(tracked.size() == 1 && tracked.contains(presented), "The image should be tracked as what the game presents.");
         const auto& target = tracked.at(presented);
-        Expect(target.dxgi && target.device == device && target.extent.width == 640 && target.extent.height == 360 &&
+        Expect(target.presentedIndirectly && target.device == device && target.extent.width == 640 && target.extent.height == 360 &&
                    target.format == VK_FORMAT_R8G8B8A8_UNORM,
                "The tracked image should have the size and format of the game's image.");
 
@@ -944,7 +954,7 @@ void RunVulkanFakeDriverTrackingTest(TestRunMode runMode = TestRunMode::Automate
         Expect(!VulkanHooks::IsDxgiPresentImage(imageInfo), "An ordinary image is not what the game presents.");
         VkImage ordinary = VK_NULL_HANDLE;
         createImage(device, &imageInfo, nullptr, &ordinary);
-        Expect(VulkanHooks::GetSnapshot()->dxgiPresentImages.size() == 1, "An ordinary image should not be tracked as presented.");
+        Expect(VulkanHooks::GetSnapshot()->indirectPresentImages.size() == 1, "An ordinary image should not be tracked as presented.");
 
         VkCommandPoolCreateInfo poolInfo{ VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO };
         VkCommandPool pool = VK_NULL_HANDLE;
@@ -997,16 +1007,77 @@ void RunVulkanFakeDriverTrackingTest(TestRunMode runMode = TestRunMode::Automate
         }
 
         destroyImage(device, presented, nullptr);
-        Expect(VulkanHooks::GetSnapshot()->dxgiPresentImages.empty(), "The image should not be tracked after the game destroys it.");
+        Expect(VulkanHooks::GetSnapshot()->indirectPresentImages.empty(), "The image should not be tracked after the game destroys it.");
         imageInfo.pNext = &external;
         createImage(device, &imageInfo, nullptr, &presented);
     }
 
     reinterpret_cast<PFN_vkDestroyDevice>(getDeviceProcAddr(device, "vkDestroyDevice"))(device, nullptr);
-    Expect(VulkanHooks::GetSnapshot()->dxgiPresentImages.empty(), "No presented image should be left after its device is destroyed.");
+    Expect(VulkanHooks::GetSnapshot()->indirectPresentImages.empty(), "No presented image should be left after its device is destroyed.");
     destroySurface(gameInstance, surface, nullptr);
     destroyInstance(gameInstance, nullptr);
     Expect(VulkanHooks::GetSnapshot()->instance == VK_NULL_HANDLE, "No instance should be left.");
+}
+
+// The functions that the Vulkan layer looks up in Toolscreen.dll, and when a second picture is drawn for OBS.
+void RunVulkanObsCaptureExportsTest(TestRunMode runMode = TestRunMode::Automated) {
+    (void)runMode;
+    using platform::vulkan_capture::WantsComposition;
+    if (GetModuleHandleW(L"graphics-hook64.dll")) { std::cout << "SKIP (OBS records this program)" << std::endl; return; }
+    const auto device = reinterpret_cast<VkDevice>(0x20);
+    const auto image = reinterpret_cast<VkImage>(0x30);
+    ScopeExit reset([] { platform::vulkan_capture::OnRendererShutdown(); });
+
+    const auto countsBefore = VulkanRenderer::GetCompositionReadCounts();
+    ToolscreenVulkanObsComposition composition;
+    composition.serial = 5;
+    composition.slot = 1;
+    Expect(!ToolscreenVulkanGetObsComposition(device, image, VK_FORMAT_R8G8B8A8_UNORM, { 640, 360 }, nullptr), "A missing result should be refused.");
+    Expect(!ToolscreenVulkanGetObsComposition(device, image, VK_FORMAT_R8G8B8A8_UNORM, { 640, 360 }, &composition),
+           "Nothing should be handed out before a frame was drawn.");
+    Expect(composition.serial == 0 && composition.slot == UINT32_MAX && composition.image == VK_NULL_HANDLE, "The result should be emptied.");
+    ToolscreenVulkanObsRedirectSubmitted(0, 7, VK_NULL_HANDLE);
+    ToolscreenVulkanObsRedirectRetired(0, 7, VK_NULL_HANDLE, VK_SUCCESS);
+    ToolscreenVulkanObsRedirectAbandoned(UINT32_MAX, 7, nullptr);
+    const auto counts = VulkanRenderer::GetCompositionReadCounts();
+    Expect(counts.fallback == countsBefore.fallback + 1 && counts.submitted == countsBefore.submitted && counts.retired == countsBefore.retired,
+           "Only the refused picture should be counted.");
+
+    const auto setAvailable = [&](bool available) {
+        ToolscreenVulkanObsCaptureAvailability(device, available, image, VK_FORMAT_R8G8B8A8_UNORM, { 640, 360 });
+    };
+    setAvailable(true);
+    Expect(!WantsComposition(), "No second picture should be drawn without OBS.");
+
+    // Any library will do, only the names count.
+    wchar_t self[MAX_PATH]{};
+    GetModuleFileNameW(nullptr, self, MAX_PATH);
+    const std::filesystem::path source = std::filesystem::path(self).parent_path() / L"fake_vulkan" / L"vulkan-1.dll";
+    const std::filesystem::path folder =
+        std::filesystem::temp_directory_path() / (L"toolscreen_obs_capture_" + std::to_wstring(GetCurrentProcessId()));
+    std::filesystem::create_directories(folder);
+    HMODULE modules[2]{};
+    ScopeExit cleanup([&] {
+        for (HMODULE module : modules) {
+            if (module) FreeLibrary(module);
+        }
+        std::error_code error;
+        std::filesystem::remove_all(folder, error);
+    });
+    const wchar_t* const names[] = { L"graphics-hook64.dll", L"Toolscreen.dll" };
+    for (int i = 0; i < 2; ++i) {
+        std::filesystem::copy_file(source, folder / names[i], std::filesystem::copy_options::overwrite_existing);
+        modules[i] = LoadLibraryW((folder / names[i]).c_str());
+        Expect(modules[i] != nullptr, "Failed to load a stand-in library.");
+    }
+    Expect(WantsComposition(), "A second picture should be drawn once OBS is ready to copy it.");
+    Expect(platform::vulkan::GetRendererDeviceProcAddr(device) == nullptr && !platform::vulkan::DefersRendererTeardown(device),
+           "A library without the layer should not take over a device.");
+    setAvailable(false);
+    Expect(!WantsComposition(), "No second picture should be drawn after OBS stopped.");
+    setAvailable(true);
+    platform::vulkan_capture::OnRendererShutdown();
+    Expect(!WantsComposition(), "No second picture should be drawn before OBS is ready for the next renderer.");
 }
 
 HMODULE LoadFakeVulkanLoader() {

@@ -1,9 +1,9 @@
 #include "mirror_thread.h"
 #include "mirror_content_scan.h"
-#include "obs_thread.h"
 #include "gui/gui.h"
 #include "runtime/logic_thread.h"
 #include "common/profiler.h"
+#include "platform/gl_platform.h"
 #include "render.h"
 #include "common/utils.h"
 #include <array>
@@ -763,46 +763,8 @@ static MT_StaticBorderShaderLocs mt_staticBorderShaderLocs;
 
 static MT_FilterPassthroughShaderLocs mt_filterPassthroughShaderLocs;
 
-static GLuint MT_CompileShader(GLenum type, const char* source) {
-    GLuint shader = glCreateShader(type);
-    glShaderSource(shader, 1, &source, NULL);
-    glCompileShader(shader);
-    GLint ok;
-    glGetShaderiv(shader, GL_COMPILE_STATUS, &ok);
-    if (!ok) {
-        char log[512];
-        glGetShaderInfoLog(shader, 512, NULL, log);
-        Log("Mirror Thread: Shader compile error: " + std::string(log));
-        glDeleteShader(shader);
-        return 0;
-    }
-    return shader;
-}
-
 static GLuint MT_CreateShaderProgram(const char* vertSrc, const char* fragSrc) {
-    GLuint vs = MT_CompileShader(GL_VERTEX_SHADER, vertSrc);
-    GLuint fs = MT_CompileShader(GL_FRAGMENT_SHADER, fragSrc);
-    if (!vs || !fs) {
-        if (vs) glDeleteShader(vs);
-        if (fs) glDeleteShader(fs);
-        return 0;
-    }
-    GLuint p = glCreateProgram();
-    glAttachShader(p, vs);
-    glAttachShader(p, fs);
-    glLinkProgram(p);
-    glDeleteShader(vs);
-    glDeleteShader(fs);
-    GLint ok;
-    glGetProgramiv(p, GL_LINK_STATUS, &ok);
-    if (!ok) {
-        char log[512];
-        glGetProgramInfoLog(p, 512, NULL, log);
-        Log("Mirror Thread: Shader link error: " + std::string(log));
-        glDeleteProgram(p);
-        return 0;
-    }
-    return p;
+    return CreateShaderProgram(vertSrc, fragSrc, "Mirror Thread: Shader compile error: ", "Mirror Thread: Shader link error: ");
 }
 
 static bool MT_InitializeShaders() {
@@ -2816,7 +2778,7 @@ void InvalidateMirrorTextureCaches(const std::vector<std::string>& mirrorNames) 
     if (mirrorNames.empty()) return;
 
     // Called from the logic thread (SwitchToMode), which has no GL context: defer GL deletes to the GL thread.
-    const bool hasGlContext = wglGetCurrentContext() != nullptr;
+    const bool hasGlContext = platform::gl::HasCurrentContext();
     bool anyInstanceFound = false;
 
     std::unique_lock<std::shared_mutex> lock(g_mirrorInstancesMutex);

@@ -3,55 +3,27 @@
 #include "common/i18n.h"
 #include "common/video_media.h"
 #include "common/utils.h"
+#include "platform/paths.h"
+#include "platform/shell.h"
+#include "platform/timing.h"
+#include "platform/ui_support.h"
 #include "third_party/stb_image.h"
 
-#include <ShlObj.h>
-#include <Shlwapi.h>
+#include <algorithm>
 #include <array>
 #include <chrono>
-#include <commdlg.h>
 #include <filesystem>
-#include <future>
 #include <map>
-#include <windowsx.h>
-
-#pragma comment(lib, "Shlwapi.lib")
+#include <mutex>
 
 static std::atomic<uint64_t> g_bindingInputEventSequence{ 0 };
-static std::atomic<DWORD> g_bindingInputEventVk{ 0 };
-static std::atomic<LPARAM> g_bindingInputEventLParam{ 0 };
+static std::atomic<KeyCode> g_bindingInputEventVk{ 0 };
+static std::atomic<ScanCode> g_bindingInputEventScanCode{ 0 };
+static std::atomic<long long> g_bindingInputEventNativeParam{ 0 };
 static std::atomic<bool> g_bindingInputEventIsMouse{ false };
 static std::mutex g_recentBindingInputEventsMutex;
 static std::array<BindingInputEvent, 32> g_recentBindingInputEvents; // The event with sequence n is at n % size.
 
-static constexpr ULONG_PTR kToolscreenInjectedExtraInfo = (ULONG_PTR)0x5453434E;
-static constexpr ULONG_PTR kToolscreenMenuMaskExtraInfo = (ULONG_PTR)0x54534D4B;
-static constexpr WORD kToolscreenMenuMaskVk = 0xFF;
-
-static bool IsMenuActivationModifierVk(DWORD vk) {
-    return vk == VK_MENU || vk == VK_LMENU || vk == VK_RMENU || vk == VK_LWIN || vk == VK_RWIN;
-}
-
-static bool SendSynthKeyByVirtualKey(WORD virtualKey, bool keyDown, ULONG_PTR extraInfo) {
-    INPUT in{};
-    in.type = INPUT_KEYBOARD;
-    in.ki.wVk = virtualKey;
-    in.ki.wScan = 0;
-    in.ki.dwFlags = keyDown ? 0 : KEYEVENTF_KEYUP;
-    in.ki.time = 0;
-    in.ki.dwExtraInfo = extraInfo;
-    return ::SendInput(1, &in, sizeof(INPUT)) == 1;
-}
-
-static void SendMenuMaskKeyTap() {
-    (void)SendSynthKeyByVirtualKey(kToolscreenMenuMaskVk, true, kToolscreenMenuMaskExtraInfo);
-    (void)SendSynthKeyByVirtualKey(kToolscreenMenuMaskVk, false, kToolscreenMenuMaskExtraInfo);
-}
-
-static std::mutex g_imagePickerMutex;
-static std::map<std::string, ImagePickerResult> g_imagePickerResults;
-// Never destroyed: with a file dialog open, that would wait for a thread that no longer exists when the process exits.
-static auto& g_imagePickerFutures = *new std::map<std::string, std::future<ImagePickerResult>>;
 static std::map<std::string, std::string> g_imageErrorMessages;
 static std::map<std::string, std::chrono::steady_clock::time_point> g_imageErrorTimes;
 
@@ -69,143 +41,35 @@ static std::atomic<bool> s_rebindBindingUiActive{ false };
 static std::atomic<bool> s_rebindCaptureActive{ false };
 static std::atomic<uint64_t> s_lastRebindCaptureMarkMs{ 0 };
 
-static inline uint64_t NowMs_TickCount64() { return static_cast<uint64_t>(::GetTickCount64()); }
+static inline uint64_t NowMs() { return platform::GetTickMs(); }
 
 bool IsHotkeyBindingActive_UiState() {
     return s_mainHotkeyToBind != -1 || s_sensHotkeyToBind != -1 || s_exclusionToBind.hotkey_idx != -1 || s_altHotkeyToBind.hotkey_idx != -1;
 }
 
-void RegisterBindingInputEvent(UINT uMsg, WPARAM wParam, LPARAM lParam) {
-    if (!IsHotkeyBindingActive_UiState() && !IsHotkeyBindingActive() && !IsRebindBindingActive()) {
-        return;
-    }
+void RecordBindingInput(KeyCode vk, ScanCode scanCode, bool isMouseButton) { RecordBindingInput(vk, scanCode, isMouseButton, 0); }
 
-    const ULONG_PTR extraInfo = GetMessageExtraInfo();
-    if ((uMsg == WM_KEYDOWN || uMsg == WM_SYSKEYDOWN) &&
-        (extraInfo == kToolscreenInjectedExtraInfo || extraInfo == kToolscreenMenuMaskExtraInfo)) {
-        return;
-    }
-
-    DWORD vk = 0;
-    bool isMouseButton = false;
-
-    auto resolveVkFromKeyboardMessage = [](WPARAM keyWParam, LPARAM keyLParam) -> DWORD {
-        UINT scanCodeWithFlags = static_cast<UINT>((keyLParam >> 16) & 0xFF);
-        if ((keyLParam & (1LL << 24)) != 0) { scanCodeWithFlags |= 0xE000; }
-
-        // Hotkeys and rebinds compare against the message VK. The scan code cannot tell a numpad digit from
-        // End or Insert, so use it only for a key an IME has claimed, and to split left/right modifiers below.
-        DWORD resolvedVk = static_cast<DWORD>(keyWParam);
-        if (resolvedVk == VK_PROCESSKEY && (scanCodeWithFlags & 0xFF) != 0) {
-            const UINT mappedVk = MapVirtualKey(scanCodeWithFlags, MAPVK_VSC_TO_VK_EX);
-            if (mappedVk != 0) { resolvedVk = static_cast<DWORD>(mappedVk); }
-        }
-
-        const bool isExtended = (keyLParam & (1LL << 24)) != 0;
-        const UINT scanOnly = static_cast<UINT>((keyLParam >> 16) & 0xFF);
-        if (resolvedVk == VK_SHIFT) {
-            DWORD lr = static_cast<DWORD>(::MapVirtualKeyW(scanOnly, MAPVK_VSC_TO_VK_EX));
-            if (lr != 0) { resolvedVk = lr; }
-        } else if (resolvedVk == VK_CONTROL) {
-            resolvedVk = isExtended ? VK_RCONTROL : VK_LCONTROL;
-        } else if (resolvedVk == VK_MENU) {
-            resolvedVk = isExtended ? VK_RMENU : VK_LMENU;
-        }
-
-        if ((keyLParam & (1LL << 24)) != 0) {
-            switch (scanCodeWithFlags & 0xFF) {
-            case 0x4B:
-                resolvedVk = VK_LEFT;
-                break;
-            case 0x4D:
-                resolvedVk = VK_RIGHT;
-                break;
-            case 0x48:
-                resolvedVk = VK_UP;
-                break;
-            case 0x50:
-                resolvedVk = VK_DOWN;
-                break;
-            case 0x47:
-                resolvedVk = VK_HOME;
-                break;
-            case 0x4F:
-                resolvedVk = VK_END;
-                break;
-            case 0x49:
-                resolvedVk = VK_PRIOR;
-                break;
-            case 0x51:
-                resolvedVk = VK_NEXT;
-                break;
-            case 0x52:
-                resolvedVk = VK_INSERT;
-                break;
-            case 0x53:
-                resolvedVk = VK_DELETE;
-                break;
-            default:
-                break;
-            }
-        }
-
-        return resolvedVk;
-    };
-
-    switch (uMsg) {
-    case WM_KEYDOWN:
-    case WM_SYSKEYDOWN:
-        if ((lParam & (1LL << 30)) != 0) return;
-        vk = resolveVkFromKeyboardMessage(wParam, lParam);
-        if (IsMenuActivationModifierVk(vk)) {
-            SendMenuMaskKeyTap();
-        }
-        break;
-    case WM_LBUTTONDOWN:
-        return;
-    case WM_RBUTTONDOWN:
-        vk = VK_RBUTTON;
-        isMouseButton = true;
-        break;
-    case WM_MBUTTONDOWN:
-        vk = VK_MBUTTON;
-        isMouseButton = true;
-        break;
-    case WM_XBUTTONDOWN: {
-        WORD xButton = GET_XBUTTON_WPARAM(wParam);
-        vk = (xButton == XBUTTON1) ? VK_XBUTTON1 : VK_XBUTTON2;
-        isMouseButton = true;
-        break;
-    }
-    case WM_MOUSEWHEEL: {
-        if (!IsRebindBindingActive()) return;
-        const short wheelDelta = GET_WHEEL_DELTA_WPARAM(wParam);
-        if (wheelDelta == 0) return;
-        vk = (wheelDelta > 0) ? VK_TOOLSCREEN_SCROLL_UP : VK_TOOLSCREEN_SCROLL_DOWN;
-        isMouseButton = true;
-        break;
-    }
-    default:
-        return;
-    }
-
+void RecordBindingInput(KeyCode vk, ScanCode scanCode, bool isMouseButton, long long nativeParam) {
     std::lock_guard<std::mutex> lock(g_recentBindingInputEventsMutex);
     const uint64_t sequence = g_bindingInputEventSequence.load(std::memory_order_relaxed) + 1;
-    g_recentBindingInputEvents[sequence % g_recentBindingInputEvents.size()] = { vk, lParam, isMouseButton };
+    g_recentBindingInputEvents[sequence % g_recentBindingInputEvents.size()] = { vk, scanCode, isMouseButton };
     g_bindingInputEventVk.store(vk, std::memory_order_relaxed);
-    g_bindingInputEventLParam.store(lParam, std::memory_order_relaxed);
+    g_bindingInputEventScanCode.store(scanCode, std::memory_order_relaxed);
+    g_bindingInputEventNativeParam.store(nativeParam, std::memory_order_relaxed);
     g_bindingInputEventIsMouse.store(isMouseButton, std::memory_order_relaxed);
     g_bindingInputEventSequence.fetch_add(1, std::memory_order_release);
 }
 
 uint64_t GetLatestBindingInputSequence() { return g_bindingInputEventSequence.load(std::memory_order_acquire); }
 
-bool ConsumeBindingInputEventSince(uint64_t& lastSeenSequence, DWORD& outVk, LPARAM& outLParam, bool& outIsMouseButton) {
+bool ConsumeBindingInputEventSince(uint64_t& lastSeenSequence, KeyCode& outVk, ScanCode& outScanCode, bool& outIsMouseButton,
+                                   long long* outNativeParam) {
     uint64_t currentSequence = g_bindingInputEventSequence.load(std::memory_order_acquire);
     if (currentSequence == 0 || currentSequence == lastSeenSequence) { return false; }
 
     outVk = g_bindingInputEventVk.load(std::memory_order_relaxed);
-    outLParam = g_bindingInputEventLParam.load(std::memory_order_relaxed);
+    outScanCode = g_bindingInputEventScanCode.load(std::memory_order_relaxed);
+    if (outNativeParam != nullptr) { *outNativeParam = g_bindingInputEventNativeParam.load(std::memory_order_relaxed); }
     outIsMouseButton = g_bindingInputEventIsMouse.load(std::memory_order_relaxed);
     lastSeenSequence = currentSequence;
     return outVk != 0;
@@ -226,12 +90,8 @@ std::vector<BindingInputEvent> TakeBindingInputEventsSince(uint64_t& lastSeenSeq
 
 static std::wstring GetImagePickerInitialDirectory(const std::wstring& fallbackInitialDir) {
     std::error_code existsError;
-    PWSTR downloadsPath = nullptr;
-    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_Downloads, KF_FLAG_DEFAULT, NULL, &downloadsPath)) && downloadsPath != nullptr) {
-        std::wstring downloads(downloadsPath);
-        CoTaskMemFree(downloadsPath);
-        if (!downloads.empty() && std::filesystem::exists(downloads, existsError)) { return downloads; }
-    }
+    const std::wstring downloads = platform::GetDownloadsDirectory();
+    if (!downloads.empty() && std::filesystem::exists(downloads, existsError)) { return downloads; }
 
     if (!fallbackInitialDir.empty() && std::filesystem::exists(fallbackInitialDir, existsError)) { return fallbackInitialDir; }
 
@@ -241,13 +101,7 @@ static std::wstring GetImagePickerInitialDirectory(const std::wstring& fallbackI
 std::string ValidateImageFile(const std::string& path, const std::wstring& toolscreenPath, int maxDimension) {
     if (path.empty()) { return "Path is empty"; }
 
-    std::wstring final_path;
-    std::wstring image_wpath = Utf8ToWide(path);
-    if (PathIsRelativeW(image_wpath.c_str()) && !toolscreenPath.empty()) {
-        final_path = toolscreenPath + L"\\" + image_wpath;
-    } else {
-        final_path = image_wpath;
-    }
+    const std::wstring final_path = platform::ResolveConfiguredPath(toolscreenPath, Utf8ToWide(path));
 
     std::error_code existsError;
     if (!std::filesystem::exists(final_path, existsError)) { return "File does not exist"; }
@@ -277,36 +131,21 @@ std::string ValidateImageFile(const std::string& path, const std::wstring& tools
     return "";
 }
 
-ImagePickerResult OpenImagePickerAndValidate(HWND ownerHwnd, const std::wstring& initialDir, const std::wstring& toolscreenPath) {
+ImagePickerResult OpenImagePickerAndValidate(const std::wstring& initialDir, const std::wstring& toolscreenPath) {
     ImagePickerResult result;
 
-    HWND safeOwner = NULL;
-    if (ownerHwnd != NULL && IsWindow(ownerHwnd)) {
-        HWND foreground = GetForegroundWindow();
-        DWORD windowThreadId = GetWindowThreadProcessId(ownerHwnd, NULL);
-        DWORD currentThreadId = GetCurrentThreadId();
+    platform::FileDialogOptions options;
+    options.filters = {
+        { L"Visual Media Files (*.png;*.jpg;*.jpeg;*.bmp;*.gif;*.mpg;*.mpeg)", { L"png", L"jpg", L"jpeg", L"bmp", L"gif", L"mpg", L"mpeg" } },
+        { L"Image Files (*.png;*.jpg;*.jpeg;*.bmp;*.gif)", { L"png", L"jpg", L"jpeg", L"bmp", L"gif" } },
+        { L"Video Files (*.mpg;*.mpeg)", { L"mpg", L"mpeg" } },
+        { L"All Files (*.*)", {} },
+    };
+    options.initialDirectory = GetImagePickerInitialDirectory(initialDir);
 
-        if (foreground == ownerHwnd || windowThreadId == currentThreadId) { safeOwner = ownerHwnd; }
-    }
-
-    OPENFILENAMEW ofn;
-    std::vector<wchar_t> fileBuffer(32768, L'\0');
-    ZeroMemory(&ofn, sizeof(ofn));
-    ofn.lStructSize = sizeof(ofn);
-    ofn.hwndOwner = safeOwner;
-    ofn.lpstrFile = fileBuffer.data();
-    ofn.nMaxFile = static_cast<DWORD>(fileBuffer.size());
-    ofn.lpstrFilter =
-        L"Visual Media Files (*.png;*.jpg;*.jpeg;*.bmp;*.gif;*.mpg;*.mpeg)\0*.png;*.jpg;*.jpeg;*.bmp;*.gif;*.mpg;*.mpeg\0Image Files (*.png;*.jpg;*.jpeg;*.bmp;*.gif)\0*.png;*.jpg;*.jpeg;*.bmp;*.gif\0Video Files (*.mpg;*.mpeg)\0*.mpg;*.mpeg\0All Files (*.*)\0*.*\0";
-    ofn.nFilterIndex = 1;
-    ofn.lpstrFileTitle = NULL;
-    ofn.nMaxFileTitle = 0;
-    std::wstring pickerInitialDir = GetImagePickerInitialDirectory(initialDir);
-    ofn.lpstrInitialDir = pickerInitialDir.empty() ? NULL : pickerInitialDir.c_str();
-    ofn.Flags = OFN_PATHMUSTEXIST | OFN_FILEMUSTEXIST | OFN_NOCHANGEDIR;
-
-    if (GetOpenFileNameW(&ofn) == TRUE) {
-        result.path = WideToUtf8(ofn.lpstrFile);
+    const platform::FileDialogResult selection = platform::ShowFileDialog(options);
+    if (selection.chosen) {
+        result.path = WideToUtf8(selection.path);
 
         std::string error = ValidateImageFile(result.path, toolscreenPath);
         if (error.empty()) {
@@ -319,8 +158,8 @@ ImagePickerResult OpenImagePickerAndValidate(HWND ownerHwnd, const std::wstring&
     } else {
         result.success = false;
         // 0 means the user cancelled.
-        if (const DWORD dialogError = CommDlgExtendedError(); dialogError != 0) {
-            result.error = "Could not open the file dialog (error " + std::to_string(dialogError) + ")";
+        if (selection.error != 0) {
+            result.error = "Could not open the file dialog (error " + std::to_string(selection.error) + ")";
             Log("ERROR: " + result.error);
         }
     }
@@ -358,44 +197,6 @@ std::string GetImageError(const std::string& key) {
 void ClearImageError(const std::string& key) {
     g_imageErrorMessages.erase(key);
     g_imageErrorTimes.erase(key);
-}
-
-void StartAsyncImagePicker(const std::string& pickerId, const std::wstring& initialDir) {
-    std::lock_guard<std::mutex> lock(g_imagePickerMutex);
-
-    auto existing = g_imagePickerFutures.find(pickerId);
-    if (existing != g_imagePickerFutures.end() &&
-        existing->second.valid() &&
-        existing->second.wait_for(std::chrono::seconds(0)) != std::future_status::ready) {
-        return;
-    }
-
-    g_imagePickerResults.erase(pickerId);
-
-    const HWND ownerHwnd = g_minecraftHwnd.load(std::memory_order_relaxed);
-    const std::wstring toolscreenPath = g_toolscreenPath;
-    g_imagePickerFutures[pickerId] = std::async(std::launch::async, [ownerHwnd, initialDir, toolscreenPath]() {
-        return OpenImagePickerAndValidate(ownerHwnd, initialDir, toolscreenPath);
-    });
-}
-
-bool CheckAsyncImagePicker(const std::string& pickerId, std::string& outPath, std::string& outError) {
-    std::lock_guard<std::mutex> lock(g_imagePickerMutex);
-
-    auto futureIt = g_imagePickerFutures.find(pickerId);
-    if (futureIt != g_imagePickerFutures.end() && futureIt->second.valid() &&
-        futureIt->second.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
-        g_imagePickerResults[pickerId] = futureIt->second.get();
-        g_imagePickerFutures.erase(futureIt);
-    }
-
-    auto resultIt = g_imagePickerResults.find(pickerId);
-    if (resultIt == g_imagePickerResults.end() || !resultIt->second.completed) { return false; }
-
-    outPath = resultIt->second.path;
-    outError = resultIt->second.error;
-    g_imagePickerResults.erase(resultIt);
-    return true;
 }
 
 void HelpMarker(const char* desc) {
@@ -438,6 +239,7 @@ void SliderCtrlClickTip() {
 }
 
 void RawInputSensitivityNote() {
+    if (!platform::GetUiFeatures().rawInputNote) { return; }
     ImGui::TextDisabled(trc("label.note_raw_input"));
 }
 
@@ -449,27 +251,27 @@ bool IsHotkeyBindingActive() {
     if (g_showGui.load(std::memory_order_acquire) && s_hotkeyBindingUiActive.load(std::memory_order_acquire)) { return true; }
     const uint64_t last = s_lastHotkeyBindingMarkMs.load(std::memory_order_acquire);
     if (last == 0) return false;
-    return (NowMs_TickCount64() - last) <= kBindingActiveGraceMs;
+    return (NowMs() - last) <= kBindingActiveGraceMs;
 }
 
 bool IsRebindBindingActive() {
     if (g_showGui.load(std::memory_order_acquire) && s_rebindBindingUiActive.load(std::memory_order_acquire)) { return true; }
     const uint64_t last = s_lastRebindBindingMarkMs.load(std::memory_order_acquire);
     if (last == 0) return false;
-    return (NowMs_TickCount64() - last) <= kBindingActiveGraceMs;
+    return (NowMs() - last) <= kBindingActiveGraceMs;
 }
 
 bool IsRebindCaptureActive() {
     if (g_showGui.load(std::memory_order_acquire) && s_rebindCaptureActive.load(std::memory_order_acquire)) { return true; }
     const uint64_t last = s_lastRebindCaptureMarkMs.load(std::memory_order_acquire);
     if (last == 0) return false;
-    return (NowMs_TickCount64() - last) <= kBindingActiveGraceMs;
+    return (NowMs() - last) <= kBindingActiveGraceMs;
 }
 
 bool IsMirrorColorPickerPopupActive() {
     const uint64_t last = s_lastMirrorColorPickerPopupMarkMs.load(std::memory_order_acquire);
     if (!g_showGui.load(std::memory_order_acquire) || last == 0) return false;
-    return (NowMs_TickCount64() - last) <= kBindingActiveGraceMs;
+    return (NowMs() - last) <= kBindingActiveGraceMs;
 }
 
 void ResetTransientBindingUiState() {
@@ -480,20 +282,20 @@ void ResetTransientBindingUiState() {
 
 void MarkRebindBindingActive() {
     s_rebindBindingUiActive.store(true, std::memory_order_release);
-    s_lastRebindBindingMarkMs.store(NowMs_TickCount64(), std::memory_order_release);
+    s_lastRebindBindingMarkMs.store(NowMs(), std::memory_order_release);
 }
 
 void MarkRebindCaptureActive() {
     MarkRebindBindingActive();
     s_rebindCaptureActive.store(true, std::memory_order_release);
-    s_lastRebindCaptureMarkMs.store(NowMs_TickCount64(), std::memory_order_release);
+    s_lastRebindCaptureMarkMs.store(NowMs(), std::memory_order_release);
 }
 
 void MarkMirrorColorPickerPopupActive() {
-    s_lastMirrorColorPickerPopupMarkMs.store(NowMs_TickCount64(), std::memory_order_release);
+    s_lastMirrorColorPickerPopupMarkMs.store(NowMs(), std::memory_order_release);
 }
 
 void MarkHotkeyBindingActive() {
     s_hotkeyBindingUiActive.store(true, std::memory_order_release);
-    s_lastHotkeyBindingMarkMs.store(NowMs_TickCount64(), std::memory_order_release);
+    s_lastHotkeyBindingMarkMs.store(NowMs(), std::memory_order_release);
 }

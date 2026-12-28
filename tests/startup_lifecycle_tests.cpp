@@ -1,5 +1,5 @@
-#include "common/lwjgl_thread_guard.h"
-#include "hooks/glfw_module.h"
+#include "platform/windows/lwjgl_thread_guard.h"
+#include "platform/windows/glfw_module.h"
 
 #include <filesystem>
 #include <functional>

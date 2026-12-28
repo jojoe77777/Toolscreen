@@ -53,13 +53,11 @@ bool EnsureSupporterTierTexture(const SupporterRoleEntry& role, uintptr_t& outTe
 void ClearSupporterTierTextureCache();
 
 std::string ValidateImageFile(const std::string& path, const std::wstring& toolscreenPath, int maxDimension = 16384);
-ImagePickerResult OpenImagePickerAndValidate(HWND ownerHwnd, const std::wstring& initialDir, const std::wstring& toolscreenPath);
+ImagePickerResult OpenImagePickerAndValidate(const std::wstring& initialDir, const std::wstring& toolscreenPath);
 void ClearExpiredImageErrors();
 void SetImageError(const std::string& key, const std::string& error);
 std::string GetImageError(const std::string& key);
 void ClearImageError(const std::string& key);
-void StartAsyncImagePicker(const std::string& pickerId, const std::wstring& initialDir);
-bool CheckAsyncImagePicker(const std::string& pickerId, std::string& outPath, std::string& outError);
 
 // Drops everything but the site name from browser overlay URLs, and their CSS, before a public upload.
 void RedactBrowserOverlaySecrets(Config& config);
@@ -79,8 +77,11 @@ std::string MakeUniqueItemName(const std::string& prefix, size_t itemCount, bool
 // Renames a custom mode along with every config and runtime reference to it.
 void RenameMode(size_t modeIndex, const std::string& newId);
 // Publishes g_config after an edit to the active mode's size, then resizes the game to the published size.
-void PublishConfigAndResizeActiveMode(HWND hwnd, const char* resizeSource);
+void PublishConfigAndResizeActiveMode(platform::WindowHandle window, const char* resizeSource);
 void ApplyNinjabrainOverlayEnabledChange();
+// An option without a purpose on this system is hidden, except while its stored value is on: the player has to be able to turn it
+// off. Pass false for storedValueIsOn when the value has no effect there either.
+inline bool ShowOption(bool supported, bool storedValueIsOn) { return supported || storedValueIsOn; }
 void HelpMarker(const char* desc);
 void RenderStartupIndicatorScaleAndPreview();
 void SliderCtrlClickTip();

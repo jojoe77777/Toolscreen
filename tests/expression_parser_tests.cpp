@@ -1,5 +1,7 @@
 #include "common/expression_parser.h"
+#include "common/number_text.h"
 
+#include <clocale>
 #include <cstring>
 #include <functional>
 #include <iostream>
@@ -58,6 +60,26 @@ void NonFiniteAndIntegerOverflowUseFallback() {
           "non-finite result is invalid");
 }
 
+void CheckNumbers(const std::string& locale) {
+    Check(EvaluateExpression("1.5 * 2 + .5 * 4", 1, 1, 0) == 5, "expression " + locale);
+    size_t length = 0;
+    Check(ReadDouble("1.25e1", length) == 12.5 && length == 6, "exponent " + locale);
+    Check(ReadDouble("-0.5px", length) == -0.5 && length == 4, "text after the number " + locale);
+    Check(ReadDouble("1,5", length) == 1.0 && length == 1, "a comma ends the number " + locale);
+    Check(ReadDouble("x.5", length) == 0.0 && length == 0, "no number " + locale);
+}
+
+void NumbersUseADotInEveryLocale() {
+    CheckNumbers("C");
+    bool found = false;
+    for (const char* name : { "de-DE", "de_DE.UTF-8" }) {
+        if (std::setlocale(LC_ALL, name) == nullptr) { continue; }
+        found = true;
+        CheckNumbers(name);
+    }
+    Check(found, "a German locale to test with");
+}
+
 struct TestCase { const char* name; std::function<void()> run; };
 
 const std::vector<TestCase>& Registry() {
@@ -65,6 +87,7 @@ const std::vector<TestCase>& Registry() {
         {"arithmetic_and_variables", &ArithmeticAndVariables},
         {"malformed_numbers_do_not_throw", &MalformedNumbersDoNotThrow},
         {"non_finite_and_integer_overflow_use_fallback", &NonFiniteAndIntegerOverflowUseFallback},
+        {"numbers_use_a_dot_in_every_locale", &NumbersUseADotInEveryLocale},
     };
     return cases;
 }

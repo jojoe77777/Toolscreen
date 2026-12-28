@@ -12,7 +12,7 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.misc"))) {
     ImGui::Spacing();
 
     if (ImGui::Button(trc("button.join_discord"))) {
-        ShellExecuteW(NULL, L"open", DISCORD_URL, NULL, NULL, SW_SHOWNORMAL);
+        platform::OpenUrl(DISCORD_URL);
     }
 
     ImGui::Spacing();
@@ -24,8 +24,7 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.misc"))) {
             std::error_code ec;
             if (!std::filesystem::exists(g_toolscreenPath, ec)) { std::filesystem::create_directories(g_toolscreenPath, ec); }
 
-            HINSTANCE shellResult = ShellExecuteW(NULL, L"open", g_toolscreenPath.c_str(), NULL, NULL, SW_SHOWNORMAL);
-            if ((INT_PTR)shellResult <= 32) { Log("ERROR: Failed to open Toolscreen config folder."); }
+            if (!platform::OpenFolder(g_toolscreenPath)) { Log("ERROR: Failed to open Toolscreen config folder."); }
         }
     }
     ImGui::SameLine();
@@ -35,7 +34,7 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.misc"))) {
 
     UploadUiState debugInfoUpload = GetDebugInfoUploadUiState();
     if (debugInfoUpload.status == UploadStatus::Success && !debugInfoUpload.shareUrlAutoCopied && !debugInfoUpload.shareUrl.empty()) {
-        CopyToClipboard(g_minecraftHwnd.load(std::memory_order_relaxed), debugInfoUpload.shareUrl);
+        platform::SetClipboardText(debugInfoUpload.shareUrl);
         MarkDebugInfoUploadShareUrlAutoCopied();
         debugInfoUpload = GetDebugInfoUploadUiState();
     }
@@ -60,7 +59,7 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.misc"))) {
             ImGui::TextLinkOpenURL(debugInfoUpload.shareUrl.c_str());
             ImGui::SameLine();
             if (ImGui::SmallButton(trc("button.copy_share_link"))) {
-                CopyToClipboard(g_minecraftHwnd.load(std::memory_order_relaxed), debugInfoUpload.shareUrl);
+                platform::SetClipboardText(debugInfoUpload.shareUrl);
                 SetDebugInfoUploadClipboardTarget(UploadClipboardTarget::ShareUrl);
                 debugInfoUpload = GetDebugInfoUploadUiState();
             }
@@ -178,29 +177,23 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.misc"))) {
                 ImGui::Unindent();
             }
 
-            ImGui::Spacing();
+            for (const platform::LicenseText& license : platform::GetPlatformLicenses()) {
+                ImGui::Spacing();
 
-            if (ImGui::CollapsingHeader("minhook-detours")) {
-                ImGui::Indent();
-                ImGui::TextWrapped("https://github.com/m417z/minhook-detours");
-                ImGui::TextWrapped("Copyright (c) 2009-2017, Tsuda Kageyu (MinHook)");
-                ImGui::TextWrapped("Modified by m417z");
-                ImGui::Spacing();
-                ImGui::TextWrapped("BSD 2-Clause License");
-                ImGui::Spacing();
-                ImGui::TextWrapped("Redistribution and use in source and binary forms, with or without modification, "
-                                   "are permitted provided that the following conditions are met:");
-                ImGui::Spacing();
-                ImGui::BulletText("Redistributions of source code must retain the above copyright notice.");
-                ImGui::BulletText("Redistributions in binary form must reproduce the above copyright notice.");
-                ImGui::Spacing();
-                ImGui::TextWrapped("THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS \"AS IS\" "
-                                   "AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE "
-                                   "IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE "
-                                   "ARE DISCLAIMED.");
-                ImGui::Unindent();
+                if (ImGui::CollapsingHeader(license.name)) {
+                    ImGui::Indent();
+                    for (const char* const paragraph : license.paragraphs) {
+                        if (*paragraph == '\0') {
+                            ImGui::Spacing();
+                        } else if (std::string_view(paragraph).starts_with("* ")) {
+                            ImGui::BulletText("%s", paragraph + 2);
+                        } else {
+                            ImGui::TextWrapped("%s", paragraph);
+                        }
+                    }
+                    ImGui::Unindent();
+                }
             }
-
         }
         ImGui::EndChild();
 

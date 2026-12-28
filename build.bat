@@ -189,7 +189,11 @@ if "%RUN_TESTS%"=="1" (
         toolscreen_mirror_content_scan_tests ^
         toolscreen_startup_lifecycle_tests ^
         toolscreen_expression_parser_tests ^
-        toolscreen_base64_tests
+        toolscreen_base64_tests ^
+        toolscreen_cursor_decoder_tests ^
+        toolscreen_glsl_legacy_tests ^
+        toolscreen_input_tests ^
+        toolscreen_macos_input_tests
     if errorlevel 1 (
         set "FAILURE_STEP=Build CTest runners"
         set "FAILURE_CODE=28"

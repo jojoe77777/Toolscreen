@@ -8,11 +8,13 @@
 #include <mutex>
 #include <string>
 #include <vector>
-#include <windows.h>
+
+#include "platform/cursor_images.h"
+#include "platform/platform_types.h"
 
 namespace CursorTextures {
 struct CursorData {
-    HCURSOR hCursor = nullptr;    // Windows cursor handle
+    platform::CursorHandle hCursor = nullptr;
     int size = 0;
     std::wstring filePath;
     GLuint texture = 0;
@@ -27,7 +29,8 @@ struct CursorData {
     int contentBottom = 0;
     bool hasInvertedPixels = false;
     bool ownsHandle = true;
-    UINT loadType = IMAGE_CURSOR;
+    bool isIcon = false;
+    float drawScale = 1.0f; // For drawing the cursor into a captured frame
     // Backend-neutral decoded pixels. OpenGL keeps using texture/invertMaskTexture;
     // Vulkan uploads these snapshots through its existing per-frame texture ring.
     std::vector<unsigned char> rgbaPixels;
@@ -41,22 +44,24 @@ extern std::mutex g_cursorListMutex;
 
 void LoadCursorTextures();
 
-const CursorData* LoadOrFindCursor(const std::wstring& path, UINT loadType, int size);
+const CursorData* LoadOrFindCursor(const std::wstring& path, bool isIcon, int size);
 
 const CursorData* FindCursor(const std::wstring& path, int size);
 
-const CursorData* FindCursorByHandle(HCURSOR hCursor);
+const CursorData* FindCursorByHandle(platform::CursorHandle hCursor);
 
-const CursorData* LoadOrFindCursorFromHandle(HCURSOR hCursor);
-bool CopyCursorDataFromHandle(HCURSOR hCursor, CursorData& outData);
+const CursorData* LoadOrFindCursorFromHandle(platform::CursorHandle hCursor);
+bool CopyCursorDataFromHandle(platform::CursorHandle hCursor, CursorData& outData);
 
-const CursorData* LoadOrFindSystemCursor(LPCWSTR systemCursorId);
+const CursorData* LoadOrFindArrowCursor();
 
 void Cleanup();
 
 const CursorData* GetSelectedCursor(const std::string& gameState, int size = 64);
 
-bool GetCursorPathByName(const std::string& cursorName, std::wstring& outPath, UINT& outLoadType);
+bool GetCursorPathByName(const std::string& cursorName, std::wstring& outPath, bool& outIsIcon);
+// Shows the cursor on the screen until the next one is set, for the settings.
+void PreviewCursor(const std::string& cursorName, int size);
 
 bool IsCursorFileValid(const std::string& cursorName);
 
@@ -66,8 +71,8 @@ void RefreshCursorDefinitions();
 std::vector<std::string> GetAvailableCursorNames();
 }
 
-void RenderFakeCursor(HWND hwnd, int windowWidth, int windowHeight);
-void RenderFakeCursorToCurrentTarget(HWND hwnd,
+void RenderFakeCursor(platform::WindowHandle window, int windowWidth, int windowHeight);
+void RenderFakeCursorToCurrentTarget(platform::WindowHandle window,
                                      int fullWidth,
                                      int fullHeight,
                                      int targetX,

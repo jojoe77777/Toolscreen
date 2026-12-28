@@ -11,10 +11,15 @@ body:
     id: os
     attributes:
       label: OS
-      description: What version of Windows are you running?
+      description: Which system are you running? The macOS version is experimental.
       options:
         - Windows 11
         - Windows 10
+        - macOS 27
+        - macOS 26
+        - macOS 15
+        - macOS 14
+        - macOS 13.4 or newer 13.x
     validations:
       required: true
 
@@ -55,7 +60,8 @@ body:
     id: gpu
     attributes:
       label: GPU
-      placeholder: "e.g. NVIDIA RTX 3060, AMD RX 6700 XT, Intel UHD 770"
+      description: On a Mac, the chip (Apple menu > About This Mac).
+      placeholder: "e.g. NVIDIA RTX 3060, AMD RX 6700 XT, Intel UHD 770, Apple M2"
     validations:
       required: true
 
@@ -100,7 +106,8 @@ body:
       description: |
         Any of the following that apply:
         - Other mods installed
-        - `injector.log` contents
+        - `injector.log` contents (Windows)
+        - macOS: `logs/latest.log` from Toolscreen's folder, `~/.config/toolscreen`
         - Screenshot or video link
         - Your config.toml (Advanced tab > Misc > Open Config Folder, then copy the value of config.toml)
       render: text

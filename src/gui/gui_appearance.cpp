@@ -1,6 +1,7 @@
 #include "gui.h"
 
 #include "config/config_toml.h"
+#include "platform/paths.h"
 
 #include <atomic>
 #include <filesystem>
@@ -463,7 +464,7 @@ void SaveTheme() {
         return;
     }
 
-    std::wstring themePath = g_toolscreenPath + L"\\theme.toml";
+    std::wstring themePath = platform::JoinPath(g_toolscreenPath, L"theme.toml");
     try {
         toml::table tbl;
         tbl.insert_or_assign("theme", g_config.appearance.theme);
@@ -503,7 +504,7 @@ void LoadTheme() {
         return;
     }
 
-    std::wstring themePath = g_toolscreenPath + L"\\theme.toml";
+    std::wstring themePath = platform::JoinPath(g_toolscreenPath, L"theme.toml");
     try {
         toml::table tbl;
         std::string loadError;

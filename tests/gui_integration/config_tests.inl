@@ -3029,6 +3029,7 @@ void RunConfigDefaultsHaveNoOldBehaviorTest(TestRunMode runMode = TestRunMode::A
     Config config;
     Expect(LoadEmbeddedDefaultConfig(config), "The embedded default config should load.");
     ExpectSettingsWithOldBehavior(config, {}, "default.toml");
+    Expect(config.fontPath == "c:\\Windows\\Fonts\\Arial.ttf", "The default font comes from the system, not from default.toml.");
 
     // What the settings recreate or add.
     Config added;
@@ -3070,7 +3071,7 @@ keys = [70]
 void RunConfigLoadRepairsBundledFontTest(TestRunMode runMode = TestRunMode::Automated) {
     (void)runMode;
     const std::filesystem::path root = PrepareCaseDirectory("config_load_repairs_bundled_font");
-    const auto extract = [&]() { ExtractBundledFontAssets(root, &ResetGlobalTestState); };
+    const auto extract = [&]() { ExtractBundledFontAssets(root); };
     extract();
     const std::filesystem::path path = root / "fonts" / "OpenSans-Regular.ttf";
     const std::string font = ReadTextFileUtf8(path);

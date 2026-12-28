@@ -1,10 +1,10 @@
 #pragma once
 
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
 #include "gui/gui.h"
 #include "common/utils.h"
+#include "platform/input_event.h"
+#include "platform/platform_types.h"
+#include "platform/window_capture.h"
 #include <atomic>
 #include <cstdint>
 #include <chrono>
@@ -14,7 +14,6 @@
 #include <string>
 #include <thread>
 #include <vector>
-#include <windows.h>
 
 struct WindowOverlayConfig;
 struct Color;
@@ -58,7 +57,7 @@ struct WindowOverlayRenderData {
 };
 
 // What is known about the window of an overlay. Unknown until the first capture attempt.
-enum class WindowOverlayStatus { Unknown, Searching, Capturing, NotShown, NotResponding, TooLarge, Failed };
+enum class WindowOverlayStatus { Unknown, Searching, Capturing, NotShown, NotResponding, TooLarge, PermissionDenied, Failed };
 
 struct WindowOverlayPixelFrame {
     std::shared_ptr<const std::vector<unsigned char>> pixels;
@@ -72,15 +71,10 @@ struct WindowOverlayCacheEntry {
     std::string windowClass;
     std::string executableName;
     std::string windowMatchPriority = "title";
-    std::atomic<HWND> targetWindow{ NULL };
+    std::atomic<platform::ForeignWindowId> targetWindow{ platform::kNoForeignWindow };
     std::atomic<WindowOverlayStatus> captureStatus{ WindowOverlayStatus::Unknown }; // Result of the last capture attempt
 
-    // Cached bitmap data (capture thread only)
-    HBITMAP hBitmap = NULL;
-    HDC hdcMem = NULL;
-    unsigned char* pixelData = nullptr;
-    int width = 0;
-    int height = 0;
+    std::unique_ptr<platform::WindowCapturer> capturer; // capture thread only
 
     // Triple-buffered render data for lock-free rendering
     // Capture thread writes to writeBuffer, then swaps with readyBuffer
@@ -128,7 +122,6 @@ struct WindowOverlayCacheEntry {
 
     std::chrono::steady_clock::time_point lastCaptureTime;
     std::chrono::steady_clock::time_point notRespondingUntil; // No captures before this, because the target did not answer
-    std::chrono::steady_clock::time_point nextResponseCheck;  // Later than now if the target answers, but slowly
     int tooLargeWidth = 0;                                    // Last client size over the capture limit, so it is logged once
     int tooLargeHeight = 0;
     std::chrono::steady_clock::time_point lastRenderTime;
@@ -149,7 +142,6 @@ struct WindowOverlayCacheEntry {
         readyBuffer = std::make_unique<WindowOverlayRenderData>();
         backBuffer = std::make_unique<WindowOverlayRenderData>();
     }
-    ~WindowOverlayCacheEntry();
 
     // Delete copy and move constructors since std::mutex is not movable/copyable
     WindowOverlayCacheEntry(const WindowOverlayCacheEntry&) = delete;
@@ -177,8 +169,6 @@ bool CaptureWindowContent(WindowOverlayCacheEntry& entry, const WindowOverlayCon
 // For the settings. Does not wait: returns false without touching outStatus while another thread holds the cache.
 bool TryGetWindowOverlayStatus(const WindowOverlayConfig& config, WindowOverlayStatus& outStatus);
 bool IsWindowCaptureTooLarge(int width, int height);
-// False if the window's program is hung. PrintWindow would then block until it answers again.
-bool IsWindowResponding(HWND hwnd);
 // The time to store as the last capture. It stays on a fixed schedule, so one late capture does not delay the rest.
 std::chrono::steady_clock::time_point GetScheduledWindowCaptureTime(std::chrono::steady_clock::time_point lastCapture,
                                                                     std::chrono::steady_clock::time_point now,
@@ -188,20 +178,16 @@ std::chrono::steady_clock::duration GetWindowCapturePause(std::chrono::steady_cl
                                                           std::chrono::steady_clock::time_point nextCapture);
 void RenderWindowOverlaysGL(const std::vector<std::string>& windowOverlayIds, int screenWidth, int screenHeight,
                             float opacityMultiplier = 1.0f, bool excludeOnlyOnMyScreen = false);
-HWND FindWindowByTitleAndClass(const std::string& title, const std::string& className);
 // Compares window text saved in the config (possibly by a version that saved ANSI bytes) with a window's current text.
 bool MatchesSavedWindowText(const std::string& savedText, const std::string& currentText);
 const WindowOverlayConfig* FindWindowOverlayConfig(const std::string& overlayId);
 const WindowOverlayConfig* FindWindowOverlayConfigIn(const std::string& overlayId, const Config& config);
 
-// Window enumeration callback for finding target windows
-BOOL CALLBACK EnumWindowsCallback(HWND hwnd, LPARAM lParam);
-
 struct WindowInfo {
     std::string title;
     std::string className;
     std::string executableName;
-    HWND hwnd = nullptr;
+    platform::ForeignWindowId id = platform::kNoForeignWindow;
 
     std::string GetDisplayName() const {
         std::string display;
@@ -232,12 +218,12 @@ extern std::mutex g_focusedWindowOverlayMutex;
 // The size of an overlay's window after cropping, or 100 x 100 before its first frame. The caller must hold g_windowOverlayCacheMutex.
 void GetCroppedWindowOverlaySize(const WindowOverlayConfig& config, int& croppedW, int& croppedH);
 // Where the active renderer draws an overlay whose cropped source is croppedW x croppedH.
-RECT GetWindowOverlayScreenRect(const WindowOverlayConfig& config, const ModeConfig& mode, const ModeViewportInfo& viewport, int croppedW,
-                                int croppedH, int screenWidth, int screenHeight);
+ScreenRect GetWindowOverlayScreenRect(const WindowOverlayConfig& config, const ModeConfig& mode, const ModeViewportInfo& viewport, int croppedW,
+                                      int croppedH, int screenWidth, int screenHeight);
 
 std::string GetWindowOverlayAtPoint(int x, int y, int screenWidth, int screenHeight);
 
-HWND GetWindowOverlayHWND(const std::string& overlayName);
+platform::ForeignWindowId GetWindowOverlayTarget(const std::string& overlayName);
 
 bool TranslateToWindowOverlayCoords(const std::string& overlayName, int screenX, int screenY, int screenWidth, int screenHeight, int& outX,
                                     int& outY);
@@ -250,9 +236,9 @@ bool IsWindowOverlayFocused();
 
 std::string GetFocusedWindowOverlayName();
 
-bool ForwardMouseToWindowOverlay(UINT uMsg, int screenX, int screenY, WPARAM wParam, int screenWidth, int screenHeight);
+bool ForwardMouseToWindowOverlay(const InputEvent& event, int screenX, int screenY, int screenWidth, int screenHeight);
 
-bool ForwardKeyboardToWindowOverlay(UINT uMsg, WPARAM wParam, LPARAM lParam);
+bool ForwardKeyboardToWindowOverlay(const InputEvent& event);
 
 extern std::map<std::string, std::shared_ptr<WindowOverlayCacheEntry>> g_windowOverlayCache;
 extern std::mutex g_windowOverlayCacheMutex;

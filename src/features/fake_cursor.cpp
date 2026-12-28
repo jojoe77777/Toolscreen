@@ -2,15 +2,23 @@
 #include "gui/gui.h"
 #include "common/utils.h"
 #include "common/gl_overlay.h"
+#include "platform/cursor.h"
+#include "platform/cursor_images.h"
+#include "platform/file_system.h"
+#include "platform/game_window.h"
+#include "platform/gl_platform.h"
 #include "render/render_backend.h"
+#include <algorithm>
+#include <cctype>
+#include <cwctype>
 #include <deque>
 #include <filesystem>
 #include <optional>
 #include <set>
 #include <shared_mutex>
 #include <string>
+#include <utility>
 #include <vector>
-#include <windows.h>
 
 void Log(const std::string& msg);
 
@@ -21,15 +29,6 @@ static std::wstring ResolveCwdPath(const std::wstring& relPath) {
 }
 
 namespace CursorTextures {
-
-static void DestroyCursorOrIcon(HCURSOR handle, UINT loadType) {
-    if (!handle) return;
-    if (loadType == IMAGE_ICON) {
-        DestroyIcon(reinterpret_cast<HICON>(handle));
-    } else {
-        DestroyCursor(handle);
-    }
-}
 
 namespace {
 // Saves and restores the pixel-store state we override on the game's GL context.
@@ -72,20 +71,7 @@ struct CursorTextureBindingGuard {
 };
 } // namespace
 
-struct CursorDef {
-    std::string name;
-    std::wstring path;
-    UINT loadType;
-};
-
-static const std::vector<CursorDef> SYSTEM_CURSORS = { { "Arrow", L"C:/Windows/Cursors/aero_arrow.cur", IMAGE_CURSOR },
-                                                       { "Cross (Inverted, small)", L"C:/Windows/Cursors/cross_i.cur", IMAGE_CURSOR },
-                                                       { "Cross (Inverted, medium)", L"C:/Windows/Cursors/cross_im.cur", IMAGE_CURSOR },
-                                                       { "Cross (Inverted, large)", L"C:/Windows/Cursors/cross_il.cur", IMAGE_CURSOR },
-                                                       { "Cross (Inverted, no outline)", L"C:/Windows/Cursors/cross_l.cur", IMAGE_CURSOR },
-                                                       { "Cross (Small)", L"C:/Windows/Cursors/cross_r.cur", IMAGE_CURSOR },
-                                                       { "Cross (Medium)", L"C:/Windows/Cursors/cross_rm.cur", IMAGE_CURSOR },
-                                                       { "Cross (Large)", L"C:/Windows/Cursors/cross_rl.cur", IMAGE_CURSOR } };
+using CursorDef = platform::BuiltInCursor;
 
 static std::vector<CursorDef> AVAILABLE_CURSORS;
 static bool g_cursorDefsInitialized = false;
@@ -94,19 +80,20 @@ static std::mutex g_cursorDefsMutex;
 static void ScanCursorDefinitionsLocked() {
     LogCategory("cursor_textures", "[CursorTextures] ScanCursorDefinitionsLocked starting...");
 
-    AVAILABLE_CURSORS = SYSTEM_CURSORS;
-    LogCategory("cursor_textures", "[CursorTextures] Loaded " + std::to_string(SYSTEM_CURSORS.size()) + " system cursor definitions");
+    const std::vector<CursorDef>& systemCursors = platform::GetBuiltInCursors();
+    AVAILABLE_CURSORS = systemCursors;
+    LogCategory("cursor_textures", "[CursorTextures] Loaded " + std::to_string(systemCursors.size()) + " system cursor definitions");
 
     int validSystemCursors = 0;
-    for (const auto& cursor : SYSTEM_CURSORS) {
-        if (std::filesystem::exists(cursor.path)) {
+    for (const auto& cursor : systemCursors) {
+        if (platform::CursorSourceExists(cursor.source)) {
             validSystemCursors++;
         } else {
-            LogCategory("cursor_textures", "[CursorTextures] WARNING: System cursor not found: " + WideToUtf8(cursor.path));
+            LogCategory("cursor_textures", "[CursorTextures] WARNING: System cursor not found: " + WideToUtf8(cursor.source));
         }
     }
     LogCategory("cursor_textures", "[CursorTextures] Verified " + std::to_string(validSystemCursors) + "/" +
-                                       std::to_string(SYSTEM_CURSORS.size()) + " system cursors exist on disk");
+                                       std::to_string(systemCursors.size()) + " system cursors exist on disk");
 
     try {
         std::wstring toolscreenPath = GetToolscreenPath();
@@ -137,9 +124,9 @@ static void ScanCursorDefinitionsLocked() {
                         std::string filename = WideToUtf8(entry.path().stem().wstring());
                         std::wstring filepath = entry.path().wstring();
 
-                        UINT loadType = (ext == L".ico") ? IMAGE_ICON : IMAGE_CURSOR;
+                        bool isIcon = ext == L".ico";
 
-                        AVAILABLE_CURSORS.push_back({ filename, filepath, loadType });
+                        AVAILABLE_CURSORS.push_back({ filename, filepath, isIcon });
                         LogCategory("cursor_textures",
                                     "[CursorTextures] Found custom cursor: " + filename + " (" + WideToUtf8(ext) + ")");
                         customCursorsFound++;
@@ -153,7 +140,7 @@ static void ScanCursorDefinitionsLocked() {
         }
     } catch (const std::filesystem::filesystem_error& e) {
         LogCategory("cursor_textures", "[CursorTextures] ERROR: Filesystem error scanning cursors folder: " +
-                                           std::to_string(e.code().value()) + " - " + WindowsErrorText(e.code().value()));
+                                           std::to_string(e.code().value()) + " - " + platform::GetSystemErrorText(e.code().value()));
     } catch (const std::exception& e) {
         LogCategory("cursor_textures", "[CursorTextures] ERROR: Exception scanning cursors folder: " + std::string(e.what()));
     } catch (...) { LogCategory("cursor_textures", "[CursorTextures] ERROR: Unknown exception scanning cursors folder"); }
@@ -188,7 +175,7 @@ void RefreshCursorDefinitions() {
 std::deque<CursorData> g_cursorList;
 std::mutex g_cursorListMutex;
 
-// (path, size) pairs whose load failed. GetSelectedCursor runs on every WM_SETCURSOR,
+// (path, size) pairs whose load failed. GetSelectedCursor runs on every cursor update,
 // so without this a broken cursor file is re-read from disk on every mouse move.
 // Guarded by g_cursorListMutex and cleared by RefreshCursorDefinitions.
 static std::set<std::pair<std::wstring, int>> s_failedCursorLoads;
@@ -203,7 +190,7 @@ static void ClearFailedCursorLoads() {
 // A load attempted before the OpenGL context is current fails only because glGenTextures
 // returns 0; remembering that failure would disable the cursor for the whole session.
 static bool CanLoadCursorTextures() {
-    return GetRenderBackend() == RenderBackend::Vulkan || wglGetCurrentContext() != nullptr;
+    return GetRenderBackend() == RenderBackend::Vulkan || platform::gl::HasCurrentContext();
 }
 
 static void ComputeCursorContentBounds(CursorData& outData, const std::vector<unsigned char>& pixels,
@@ -252,29 +239,20 @@ static std::vector<unsigned char> ConvertBgraToRgba(
     return rgba;
 }
 
-static std::wstring BuildSystemCursorCacheKey(LPCWSTR systemCursorId) {
-    if (systemCursorId == IDC_ARROW) {
-        return L"<system:idc_arrow>";
-    }
-
-    if (IS_INTRESOURCE(systemCursorId)) {
-        std::wstring key = L"<system:resource:";
-        key += std::to_wstring(reinterpret_cast<ULONG_PTR>(systemCursorId));
-        key += L">";
-        return key;
-    }
-
-    std::wstring key = L"<system:name:";
-    key += systemCursorId;
-    key += L">";
-    return key;
+static void TakeDecodedCursor(const platform::DecodedCursor& decoded, CursorData& outData) {
+    outData.bitmapWidth = decoded.width;
+    outData.bitmapHeight = decoded.height;
+    outData.hotspotX = decoded.hotspotX;
+    outData.hotspotY = decoded.hotspotY;
+    outData.drawScale = decoded.drawScale;
+    outData.hasInvertedPixels = !decoded.invertBgra.empty();
 }
 
 static const std::vector<int> STANDARD_SIZES = {
     16, 20, 24, 28, 32, 40, 48, 56, 64, 72, 80, 96, 112, 128, 144, 160, 192, 224, 256, 288, 320
 };
 
-static bool LoadSingleCursor(const std::wstring& path, UINT loadType, int size, CursorData& outData) {
+static bool LoadSingleCursor(const std::wstring& path, bool isIcon, int size, CursorData& outData) {
     if (path.empty()) {
         LogCategory("cursor_textures", "[CursorTextures] ERROR: LoadSingleCursor called with empty path");
         return false;
@@ -294,165 +272,31 @@ static bool LoadSingleCursor(const std::wstring& path, UINT loadType, int size, 
 
     std::string pathStr = WideToUtf8(resolvedPath);
     LogCategory("cursor_textures", "[CursorTextures] Loading cursor: " + pathStr + " at size " + std::to_string(size) +
-                                       " (type: " + (loadType == IMAGE_ICON ? "ICON" : "CURSOR") + ")");
+                                       " (type: " + (isIcon ? "ICON" : "CURSOR") + ")");
 
-    if (!std::filesystem::exists(resolvedPath)) {
+    if (!platform::CursorSourceExists(resolvedPath)) {
         LogCategory("cursor_textures", "[CursorTextures] ERROR: Cursor file does not exist: " + pathStr);
         return false;
     }
 
     outData.filePath = path;
     outData.size = size;
-    outData.loadType = loadType;
+    outData.isIcon = isIcon;
     outData.ownsHandle = true;
 
-    HCURSOR hCursor = (HCURSOR)LoadImageW(NULL, resolvedPath.c_str(), loadType, size, size, LR_LOADFROMFILE | LR_DEFAULTSIZE);
-    if (!hCursor) {
-        DWORD err = GetLastError();
-        std::string errMsg;
-        switch (err) {
-        case ERROR_FILE_NOT_FOUND:
-            errMsg = "File not found";
-            break;
-        case ERROR_PATH_NOT_FOUND:
-            errMsg = "Path not found";
-            break;
-        case ERROR_ACCESS_DENIED:
-            errMsg = "Access denied";
-            break;
-        case ERROR_INVALID_PARAMETER:
-            errMsg = "Invalid parameter";
-            break;
-        case ERROR_NOT_ENOUGH_MEMORY:
-            errMsg = "Not enough memory";
-            break;
-        case ERROR_RESOURCE_TYPE_NOT_FOUND:
-            errMsg = "Resource type not found (invalid cursor/icon format?)";
-            break;
-        default:
-            errMsg = "Unknown error";
-            break;
-        }
-        LogCategory("cursor_textures",
-                    "[CursorTextures] ERROR: LoadImageW failed for '" + pathStr + "' - Error " + std::to_string(err) + ": " + errMsg);
+    platform::DecodedCursor decoded;
+    std::string error;
+    if (!platform::LoadCursorImage(resolvedPath, isIcon, size, decoded, error)) {
+        LogCategory("cursor_textures", "[CursorTextures] ERROR: " + error);
         return false;
     }
 
-    // (Without this, Windows may pick the nearest embedded variant.)
-    if (size > 0) {
-        HANDLE scaled = CopyImage(reinterpret_cast<HANDLE>(hCursor), loadType, size, size, 0);
-        if (scaled) {
-            HCURSOR hScaled = reinterpret_cast<HCURSOR>(scaled);
-            if (hScaled != hCursor) {
-                DestroyCursorOrIcon(hCursor, loadType);
-                hCursor = hScaled;
-            }
-        } else {
-            LogCategory("cursor_textures", "[CursorTextures] WARNING: CopyImage failed to force size to " + std::to_string(size) +
-                                               "px for " + pathStr + " (err=" + std::to_string(GetLastError()) + ")");
-        }
-    }
-
-    outData.hCursor = hCursor;
-
-    ICONINFOEXW iconInfoEx = { 0 };
-    iconInfoEx.cbSize = sizeof(ICONINFOEXW);
-    bool hasIconInfoEx = GetIconInfoExW(hCursor, &iconInfoEx);
-
-    if (!hasIconInfoEx) {
-        DWORD err = GetLastError();
-        LogCategory("cursor_textures", "[CursorTextures] ERROR: GetIconInfoExW failed with error " + std::to_string(err));
-        DestroyCursorOrIcon(hCursor, loadType);
-        outData.hCursor = nullptr;
-        return false;
-    }
-
-    BITMAP bmp;
-    bool isMonochrome = (iconInfoEx.hbmColor == NULL);
-    LogCategory("cursor_textures", "[CursorTextures] Cursor type: " + std::string(isMonochrome ? "monochrome" : "color"));
-
-    if (isMonochrome) {
-        if (!iconInfoEx.hbmMask) {
-            LogCategory("cursor_textures", "[CursorTextures] ERROR: Monochrome cursor has no mask bitmap");
-            DestroyCursorOrIcon(hCursor, loadType);
-            outData.hCursor = nullptr;
-            return false;
-        }
-        if (!GetObject(iconInfoEx.hbmMask, sizeof(BITMAP), &bmp)) {
-            DWORD err = GetLastError();
-            LogCategory("cursor_textures", "[CursorTextures] ERROR: GetObject for mask bitmap failed with error " + std::to_string(err));
-            DeleteObject(iconInfoEx.hbmMask);
-            DestroyCursorOrIcon(hCursor, loadType);
-            outData.hCursor = nullptr;
-            return false;
-        }
-    } else {
-        if (!GetObject(iconInfoEx.hbmColor, sizeof(BITMAP), &bmp)) {
-            DWORD err = GetLastError();
-            LogCategory("cursor_textures", "[CursorTextures] ERROR: GetObject for color bitmap failed with error " + std::to_string(err));
-            if (iconInfoEx.hbmMask) DeleteObject(iconInfoEx.hbmMask);
-            if (iconInfoEx.hbmColor) DeleteObject(iconInfoEx.hbmColor);
-            DestroyCursorOrIcon(hCursor, loadType);
-            outData.hCursor = nullptr;
-            return false;
-        }
-    }
-
-    int width = bmp.bmWidth;
-    int height = isMonochrome ? bmp.bmHeight / 2 : bmp.bmHeight;
-
-    if (width <= 0 || height <= 0 || width > 1024 || height > 1024) {
-        LogCategory("cursor_textures",
-                    "[CursorTextures] ERROR: Invalid bitmap dimensions: " + std::to_string(width) + "x" + std::to_string(height));
-        if (iconInfoEx.hbmMask) DeleteObject(iconInfoEx.hbmMask);
-        if (iconInfoEx.hbmColor) DeleteObject(iconInfoEx.hbmColor);
-        DestroyCursorOrIcon(hCursor, loadType);
-        outData.hCursor = nullptr;
-        return false;
-    }
-
-    LogCategory("cursor_textures", "[CursorTextures] Bitmap size: " + std::to_string(width) + "x" + std::to_string(height) +
-                                       ", hotspot: (" + std::to_string(iconInfoEx.xHotspot) + ", " + std::to_string(iconInfoEx.yHotspot) +
-                                       ")");
-
-    outData.bitmapWidth = width;
-    outData.bitmapHeight = height;
-    outData.hotspotX = iconInfoEx.xHotspot;
-    outData.hotspotY = iconInfoEx.yHotspot;
-
-    HDC hdcScreen = GetDC(NULL);
-    if (!hdcScreen) {
-        DWORD err = GetLastError();
-        LogCategory("cursor_textures", "[CursorTextures] ERROR: GetDC(NULL) failed with error " + std::to_string(err));
-        if (iconInfoEx.hbmMask) DeleteObject(iconInfoEx.hbmMask);
-        if (iconInfoEx.hbmColor) DeleteObject(iconInfoEx.hbmColor);
-        DestroyCursorOrIcon(hCursor, loadType);
-        outData.hCursor = nullptr;
-        return false;
-    }
-
-    HDC hdcMem = CreateCompatibleDC(hdcScreen);
-    if (!hdcMem) {
-        DWORD err = GetLastError();
-        LogCategory("cursor_textures", "[CursorTextures] ERROR: CreateCompatibleDC failed with error " + std::to_string(err));
-        ReleaseDC(NULL, hdcScreen);
-        if (iconInfoEx.hbmMask) DeleteObject(iconInfoEx.hbmMask);
-        if (iconInfoEx.hbmColor) DeleteObject(iconInfoEx.hbmColor);
-        DestroyCursorOrIcon(hCursor, loadType);
-        outData.hCursor = nullptr;
-        return false;
-    }
-
-    std::vector<unsigned char> pixels(width * height * 4);
-    std::vector<unsigned char> invertPixels;
-
-    BITMAPINFO bmi = { 0 };
-    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-    bmi.bmiHeader.biWidth = width;
-    bmi.bmiHeader.biHeight = -height;
-    bmi.bmiHeader.biPlanes = 1;
-    bmi.bmiHeader.biBitCount = 32;
-    bmi.bmiHeader.biCompression = BI_RGB;
+    const std::vector<unsigned char>& pixels = decoded.bgra;
+    const std::vector<unsigned char>& invertPixels = decoded.invertBgra;
+    const int width = decoded.width;
+    const int height = decoded.height;
+    TakeDecodedCursor(decoded, outData);
+    outData.hCursor = decoded.handle;
 
     const bool createOpenGLTexture =
         GetRenderBackend() != RenderBackend::Vulkan;
@@ -468,137 +312,35 @@ static bool LoadSingleCursor(const std::wstring& path, UINT loadType, int size, 
         glPixelStorei(GL_PACK_ALIGNMENT, 1);
     }
 
-    if (isMonochrome) {
-        HBITMAP hbmOld = (HBITMAP)SelectObject(hdcMem, iconInfoEx.hbmMask);
+    if (outData.hasInvertedPixels && createOpenGLTexture) {
+        while (glGetError() != GL_NO_ERROR) {}
 
-        std::vector<unsigned char> maskData(width * bmp.bmHeight * 4);
-        BITMAPINFO maskBmi = bmi;
-        maskBmi.bmiHeader.biHeight = -bmp.bmHeight;
-        GetDIBits(hdcMem, iconInfoEx.hbmMask, 0, bmp.bmHeight, maskData.data(), &maskBmi, DIB_RGB_COLORS);
+        glGenTextures(1, &outData.invertMaskTexture);
+        if (outData.invertMaskTexture == 0) {
+            LogCategory("cursor_textures", "[CursorTextures] WARNING: Failed to create invert mask texture - glGenTextures returned 0");
+            outData.hasInvertedPixels = false;
+        } else {
+            BindTextureDirect(GL_TEXTURE_2D, outData.invertMaskTexture);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_SRGB8_ALPHA8, width, height, 0, GL_BGRA_EXT, GL_UNSIGNED_BYTE, invertPixels.data());
 
-        invertPixels.assign(width * height * 4, 0);
-        bool hasInverted = false;
-
-        // Windows cursor mask logic:
-        for (int y = 0; y < height; ++y) {
-            for (int x = 0; x < width; ++x) {
-                int idx = (y * width + x) * 4;
-                int andIdx = (y * width + x) * 4;
-                int xorIdx = ((y + height) * width + x) * 4;
-
-                unsigned char andValue = maskData[andIdx];
-                unsigned char xorValue = maskData[xorIdx];
-
-                // Windows monochrome cursor mask logic (complete specification):
-
-                bool andBit = (andValue > 128);
-                bool xorBit = (xorValue > 128);
-
-                if (andBit && !xorBit) {
-                    pixels[idx + 0] = 0;
-                    pixels[idx + 1] = 0;
-                    pixels[idx + 2] = 0;
-                    pixels[idx + 3] = 0;
-                } else if (!andBit && !xorBit) {
-                    pixels[idx + 0] = 0;
-                    pixels[idx + 1] = 0;
-                    pixels[idx + 2] = 0;
-                    pixels[idx + 3] = 255;
-                } else if (andBit && xorBit) {
-                    pixels[idx + 0] = 0;
-                    pixels[idx + 1] = 0;
-                    pixels[idx + 2] = 0;
-                    pixels[idx + 3] = 0;
-
-                    invertPixels[idx + 0] = 255;
-                    invertPixels[idx + 1] = 255;
-                    invertPixels[idx + 2] = 255;
-                    invertPixels[idx + 3] = 255;
-                    hasInverted = true;
-                } else {
-                    pixels[idx + 0] = 255;
-                    pixels[idx + 1] = 255;
-                    pixels[idx + 2] = 255;
-                    pixels[idx + 3] = 255;
-                }
-            }
-        }
-
-        outData.hasInvertedPixels = hasInverted;
-
-        if (hasInverted && createOpenGLTexture) {
-            while (glGetError() != GL_NO_ERROR) {}
-
-            glGenTextures(1, &outData.invertMaskTexture);
-            if (outData.invertMaskTexture == 0) {
-                LogCategory("cursor_textures", "[CursorTextures] WARNING: Failed to create invert mask texture - glGenTextures returned 0");
+            GLenum glErr = glGetError();
+            if (glErr != GL_NO_ERROR) {
+                LogCategory("cursor_textures",
+                            "[CursorTextures] WARNING: OpenGL error creating invert mask texture: " + std::to_string(glErr));
+                glDeleteTextures(1, &outData.invertMaskTexture);
+                outData.invertMaskTexture = 0;
                 outData.hasInvertedPixels = false;
             } else {
-                BindTextureDirect(GL_TEXTURE_2D, outData.invertMaskTexture);
-                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
-                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-                glTexImage2D(GL_TEXTURE_2D, 0, GL_SRGB8_ALPHA8, width, height, 0, GL_BGRA_EXT, GL_UNSIGNED_BYTE, invertPixels.data());
-
-                GLenum glErr = glGetError();
-                if (glErr != GL_NO_ERROR) {
-                    LogCategory("cursor_textures",
-                                "[CursorTextures] WARNING: OpenGL error creating invert mask texture: " + std::to_string(glErr));
-                    glDeleteTextures(1, &outData.invertMaskTexture);
-                    outData.invertMaskTexture = 0;
-                    outData.hasInvertedPixels = false;
-                } else {
-                    LogCategory("cursor_textures",
-                                "[CursorTextures] Created invert mask texture ID " + std::to_string(outData.invertMaskTexture));
-                }
-                BindTextureDirect(GL_TEXTURE_2D, 0);
+                LogCategory("cursor_textures",
+                            "[CursorTextures] Created invert mask texture ID " + std::to_string(outData.invertMaskTexture));
             }
+            BindTextureDirect(GL_TEXTURE_2D, 0);
         }
-
-        SelectObject(hdcMem, hbmOld);
-    } else {
-        HBITMAP hbmOld = (HBITMAP)SelectObject(hdcMem, iconInfoEx.hbmColor);
-        GetDIBits(hdcMem, iconInfoEx.hbmColor, 0, height, pixels.data(), &bmi, DIB_RGB_COLORS);
-
-        bool hasAlpha = false;
-        if (bmp.bmBitsPixel == 32) {
-            for (int i = 0; i < width * height; ++i) {
-                if (pixels[i * 4 + 3] != 0) {
-                    hasAlpha = true;
-                    break;
-                }
-            }
-        }
-
-        if (!hasAlpha && iconInfoEx.hbmMask) {
-            std::vector<unsigned char> maskPixels(width * height * 4);
-            SelectObject(hdcMem, iconInfoEx.hbmMask);
-
-            BITMAPINFO maskBmi = { 0 };
-            maskBmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-            maskBmi.bmiHeader.biWidth = width;
-            maskBmi.bmiHeader.biHeight = -height;
-            maskBmi.bmiHeader.biPlanes = 1;
-            maskBmi.bmiHeader.biBitCount = 32;
-            maskBmi.bmiHeader.biCompression = BI_RGB;
-
-            GetDIBits(hdcMem, iconInfoEx.hbmMask, 0, height, maskPixels.data(), &maskBmi, DIB_RGB_COLORS);
-
-            for (int i = 0; i < width * height; ++i) {
-                unsigned char maskValue = maskPixels[i * 4];
-                pixels[i * 4 + 3] = 255 - maskValue;
-            }
-        } else if (!hasAlpha) {
-            for (int i = 0; i < width * height; ++i) { pixels[i * 4 + 3] = 255; }
-        }
-
-        SelectObject(hdcMem, hbmOld);
     }
-    DeleteDC(hdcMem);
-    ReleaseDC(NULL, hdcScreen);
-    if (iconInfoEx.hbmColor) DeleteObject(iconInfoEx.hbmColor);
-    if (iconInfoEx.hbmMask) DeleteObject(iconInfoEx.hbmMask);
 
     ComputeCursorContentBounds(
         outData, pixels,
@@ -623,7 +365,7 @@ static bool LoadSingleCursor(const std::wstring& path, UINT loadType, int size, 
             glDeleteTextures(1, &outData.invertMaskTexture);
             outData.invertMaskTexture = 0;
         }
-        DestroyCursorOrIcon(outData.hCursor, outData.loadType);
+        platform::DestroyCursorHandle(outData.hCursor, outData.isIcon);
         outData.hCursor = nullptr;
         return false;
     }
@@ -662,7 +404,7 @@ static bool LoadSingleCursor(const std::wstring& path, UINT loadType, int size, 
             glDeleteTextures(1, &outData.invertMaskTexture);
             outData.invertMaskTexture = 0;
         }
-        DestroyCursorOrIcon(outData.hCursor, outData.loadType);
+        platform::DestroyCursorHandle(outData.hCursor, outData.isIcon);
         outData.hCursor = nullptr;
         return false;
     }
@@ -692,14 +434,14 @@ void LoadCursorTextures() {
 
     for (const auto& cursorDef : cursorDefs) {
         CursorData cursorData;
-        if (LoadSingleCursor(cursorDef.path, cursorDef.loadType, defaultSize, cursorData)) {
+        if (LoadSingleCursor(cursorDef.source, cursorDef.isIcon, defaultSize, cursorData)) {
             g_cursorList.push_back(cursorData);
             LogCategory("cursor_textures",
-                        "[CursorTextures] Loaded " + WideToUtf8(cursorDef.path) + " at size " + std::to_string(defaultSize));
+                        "[CursorTextures] Loaded " + WideToUtf8(cursorDef.source) + " at size " + std::to_string(defaultSize));
             totalLoaded++;
         } else {
             LogCategory("cursor_textures",
-                        "[CursorTextures] Failed to load " + WideToUtf8(cursorDef.path) + " at size " + std::to_string(defaultSize));
+                        "[CursorTextures] Failed to load " + WideToUtf8(cursorDef.source) + " at size " + std::to_string(defaultSize));
         }
     }
 
@@ -707,7 +449,7 @@ void LoadCursorTextures() {
 }
 
 // NOTE: Caller must NOT hold g_cursorListMutex when calling this function
-const CursorData* LoadOrFindCursor(const std::wstring& path, UINT loadType, int size) {
+const CursorData* LoadOrFindCursor(const std::wstring& path, bool isIcon, int size) {
     std::string pathStr = WideToUtf8(path);
 
     if (path.empty()) {
@@ -729,7 +471,7 @@ const CursorData* LoadOrFindCursor(const std::wstring& path, UINT loadType, int 
 
     LogCategory("cursor_textures", "[CursorTextures] Loading cursor on-demand: " + pathStr + " at size " + std::to_string(size));
     CursorData newCursorData;
-    if (LoadSingleCursor(path, loadType, size, newCursorData)) {
+    if (LoadSingleCursor(path, isIcon, size, newCursorData)) {
         std::lock_guard<std::mutex> lock(g_cursorListMutex);
         g_cursorList.push_back(newCursorData);
         LogCategory("cursor_textures",
@@ -758,13 +500,13 @@ const CursorData* FindCursor(const std::wstring& path, int size) {
         }
     }
 
-    UINT loadType = IMAGE_CURSOR;
+    bool isIcon = false;
     try {
         std::filesystem::path fsPath(path);
         std::string ext = fsPath.extension().string();
         std::transform(ext.begin(), ext.end(), ext.begin(), ::tolower);
         if (ext == ".ico") {
-            loadType = IMAGE_ICON;
+            isIcon = true;
         } else if (ext != ".cur" && ext != ".ani") {
             LogCategory("cursor_textures", "[CursorTextures] WARNING: Unexpected cursor file extension: " + ext + ", treating as cursor");
         }
@@ -773,10 +515,10 @@ const CursorData* FindCursor(const std::wstring& path, int size) {
                     "[CursorTextures] WARNING: Failed to parse path extension: " + std::string(e.what()) + ", defaulting to IMAGE_CURSOR");
     }
 
-    return LoadOrFindCursor(path, loadType, size);
+    return LoadOrFindCursor(path, isIcon, size);
 }
 
-const CursorData* FindCursorByHandle(HCURSOR hCursor) {
+const CursorData* FindCursorByHandle(platform::CursorHandle hCursor) {
     std::lock_guard<std::mutex> lock(g_cursorListMutex);
 
     for (const auto& cursor : g_cursorList) {
@@ -785,74 +527,12 @@ const CursorData* FindCursorByHandle(HCURSOR hCursor) {
     return nullptr;
 }
 
-// Does NOT take ownership of hCursor - caller keeps it
-static bool CreateTextureFromHandle(HCURSOR hCursor, CursorData& outData) {
-    if (!hCursor) { return false; }
-
-    ICONINFOEXW iconInfoEx = { 0 };
-    iconInfoEx.cbSize = sizeof(ICONINFOEXW);
-    if (!GetIconInfoExW(hCursor, &iconInfoEx)) { return false; }
-
-    BITMAP bmp;
-    bool isMonochrome = (iconInfoEx.hbmColor == NULL);
-
-    if (isMonochrome) {
-        if (!iconInfoEx.hbmMask || !GetObject(iconInfoEx.hbmMask, sizeof(BITMAP), &bmp)) {
-            if (iconInfoEx.hbmMask) DeleteObject(iconInfoEx.hbmMask);
-            return false;
-        }
-    } else {
-        if (!GetObject(iconInfoEx.hbmColor, sizeof(BITMAP), &bmp)) {
-            if (iconInfoEx.hbmMask) DeleteObject(iconInfoEx.hbmMask);
-            if (iconInfoEx.hbmColor) DeleteObject(iconInfoEx.hbmColor);
-            return false;
-        }
-    }
-
-    int width = bmp.bmWidth;
-    int height = isMonochrome ? bmp.bmHeight / 2 : bmp.bmHeight;
-
-    if (width <= 0 || height <= 0 || width > 1024 || height > 1024) {
-        if (iconInfoEx.hbmMask) DeleteObject(iconInfoEx.hbmMask);
-        if (iconInfoEx.hbmColor) DeleteObject(iconInfoEx.hbmColor);
-        return false;
-    }
-
-    outData.hCursor = hCursor;
-    outData.filePath = L"<system>";
-    outData.size = 0;
-    outData.loadType = IMAGE_CURSOR;
-    outData.ownsHandle = false;
-    outData.bitmapWidth = width;
-    outData.bitmapHeight = height;
-    outData.hotspotX = iconInfoEx.xHotspot;
-    outData.hotspotY = iconInfoEx.yHotspot;
-
-    HDC hdcScreen = GetDC(NULL);
-    if (!hdcScreen) {
-        if (iconInfoEx.hbmMask) DeleteObject(iconInfoEx.hbmMask);
-        if (iconInfoEx.hbmColor) DeleteObject(iconInfoEx.hbmColor);
-        return false;
-    }
-
-    HDC hdcMem = CreateCompatibleDC(hdcScreen);
-    if (!hdcMem) {
-        ReleaseDC(NULL, hdcScreen);
-        if (iconInfoEx.hbmMask) DeleteObject(iconInfoEx.hbmMask);
-        if (iconInfoEx.hbmColor) DeleteObject(iconInfoEx.hbmColor);
-        return false;
-    }
-
-    std::vector<unsigned char> pixels(width * height * 4);
-    std::vector<unsigned char> invertPixels;
-
-    BITMAPINFO bmi = { 0 };
-    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-    bmi.bmiHeader.biWidth = width;
-    bmi.bmiHeader.biHeight = -height;
-    bmi.bmiHeader.biPlanes = 1;
-    bmi.bmiHeader.biBitCount = 32;
-    bmi.bmiHeader.biCompression = BI_RGB;
+static bool CreateTextureFromDecodedCursor(const platform::DecodedCursor& decoded, CursorData& outData) {
+    const std::vector<unsigned char>& pixels = decoded.bgra;
+    const std::vector<unsigned char>& invertPixels = decoded.invertBgra;
+    const int width = decoded.width;
+    const int height = decoded.height;
+    TakeDecodedCursor(decoded, outData);
 
     const bool createOpenGLTexture =
         GetRenderBackend() != RenderBackend::Vulkan;
@@ -866,92 +546,19 @@ static bool CreateTextureFromHandle(HCURSOR hCursor, CursorData& outData) {
         glPixelStorei(GL_PACK_ALIGNMENT, 1);
     }
 
-    if (isMonochrome) {
-        HBITMAP hbmOld = (HBITMAP)SelectObject(hdcMem, iconInfoEx.hbmMask);
-        std::vector<unsigned char> maskData(width * bmp.bmHeight * 4);
-        BITMAPINFO maskBmi = bmi;
-        maskBmi.bmiHeader.biHeight = -bmp.bmHeight;
-        GetDIBits(hdcMem, iconInfoEx.hbmMask, 0, bmp.bmHeight, maskData.data(), &maskBmi, DIB_RGB_COLORS);
-
-        invertPixels.assign(width * height * 4, 0);
-        bool hasInverted = false;
-
-        for (int y = 0; y < height; ++y) {
-            for (int x = 0; x < width; ++x) {
-                int idx = (y * width + x) * 4;
-                int andIdx = (y * width + x) * 4;
-                int xorIdx = ((y + height) * width + x) * 4;
-                unsigned char andValue = maskData[andIdx];
-                unsigned char xorValue = maskData[xorIdx];
-                bool andBit = (andValue > 128);
-                bool xorBit = (xorValue > 128);
-
-                if (andBit && !xorBit) {
-                    pixels[idx + 0] = pixels[idx + 1] = pixels[idx + 2] = pixels[idx + 3] = 0;
-                } else if (!andBit && !xorBit) {
-                    pixels[idx + 0] = pixels[idx + 1] = pixels[idx + 2] = 0;
-                    pixels[idx + 3] = 255;
-                } else if (andBit && xorBit) {
-                    pixels[idx + 0] = pixels[idx + 1] = pixels[idx + 2] = pixels[idx + 3] = 0;
-                    invertPixels[idx + 0] = invertPixels[idx + 1] = invertPixels[idx + 2] = invertPixels[idx + 3] = 255;
-                    hasInverted = true;
-                } else {
-                    pixels[idx + 0] = pixels[idx + 1] = pixels[idx + 2] = pixels[idx + 3] = 255;
-                }
-            }
+    if (outData.hasInvertedPixels && createOpenGLTexture) {
+        while (glGetError() != GL_NO_ERROR) {}
+        glGenTextures(1, &outData.invertMaskTexture);
+        if (outData.invertMaskTexture != 0) {
+            BindTextureDirect(GL_TEXTURE_2D, outData.invertMaskTexture);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_SRGB8_ALPHA8, width, height, 0, GL_BGRA_EXT, GL_UNSIGNED_BYTE, invertPixels.data());
+            BindTextureDirect(GL_TEXTURE_2D, 0);
         }
-
-        outData.hasInvertedPixels = hasInverted;
-        if (hasInverted && createOpenGLTexture) {
-            while (glGetError() != GL_NO_ERROR) {}
-            glGenTextures(1, &outData.invertMaskTexture);
-            if (outData.invertMaskTexture != 0) {
-                BindTextureDirect(GL_TEXTURE_2D, outData.invertMaskTexture);
-                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
-                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-                glTexImage2D(GL_TEXTURE_2D, 0, GL_SRGB8_ALPHA8, width, height, 0, GL_BGRA_EXT, GL_UNSIGNED_BYTE, invertPixels.data());
-                BindTextureDirect(GL_TEXTURE_2D, 0);
-            }
-        }
-        SelectObject(hdcMem, hbmOld);
-    } else {
-        HBITMAP hbmOld = (HBITMAP)SelectObject(hdcMem, iconInfoEx.hbmColor);
-        GetDIBits(hdcMem, iconInfoEx.hbmColor, 0, height, pixels.data(), &bmi, DIB_RGB_COLORS);
-
-        bool hasAlpha = false;
-        if (bmp.bmBitsPixel == 32) {
-            for (int i = 0; i < width * height; ++i) {
-                if (pixels[i * 4 + 3] != 0) {
-                    hasAlpha = true;
-                    break;
-                }
-            }
-        }
-
-        if (!hasAlpha && iconInfoEx.hbmMask) {
-            std::vector<unsigned char> maskPixels(width * height * 4);
-            SelectObject(hdcMem, iconInfoEx.hbmMask);
-            BITMAPINFO maskBmi = { 0 };
-            maskBmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-            maskBmi.bmiHeader.biWidth = width;
-            maskBmi.bmiHeader.biHeight = -height;
-            maskBmi.bmiHeader.biPlanes = 1;
-            maskBmi.bmiHeader.biBitCount = 32;
-            maskBmi.bmiHeader.biCompression = BI_RGB;
-            GetDIBits(hdcMem, iconInfoEx.hbmMask, 0, height, maskPixels.data(), &maskBmi, DIB_RGB_COLORS);
-            for (int i = 0; i < width * height; ++i) { pixels[i * 4 + 3] = 255 - maskPixels[i * 4]; }
-        } else if (!hasAlpha) {
-            for (int i = 0; i < width * height; ++i) { pixels[i * 4 + 3] = 255; }
-        }
-        SelectObject(hdcMem, hbmOld);
     }
-
-    DeleteDC(hdcMem);
-    ReleaseDC(NULL, hdcScreen);
-    if (iconInfoEx.hbmColor) DeleteObject(iconInfoEx.hbmColor);
-    if (iconInfoEx.hbmMask) DeleteObject(iconInfoEx.hbmMask);
 
     ComputeCursorContentBounds(outData, pixels, outData.hasInvertedPixels ? &invertPixels : nullptr, width, height);
     outData.rgbaPixels = ConvertBgraToRgba(pixels);
@@ -993,7 +600,20 @@ static bool CreateTextureFromHandle(HCURSOR hCursor, CursorData& outData) {
     return true;
 }
 
-const CursorData* LoadOrFindCursorFromHandle(HCURSOR hCursor) {
+// Does NOT take ownership of hCursor - caller keeps it
+static bool CreateTextureFromHandle(platform::CursorHandle hCursor, CursorData& outData) {
+    platform::DecodedCursor decoded;
+    if (!platform::DecodeCursorHandle(hCursor, decoded)) { return false; }
+
+    outData.hCursor = hCursor;
+    outData.filePath = L"<system>";
+    outData.size = 0;
+    outData.isIcon = false;
+    outData.ownsHandle = false;
+    return CreateTextureFromDecodedCursor(decoded, outData);
+}
+
+const CursorData* LoadOrFindCursorFromHandle(platform::CursorHandle hCursor) {
     if (!hCursor) { return nullptr; }
 
     {
@@ -1011,7 +631,7 @@ const CursorData* LoadOrFindCursorFromHandle(HCURSOR hCursor) {
     return &g_cursorList.back();
 }
 
-bool CopyCursorDataFromHandle(HCURSOR hCursor, CursorData& outData) {
+bool CopyCursorDataFromHandle(platform::CursorHandle hCursor, CursorData& outData) {
     if (!LoadOrFindCursorFromHandle(hCursor)) {
         return false;
     }
@@ -1025,12 +645,12 @@ bool CopyCursorDataFromHandle(HCURSOR hCursor, CursorData& outData) {
     return false;
 }
 
-const CursorData* LoadOrFindSystemCursor(LPCWSTR systemCursorId) {
-    if (!systemCursorId || !CanLoadCursorTextures()) {
+const CursorData* LoadOrFindArrowCursor() {
+    if (!CanLoadCursorTextures()) {
         return nullptr;
     }
 
-    const std::wstring cacheKey = BuildSystemCursorCacheKey(systemCursorId);
+    const std::wstring cacheKey = L"<system:idc_arrow>";
     {
         std::lock_guard<std::mutex> lock(g_cursorListMutex);
         for (const auto& cursor : g_cursorList) {
@@ -1040,26 +660,21 @@ const CursorData* LoadOrFindSystemCursor(LPCWSTR systemCursorId) {
         }
     }
 
-    HCURSOR sharedCursor = LoadCursorW(nullptr, systemCursorId);
-    if (!sharedCursor) {
-        return nullptr;
-    }
-
-    HCURSOR ownedCursor = reinterpret_cast<HCURSOR>(CopyImage(reinterpret_cast<HANDLE>(sharedCursor), IMAGE_CURSOR, 0, 0, LR_DEFAULTSIZE));
-    if (!ownedCursor) {
+    platform::DecodedCursor decoded;
+    if (!platform::LoadArrowCursorImage(decoded)) {
         return nullptr;
     }
 
     CursorData newData;
-    if (!CreateTextureFromHandle(ownedCursor, newData)) {
-        DestroyCursor(ownedCursor);
+    if (!CreateTextureFromDecodedCursor(decoded, newData)) {
+        platform::DestroyCursorHandle(decoded.handle, false);
         return nullptr;
     }
 
-    newData.hCursor = ownedCursor;
+    newData.hCursor = decoded.handle;
     newData.filePath = cacheKey;
     newData.size = 0;
-    newData.loadType = IMAGE_CURSOR;
+    newData.isIcon = false;
     newData.ownsHandle = true;
 
     std::lock_guard<std::mutex> lock(g_cursorListMutex);
@@ -1091,17 +706,17 @@ const CursorData* GetSelectedCursor(const std::string& gameState, int size) {
     }
 
     std::wstring cursorPath;
-    UINT loadType = IMAGE_CURSOR;
-    GetCursorPathByName(selectedCursorName, cursorPath, loadType);
+    bool isIcon = false;
+    GetCursorPathByName(selectedCursorName, cursorPath, isIcon);
 
     // LoadOrFindCursor checks the cache first and loads with the definition's own
     // load type, so a separate FindCursor pass would only repeat a failed load.
-    const CursorData* cursorData = cursorPath.empty() ? nullptr : LoadOrFindCursor(cursorPath, loadType, selectedSize);
+    const CursorData* cursorData = cursorPath.empty() ? nullptr : LoadOrFindCursor(cursorPath, isIcon, selectedSize);
     if (cursorData) { return cursorData; }
 
     {
         std::lock_guard<std::mutex> lock(g_cursorListMutex);
-        // This runs on every WM_SETCURSOR, so log the fallback once per missing cursor.
+        // This runs on every cursor update, so log the fallback once per missing cursor.
         const std::string fallbackLogKey = selectedCursorName + "@" + std::to_string(selectedSize);
         const bool shouldLog = fallbackLogKey != s_lastFallbackLogKey;
         s_lastFallbackLogKey = fallbackLogKey;
@@ -1132,7 +747,7 @@ const CursorData* GetSelectedCursor(const std::string& gameState, int size) {
     return nullptr;
 }
 
-bool GetCursorPathByName(const std::string& cursorName, std::wstring& outPath, UINT& outLoadType) {
+bool GetCursorPathByName(const std::string& cursorName, std::wstring& outPath, bool& outIsIcon) {
     if (!g_cursorDefsInitialized) { InitializeCursorDefinitions(); }
 
     std::lock_guard<std::mutex> lock(g_cursorDefsMutex);
@@ -1145,8 +760,8 @@ bool GetCursorPathByName(const std::string& cursorName, std::wstring& outPath, U
     }
 
     if (selectedDef) {
-        outPath = selectedDef->path;
-        outLoadType = selectedDef->loadType;
+        outPath = selectedDef->source;
+        outIsIcon = selectedDef->isIcon;
         return true;
     } else {
         LogCategory("cursor_textures", "[CursorTextures] WARNING: Unknown cursor name '" + cursorName + "'");
@@ -1154,17 +769,26 @@ bool GetCursorPathByName(const std::string& cursorName, std::wstring& outPath, U
         for (const auto& def : AVAILABLE_CURSORS) { LogCategory("cursor_textures", "[CursorTextures]   - " + def.name); }
 
         if (!AVAILABLE_CURSORS.empty()) {
-            outPath = AVAILABLE_CURSORS[0].path;
-            outLoadType = AVAILABLE_CURSORS[0].loadType;
+            outPath = AVAILABLE_CURSORS[0].source;
+            outIsIcon = AVAILABLE_CURSORS[0].isIcon;
             LogCategory("cursor_textures", "[CursorTextures] Using first available cursor as fallback: " + AVAILABLE_CURSORS[0].name);
             return false;
         }
 
         outPath = L"";
-        outLoadType = IMAGE_CURSOR;
+        outIsIcon = false;
         LogCategory("cursor_textures", "[CursorTextures] ERROR: No cursors available for fallback");
         return false;
     }
+}
+
+void PreviewCursor(const std::string& cursorName, int size) {
+    std::wstring cursorPath;
+    bool isIcon = false;
+    GetCursorPathByName(cursorName, cursorPath, isIcon);
+
+    const CursorData* cursorData = LoadOrFindCursor(cursorPath, isIcon, size);
+    if (cursorData && cursorData->hCursor) { platform::ShowCursorHandle(cursorData->hCursor); }
 }
 
 bool IsCursorFileValid(const std::string& cursorName) {
@@ -1190,16 +814,16 @@ bool IsCursorFileValid(const std::string& cursorName) {
         return false;
     }
 
-    std::wstring resolvedPath = selectedDef->path;
+    std::wstring resolvedPath = selectedDef->source;
     try {
-        if (!std::filesystem::path(selectedDef->path).is_absolute()) { resolvedPath = ResolveCwdPath(selectedDef->path); }
+        if (!std::filesystem::path(selectedDef->source).is_absolute()) { resolvedPath = ResolveCwdPath(selectedDef->source); }
     } catch (const std::exception& e) {
         LogCategory("cursor_textures",
                     "[CursorTextures] IsCursorFileValid: Failed to resolve path for '" + cursorName + "': " + std::string(e.what()));
         return false;
     }
 
-    bool exists = std::filesystem::exists(resolvedPath);
+    bool exists = platform::CursorSourceExists(resolvedPath);
     if (!exists) {
         LogCategory("cursor_textures", "[CursorTextures] IsCursorFileValid: Cursor file does not exist: " + WideToUtf8(resolvedPath));
     }
@@ -1228,7 +852,7 @@ void Cleanup() {
             invertMasksDeleted++;
         }
         if (cursor.hCursor && cursor.ownsHandle) {
-            DestroyCursorOrIcon(cursor.hCursor, cursor.loadType);
+            platform::DestroyCursorHandle(cursor.hCursor, cursor.isIcon);
             cursor.hCursor = nullptr;
             cursorsDestroyed++;
         } else if (cursor.hCursor) {
@@ -1259,7 +883,7 @@ static const int FAKE_CURSOR_LOG_INTERVAL = 300;
 
 static gloverlay::QuadBatch s_fcBatch;
 
-static void RenderFakeCursorInternal(HWND hwnd,
+static void RenderFakeCursorInternal(platform::WindowHandle window,
                                      int fullWidth,
                                      int fullHeight,
                                      int targetX,
@@ -1269,37 +893,28 @@ static void RenderFakeCursorInternal(HWND hwnd,
                                      int sourceWidth,
                                      int sourceHeight,
                                      bool bindDefaultFramebuffer) {
-    if (!hwnd || fullWidth <= 0 || fullHeight <= 0 || targetWidth <= 0 || targetHeight <= 0) { return; }
+    if (!window || fullWidth <= 0 || fullHeight <= 0 || targetWidth <= 0 || targetHeight <= 0) { return; }
 
     s_fakeCursorLogCounter++;
     bool shouldLog = (s_fakeCursorLogCounter % FAKE_CURSOR_LOG_INTERVAL == 0);
 
-    CURSORINFO cursorInfo = { 0 };
-    cursorInfo.cbSize = sizeof(CURSORINFO);
-    if (!GetCursorInfo(&cursorInfo)) {
-        if (shouldLog) {
-            DWORD err = GetLastError();
-            Log("[FakeCursor] GetCursorInfo failed with error " + std::to_string(err));
-        }
-        return;
-    }
-    if (!cursorInfo.hCursor) { return; }
-    if (!(cursorInfo.flags & CURSOR_SHOWING)) { return; }
+    platform::CursorHandle shownCursor = nullptr;
+    if (!platform::GetShownCursor(shownCursor)) { return; }
 
-    const CursorTextures::CursorData* cursorData = CursorTextures::LoadOrFindCursorFromHandle(cursorInfo.hCursor);
+    const CursorTextures::CursorData* cursorData = CursorTextures::LoadOrFindCursorFromHandle(shownCursor);
 
     if (!cursorData) {
         if (shouldLog) {
-            Log("[FakeCursor] Cursor handle 0x" + std::to_string(reinterpret_cast<uintptr_t>(cursorInfo.hCursor)) +
+            Log("[FakeCursor] Cursor handle 0x" + std::to_string(reinterpret_cast<uintptr_t>(shownCursor)) +
                 " could not be resolved to a texture");
         }
         return;
     }
 
-    RECT gameClientRectInScreen;
-    if (!GetWindowClientRectInScreen(hwnd, gameClientRectInScreen)) {
+    ScreenRect gameClientRectInScreen;
+    if (!platform::GetClientRectOnScreen(window, gameClientRectInScreen)) {
         if (shouldLog) {
-            DWORD err = GetLastError();
+            const int err = platform::GetLastFileError();
             Log("[FakeCursor] GetWindowClientRectInScreen failed with error " + std::to_string(err));
         }
         return;
@@ -1309,8 +924,9 @@ static void RenderFakeCursorInternal(HWND hwnd,
     const int actualGameWindowHeight = gameClientRectInScreen.bottom - gameClientRectInScreen.top;
     if (actualGameWindowWidth <= 0 || actualGameWindowHeight <= 0) { return; }
 
-    if (cursorInfo.ptScreenPos.x < gameClientRectInScreen.left || cursorInfo.ptScreenPos.x >= gameClientRectInScreen.right ||
-        cursorInfo.ptScreenPos.y < gameClientRectInScreen.top || cursorInfo.ptScreenPos.y >= gameClientRectInScreen.bottom) {
+    ScreenPoint cursorPos;
+    if (!platform::GetCursorInWindow(window, cursorPos) ||
+        !IsInside(cursorPos, { 0, 0, actualGameWindowWidth, actualGameWindowHeight })) {
         return;
     }
 
@@ -1324,7 +940,7 @@ static void RenderFakeCursorInternal(HWND hwnd,
 
     // The bitmap is already at the user's desired cursor size (includes Windows cursor scaling)
 
-    float offset = cursorData->loadType == IMAGE_CURSOR ? 1.5f : 1.0f;
+    float offset = cursorData->drawScale;
 
     int systemCursorWidth = cursorData->bitmapWidth;
     int systemCursorHeight = cursorData->bitmapHeight;
@@ -1339,9 +955,9 @@ static void RenderFakeCursorInternal(HWND hwnd,
     int renderWidth = static_cast<int>(scaledCursorWidth * offset);
     int renderHeight = static_cast<int>(scaledCursorHeight * offset);
 
-    const double projectedCursorX = (static_cast<double>(cursorInfo.ptScreenPos.x - gameClientRectInScreen.left) * projectionWidth) /
+    const double projectedCursorX = (static_cast<double>(cursorPos.x) * projectionWidth) /
                                     static_cast<double>(actualGameWindowWidth);
-    const double projectedCursorY = (static_cast<double>(cursorInfo.ptScreenPos.y - gameClientRectInScreen.top) * projectionHeight) /
+    const double projectedCursorY = (static_cast<double>(cursorPos.y) * projectionHeight) /
                                     static_cast<double>(actualGameWindowHeight);
 
     int cursorX = projectionX + static_cast<int>(projectedCursorX) - scaledHotspotX;
@@ -1383,11 +999,11 @@ static void RenderFakeCursorInternal(HWND hwnd,
     }
 }
 
-void RenderFakeCursor(HWND hwnd, int windowWidth, int windowHeight) {
-    RenderFakeCursorInternal(hwnd, windowWidth, windowHeight, 0, 0, windowWidth, windowHeight, 0, 0, true);
+void RenderFakeCursor(platform::WindowHandle window, int windowWidth, int windowHeight) {
+    RenderFakeCursorInternal(window, windowWidth, windowHeight, 0, 0, windowWidth, windowHeight, 0, 0, true);
 }
 
-void RenderFakeCursorToCurrentTarget(HWND hwnd,
+void RenderFakeCursorToCurrentTarget(platform::WindowHandle window,
                                      int fullWidth,
                                      int fullHeight,
                                      int targetX,
@@ -1396,7 +1012,7 @@ void RenderFakeCursorToCurrentTarget(HWND hwnd,
                                      int targetHeight,
                                      int sourceWidth,
                                      int sourceHeight) {
-    RenderFakeCursorInternal(hwnd, fullWidth, fullHeight, targetX, targetY, targetWidth, targetHeight, sourceWidth,
+    RenderFakeCursorInternal(window, fullWidth, fullHeight, targetX, targetY, targetWidth, targetHeight, sourceWidth,
                              sourceHeight, false);
 }
 

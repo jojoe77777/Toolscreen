@@ -116,8 +116,8 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.other"))) {
 
     ImGui::SeparatorText(trc("hotkeys.window_hotkeys"));
     ImGui::PushID("basic_borderless_toggle");
-    HWND hwnd = g_minecraftHwnd.load(std::memory_order_relaxed);
-    const bool canToggleBorderless = (hwnd != NULL && IsWindow(hwnd));
+    const platform::WindowHandle window = platform::GetGameWindow();
+    const bool canToggleBorderless = platform::IsWindowUsable(window);
 
     ImGui::Text(trc("label.toggle_borderless"));
     ImGui::SameLine();
@@ -137,7 +137,7 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.other"))) {
 
     if (!canToggleBorderless) { ImGui::BeginDisabled(); }
     if (ImGui::Button(trc("general.go_borderless"), ImVec2(150, 0))) {
-        ToggleBorderlessWindowedFullscreen(hwnd);
+        platform::ToggleBorderless(window);
     }
     if (!canToggleBorderless) { ImGui::EndDisabled(); }
     ImGui::SameLine();
@@ -152,11 +152,13 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.other"))) {
         ImGui::PopID();
     }
 
-    ImGui::SeparatorText(trc("label.display_settings"));
+    if (ShowHideAnimations()) {
+        ImGui::SeparatorText(trc("label.display_settings"));
 
-    if (ImGui::Checkbox(trc("label.hide_animations_in_game"), &g_config.hideAnimationsInGame)) { g_configIsDirty = true; }
-    ImGui::SameLine();
-    HelpMarker(trc("tooltip.hide_animations_in_game"));
+        if (ImGui::Checkbox(trc("label.hide_animations_in_game"), &g_config.hideAnimationsInGame)) { g_configIsDirty = true; }
+        ImGui::SameLine();
+        HelpMarker(trc("tooltip.hide_animations_in_game"));
+    }
 
     ImGui::PushID("startup_indicator");
     ImGui::SeparatorText(trc("startup_indicator.section"));
@@ -191,7 +193,7 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.other"))) {
         ImGui::TextUnformatted(trc("startup_indicator.image_path"));
 
         if (ImGui::Button(trc("button.browse"))) {
-            ImagePickerResult result = OpenImagePickerAndValidate(g_minecraftHwnd.load(), g_toolscreenPath, g_toolscreenPath);
+            ImagePickerResult result = OpenImagePickerAndValidate(g_toolscreenPath, g_toolscreenPath);
             if (result.completed && result.success) {
                 if (DetectVisualMediaKindFromPath(result.path) == VisualMediaKind::VideoMpeg1) {
                     SetImageError("startup_indicator", trc("startup_indicator.error.video_unsupported"));

@@ -6,6 +6,8 @@
 namespace ResizePerf {
 
 int64_t NowUs();
+// The names of the system's window messages. Without them reports show the number.
+void SetMessageNamer(const char* (*namer)(unsigned message));
 bool Watching();
 void Trigger(const char* source);
 int64_t CurrentWatchStart();

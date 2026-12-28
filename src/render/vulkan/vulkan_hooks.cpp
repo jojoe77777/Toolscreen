@@ -1,48 +1,46 @@
 #include "vulkan_hooks.h"
 #include "testing/game_test_mode.h"
 
-#include "MinHook.h"
+#include "common/atomic_shared_ptr.h"
 #include "common/profiler.h"
 #include "common/utils.h"
 #include "render/render_backend.h"
 #include "render/vulkan/vulkan_renderer.h"
+#include "runtime/frame_limiter.h"
+#include "platform/game_window.h"
+#include "platform/vulkan_platform.h"
 #include "version.h"
 
 #include <algorithm>
 #include <chrono>
 #include <cstring>
 #include <mutex>
-#include <string_view>
+#include <string>
+#include <type_traits>
+#include <utility>
 
-std::chrono::duration<double, std::milli> LimitFrameRate(int targetFPS);
 extern std::atomic<double> g_lastFrameTimeMs;
 extern std::atomic<double> g_originalFrameTimeMs;
-extern std::atomic<HWND> g_subclassedHwnd;
 
 namespace {
 
 using namespace VulkanHooks;
 
-std::atomic<std::shared_ptr<const TrackingSnapshot>> g_snapshot{ std::make_shared<const TrackingSnapshot>() };
+AtomicSharedPtr<const TrackingSnapshot> g_snapshot{ std::make_shared<const TrackingSnapshot>() };
 std::mutex g_trackingWriteMutex;
-std::atomic<bool> g_exportsHooked{ false };
-std::atomic<bool> g_loaderCameFirst{ false };
 std::atomic<bool> g_instanceTracked{ false };
-// Keeps the export hooks apart from the hooks that dllmain.cpp enables all at once.
-constexpr ULONG_PTR kExportHookIdent = 0x54535600;
 std::atomic<bool> g_loggedFirstBlit{ false };
 std::atomic<bool> g_loggedFinalBlitDecision{ false };
 // Time Toolscreen spent in the current frame, for the performance overlay
 std::atomic<double> g_frameOverheadMs{ 0.0 };
 // The command buffer with the final blit of a frame that the game presents through DXGI, until it is submitted
-std::atomic<VkCommandBuffer> g_dxgiFrameCommandBuffer{ VK_NULL_HANDLE };
+std::atomic<VkCommandBuffer> g_indirectFrameCommandBuffer{ VK_NULL_HANDLE };
 
 std::atomic<PFN_vkGetInstanceProcAddr> g_realGetInstanceProcAddr{ nullptr };
 std::atomic<PFN_vkGetDeviceProcAddr> g_realGetDeviceProcAddr{ nullptr };
 std::atomic<PFN_vkCreateInstance> g_realCreateInstance{ nullptr };
 std::atomic<PFN_vkDestroyInstance> g_realDestroyInstance{ nullptr };
 std::atomic<PFN_vkCreateDevice> g_realCreateDevice{ nullptr };
-std::atomic<PFN_vkCreateWin32SurfaceKHR> g_realCreateWin32SurfaceKHR{ nullptr };
 std::atomic<PFN_vkDestroySurfaceKHR> g_realDestroySurfaceKHR{ nullptr };
 
 template <typename Fn>
@@ -172,7 +170,6 @@ VKAPI_ATTR VkResult VKAPI_CALL hkCreateInstance(const VkInstanceCreateInfo*, con
 VKAPI_ATTR void VKAPI_CALL hkDestroyInstance(VkInstance, const VkAllocationCallbacks*);
 VKAPI_ATTR VkResult VKAPI_CALL hkCreateDevice(VkPhysicalDevice, const VkDeviceCreateInfo*, const VkAllocationCallbacks*, VkDevice*);
 VKAPI_ATTR void VKAPI_CALL hkDestroyDevice(VkDevice, const VkAllocationCallbacks*);
-VKAPI_ATTR VkResult VKAPI_CALL hkCreateWin32SurfaceKHR(VkInstance, const VkWin32SurfaceCreateInfoKHR*, const VkAllocationCallbacks*, VkSurfaceKHR*);
 VKAPI_ATTR void VKAPI_CALL hkDestroySurfaceKHR(VkInstance, VkSurfaceKHR, const VkAllocationCallbacks*);
 VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL hkGetInstanceProcAddr(VkInstance, const char*);
 VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL hkGetDeviceProcAddr(VkDevice, const char*);
@@ -213,7 +210,6 @@ PFN_vkVoidFunction Substitute(const char* name, PFN_vkVoidFunction real, bool fr
     SUBSTITUTE(vkCreateInstance, hkCreateInstance, g_realCreateInstance)
     SUBSTITUTE(vkDestroyInstance, hkDestroyInstance, g_realDestroyInstance)
     SUBSTITUTE(vkCreateDevice, hkCreateDevice, g_realCreateDevice)
-    SUBSTITUTE(vkCreateWin32SurfaceKHR, hkCreateWin32SurfaceKHR, g_realCreateWin32SurfaceKHR)
     SUBSTITUTE(vkDestroySurfaceKHR, hkDestroySurfaceKHR, g_realDestroySurfaceKHR)
 #undef SUBSTITUTE
 #define DEVICE_SUBSTITUTE(vkName, hookName) \
@@ -245,7 +241,7 @@ PFN_vkVoidFunction Substitute(const char* name, PFN_vkVoidFunction real, bool fr
     DEVICE_SUBSTITUTE(vkCreateSemaphore, hkCreateSemaphore)
     DEVICE_SUBSTITUTE(vkDestroySemaphore, hkDestroySemaphore)
 #undef DEVICE_SUBSTITUTE
-    return real;
+    return platform::vulkan::WrapSurfaceFunction(name, real);
 }
 
 VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL hkGetInstanceProcAddr(VkInstance instance, const char* name) {
@@ -266,28 +262,6 @@ VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL hkGetDeviceProcAddr(VkDevice device, co
     if (d && d->getDeviceProcAddr) { gdpa = d->getDeviceProcAddr; }
     PFN_vkVoidFunction real = gdpa ? gdpa(device, name) : nullptr;
     return d ? Substitute(name, real, true) : real;
-}
-
-VKAPI_ATTR VkResult VKAPI_CALL hkCreateWin32SurfaceKHR(
-    VkInstance instance, const VkWin32SurfaceCreateInfoKHR* info,
-    const VkAllocationCallbacks* allocator, VkSurfaceKHR* surface) {
-    const auto createSurface = g_realCreateWin32SurfaceKHR.load(std::memory_order_acquire);
-    if (!createSurface) return VK_ERROR_INITIALIZATION_FAILED;
-    const VkResult result = createSurface(instance, info, allocator, surface);
-    if (result == VK_SUCCESS && info && surface && *surface) {
-        HWND hwnd = info->hwnd;
-        DWORD pid = 0;
-        GetWindowThreadProcessId(hwnd, &pid);
-        if (hwnd && IsWindow(hwnd) && pid == GetCurrentProcessId()) {
-            UpdateSnapshot([&](TrackingSnapshot& s) {
-                s.surfaces[*surface] = { instance, hwnd };
-            });
-            Log("[VULKAN] Tracked Win32 surface for its exact Minecraft window.");
-        } else {
-            Log("[VULKAN] Ignored a Win32 surface with a non-process or invalid HWND.");
-        }
-    }
-    return result;
 }
 
 VKAPI_ATTR void VKAPI_CALL hkDestroySurfaceKHR(
@@ -435,17 +409,7 @@ VKAPI_ATTR VkResult VKAPI_CALL hkCreateDevice(VkPhysicalDevice physicalDevice, c
                 gipa(snapshot->instance, "vkGetDeviceProcAddr"));
         }
         DeviceDispatch dispatch = BuildDeviceDispatch(physicalDevice, *device, gdpa);
-        PFN_vkGetDeviceProcAddr nativeGdpa = nullptr;
-        if (HMODULE layer = GetModuleHandleW(L"Toolscreen.dll")) {
-            using GetLowerGdpaFn =
-                PFN_vkGetDeviceProcAddr(VKAPI_PTR*)(VkDevice);
-            if (auto getLower = reinterpret_cast<GetLowerGdpaFn>(
-                    GetProcAddress(
-                        layer,
-                        "ToolscreenVulkanLayerGetDeviceProcAddr"))) {
-                nativeGdpa = getLower(*device);
-            }
-        }
+        const PFN_vkGetDeviceProcAddr nativeGdpa = platform::vulkan::GetRendererDeviceProcAddr(*device);
         DeviceDispatch nativeDispatch = BuildDeviceDispatch(
             physicalDevice, *device, nativeGdpa ? nativeGdpa : gdpa);
         UpdateSnapshot([&](TrackingSnapshot& s) {
@@ -471,16 +435,7 @@ VKAPI_ATTR void VKAPI_CALL hkDestroyDevice(VkDevice device, const VkAllocationCa
     // device. OBS's untouched upper DestroyDevice path can then retire its
     // capture fences before composition images are destroyed. The lower
     // callback still runs before the actual driver device destruction.
-    bool lowerLayerOwnsDevice = false;
-    if (HMODULE layer = GetModuleHandleW(L"Toolscreen.dll")) {
-        using GetLowerGdpaFn =
-            PFN_vkGetDeviceProcAddr(VKAPI_PTR*)(VkDevice);
-        if (auto getLower = reinterpret_cast<GetLowerGdpaFn>(
-                GetProcAddress(
-                    layer, "ToolscreenVulkanLayerGetDeviceProcAddr"))) {
-            lowerLayerOwnsDevice = getLower(device) != nullptr;
-        }
-    }
+    const bool lowerLayerOwnsDevice = platform::vulkan::DefersRendererTeardown(device);
     if (!lowerLayerOwnsDevice) {
         if (d->deviceWaitIdle) d->deviceWaitIdle(device);
         VulkanRenderer::OnDeviceDestroyed(device);
@@ -492,7 +447,7 @@ VKAPI_ATTR void VKAPI_CALL hkDestroyDevice(VkDevice device, const VkAllocationCa
         s.nativeDevices.erase(device);
         std::erase_if(s.images, [&](const auto& item) { return item.second.device == device; });
         std::erase_if(s.swapchains, [&](const auto& item) { return item.second.device == device; });
-        std::erase_if(s.dxgiPresentImages, [&](const auto& item) { return item.second.device == device; });
+        std::erase_if(s.indirectPresentImages, [&](const auto& item) { return item.second.device == device; });
         std::erase_if(s.queues, [&](const auto& item) { return item.second.device == device; });
         std::erase_if(s.commandPools, [&](const auto& item) { return item.second == device; });
         std::erase_if(s.commandPoolFamilies, [&](const auto& item) {
@@ -577,7 +532,7 @@ VKAPI_ATTR VkResult VKAPI_CALL hkCreateSwapchainKHR(VkDevice device, const VkSwa
         metadata.minImageCount = info->minImageCount;
         if (const auto surface = snapshot->surfaces.find(info->surface);
             surface != snapshot->surfaces.end()) {
-            metadata.hwnd = surface->second.hwnd;
+            metadata.window = surface->second.window;
         }
         UpdateSnapshot([&](TrackingSnapshot& s) { s.swapchains[*swapchain] = metadata; });
         Log("[VULKAN] Tracked swapchain " + std::to_string(info->imageExtent.width) + "x" +
@@ -646,26 +601,12 @@ VKAPI_ATTR VkResult VKAPI_CALL hkCreateImage(VkDevice device, const VkImageCreat
         metadata.type = info->imageType;
         metadata.samples = info->samples;
         metadata.tiling = info->tiling;
-        const bool dxgi = IsDxgiPresentImage(*info);
         SwapchainMetadata target{};
-        if (dxgi) {
-            target.device = device;
-            target.format = info->format;
-            target.extent = { info->extent.width, info->extent.height };
-            target.usage = info->usage;
-            // One imported image serves all frames, so it says nothing about how many are in flight. This is the number
-            // of buffers in the game's DXGI swapchain.
-            target.minImageCount = 3;
-            target.dxgi = true;
-        }
+        const bool presentedIndirectly = platform::vulkan::DescribeIndirectPresentImage(device, *info, target);
         UpdateSnapshot([&](TrackingSnapshot& s) {
             s.images[*image] = metadata;
-            if (dxgi) s.dxgiPresentImages[*image] = target;
+            if (presentedIndirectly) s.indirectPresentImages[*image] = target;
         });
-        if (dxgi) {
-            Log("[VULKAN] The game presents through DXGI; tracked its " + std::to_string(info->extent.width) + "x" +
-                std::to_string(info->extent.height) + " Direct3D 12 image.");
-        }
     }
     return result;
 }
@@ -678,7 +619,7 @@ VKAPI_ATTR void VKAPI_CALL hkDestroyImage(VkDevice device, VkImage image, const 
     if (d->destroyImage) d->destroyImage(device, image, allocator);
     UpdateSnapshot([&](TrackingSnapshot& s) {
         s.images.erase(image);
-        s.dxgiPresentImages.erase(image);
+        s.indirectPresentImages.erase(image);
     });
 }
 
@@ -772,6 +713,23 @@ bool RendererHooksReady() {
     return g_gameWindowHooksReady.load(std::memory_order_acquire);
 }
 
+// The exit waits until no thread is in one of these before it saves the config.
+class FrameWorkScope {
+  public:
+    FrameWorkScope() : m_isAllowed(RendererHooksReady() && platform::vulkan::BeginFrameWork()) {}
+    ~FrameWorkScope() { End(); }
+    FrameWorkScope(const FrameWorkScope&) = delete;
+    FrameWorkScope& operator=(const FrameWorkScope&) = delete;
+
+    bool IsAllowed() const { return m_isAllowed; }
+    void End() {
+        if (std::exchange(m_isAllowed, false)) platform::vulkan::EndFrameWork();
+    }
+
+  private:
+    bool m_isAllowed;
+};
+
 template <typename SubmitInfo>
 std::vector<VkCommandBuffer> CollectSubmittedCommandBuffers(uint32_t submitCount, const SubmitInfo* submits) {
     std::vector<VkCommandBuffer> result;
@@ -791,7 +749,7 @@ std::vector<VkCommandBuffer> CollectSubmittedCommandBuffers(uint32_t submitCount
 
 // Everything that hkQueuePresentKHR does around a present. With DXGI the game calls IDXGISwapChain::Present right after
 // this submit, on the same thread.
-void OnDxgiFrameSubmitted(VkDevice device, VkQueue queue) {
+void OnIndirectFrameSubmitted(VkDevice device, VkQueue queue) {
     GameTest::OnRenderThreadFrame();
     const auto overheadStart = std::chrono::steady_clock::now();
     VulkanRenderer::OnQueuePresent(device, queue, nullptr, {});
@@ -806,10 +764,10 @@ template <typename SubmitInfo>
 void OnSubmitted(VkDevice device, VkQueue queue, uint32_t submitCount, const SubmitInfo* submits, VkFence fence) {
     const auto buffers = CollectSubmittedCommandBuffers(submitCount, submits);
     VulkanRenderer::OnQueueSubmit(device, queue, static_cast<uint32_t>(buffers.size()), buffers.data(), fence);
-    VkCommandBuffer frame = g_dxgiFrameCommandBuffer.load(std::memory_order_acquire);
+    VkCommandBuffer frame = g_indirectFrameCommandBuffer.load(std::memory_order_acquire);
     if (frame != VK_NULL_HANDLE && std::find(buffers.begin(), buffers.end(), frame) != buffers.end() &&
-        g_dxgiFrameCommandBuffer.compare_exchange_strong(frame, VK_NULL_HANDLE, std::memory_order_acq_rel)) {
-        OnDxgiFrameSubmitted(device, queue);
+        g_indirectFrameCommandBuffer.compare_exchange_strong(frame, VK_NULL_HANDLE, std::memory_order_acq_rel)) {
+        OnIndirectFrameSubmitted(device, queue);
     }
 }
 
@@ -854,7 +812,8 @@ VKAPI_ATTR VkResult VKAPI_CALL hkQueuePresentKHR(VkQueue queue, const VkPresentI
     const DeviceDispatch* d = queueIt == snapshot->queues.end() ? nullptr : FindDevice(snapshot, queueIt->second.device);
     if (!d) return CallLoader<&hkQueuePresentKHR>("vkQueuePresentKHR", queue, presentInfo);
     if (!d->queuePresentKHR) return VK_ERROR_EXTENSION_NOT_PRESENT;
-    if (!RendererHooksReady()) return d->queuePresentKHR(queue, presentInfo);
+    FrameWorkScope frameWork;
+    if (!frameWork.IsAllowed()) return d->queuePresentKHR(queue, presentInfo);
     GameTest::OnRenderThreadFrame();
 
     // Call the renderer before forwarding to the next layer.  When OBS is
@@ -869,7 +828,7 @@ VKAPI_ATTR VkResult VKAPI_CALL hkQueuePresentKHR(VkQueue queue, const VkPresentI
             const auto swapchainIt = snapshot->swapchains.find(presentInfo->pSwapchains[i]);
             const uint32_t imageIndex = presentInfo->pImageIndices[i];
             presentsGameWindow = presentsGameWindow || (swapchainIt != snapshot->swapchains.end() &&
-                                                        swapchainIt->second.hwnd == g_minecraftHwnd.load(std::memory_order_acquire));
+                                                        swapchainIt->second.window == platform::GetGameWindow());
             if (swapchainIt != snapshot->swapchains.end() && imageIndex < swapchainIt->second.images.size()) {
                 presentImages[i] = swapchainIt->second.images[imageIndex];
             }
@@ -877,6 +836,7 @@ VKAPI_ATTR VkResult VKAPI_CALL hkQueuePresentKHR(VkQueue queue, const VkPresentI
     }
     const auto overheadStart = std::chrono::steady_clock::now();
     VulkanRenderer::OnQueuePresent(queueIt->second.device, queue, presentInfo, presentImages);
+    frameWork.End();
     g_frameOverheadMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - overheadStart).count();
     if (!presentsGameWindow) return d->queuePresentKHR(queue, presentInfo);
 
@@ -904,7 +864,8 @@ VKAPI_ATTR void VKAPI_CALL hkCmdBlitImage(VkCommandBuffer commandBuffer, VkImage
         return CallLoader<&hkCmdBlitImage>("vkCmdBlitImage", commandBuffer, source, sourceLayout, destination, destinationLayout,
                                            regionCount, regions, filter);
     }
-    if (!RendererHooksReady()) {
+    const FrameWorkScope frameWork;
+    if (!frameWork.IsAllowed()) {
         dispatch->cmdBlitImage(commandBuffer, source, sourceLayout, destination, destinationLayout, regionCount, regions, filter);
         return;
     }
@@ -924,9 +885,9 @@ VKAPI_ATTR void VKAPI_CALL hkCmdBlitImage(VkCommandBuffer commandBuffer, VkImage
     // is not guaranteed to retain the launcher version flag.  The old gate
     // therefore made an otherwise valid 26.2 final blit invisible to the
     // Vulkan renderer.
-    const auto dxgiIt = snapshot->dxgiPresentImages.find(destination);
-    const bool presentsThroughDxgi = dxgiIt != snapshot->dxgiPresentImages.end();
-    const bool hasTrackedDestination = dstIt != snapshot->images.end() && (dstIt->second.swapchainImage || presentsThroughDxgi);
+    const auto indirectIt = snapshot->indirectPresentImages.find(destination);
+    const bool presentedIndirectly = indirectIt != snapshot->indirectPresentImages.end();
+    const bool hasTrackedDestination = dstIt != snapshot->images.end() && (dstIt->second.swapchainImage || presentedIndirectly);
     const auto swapIt = hasTrackedDestination ? snapshot->swapchains.find(dstIt->second.swapchain)
                                               : snapshot->swapchains.end();
     const bool canonicalRegion =
@@ -939,7 +900,7 @@ VKAPI_ATTR void VKAPI_CALL hkCmdBlitImage(VkCommandBuffer commandBuffer, VkImage
         regions[0].dstSubresource.baseArrayLayer == 0 &&
         regions[0].srcSubresource.layerCount == 1 &&
         regions[0].dstSubresource.layerCount == 1;
-    const bool hasTrackedSwapchain = presentsThroughDxgi || swapIt != snapshot->swapchains.end();
+    const bool hasTrackedSwapchain = presentedIndirectly || swapIt != snapshot->swapchains.end();
     const bool finalBlit = hasTrackedDestination && hasTrackedSwapchain &&
                            destinationLayout == VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL &&
                            canonicalRegion;
@@ -948,7 +909,7 @@ VKAPI_ATTR void VKAPI_CALL hkCmdBlitImage(VkCommandBuffer commandBuffer, VkImage
             std::string(IsMinecraft26_2FinalOrNewer(g_gameVersion) ? "true" : "false") +
             ", trackedDestination=" + std::string(hasTrackedDestination ? "true" : "false") +
             ", trackedSwapchain=" + std::string(hasTrackedSwapchain ? "true" : "false") + ", dxgi=" +
-            std::string(presentsThroughDxgi ? "true" : "false") + ", transferDestinationLayout=" +
+            std::string(presentedIndirectly ? "true" : "false") + ", transferDestinationLayout=" +
             std::string(destinationLayout == VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL ? "true" : "false") +
             ", canonicalRegion=" + std::string(canonicalRegion ? "true" : "false") +
             ", accepted=" + std::string(finalBlit ? "true" : "false") + ".");
@@ -974,12 +935,12 @@ VKAPI_ATTR void VKAPI_CALL hkCmdBlitImage(VkCommandBuffer commandBuffer, VkImage
     context.dispatch = nativeDispatch;
     context.sourceMetadata = srcIt == snapshot->images.end() ? nullptr : &srcIt->second;
     context.destinationMetadata = &dstIt->second;
-    SwapchainMetadata dxgiSwapchain;
-    if (presentsThroughDxgi) {
-        dxgiSwapchain = dxgiIt->second;
-        dxgiSwapchain.hwnd = FindDxgiPresentWindow();
-        context.swapchain = &dxgiSwapchain;
-        g_dxgiFrameCommandBuffer.store(commandBuffer, std::memory_order_release);
+    SwapchainMetadata indirectSwapchain;
+    if (presentedIndirectly) {
+        indirectSwapchain = indirectIt->second;
+        indirectSwapchain.window = platform::vulkan::GetIndirectPresentWindow();
+        context.swapchain = &indirectSwapchain;
+        g_indirectFrameCommandBuffer.store(commandBuffer, std::memory_order_release);
     } else {
         context.swapchain = &swapIt->second;
     }
@@ -1014,26 +975,6 @@ DEFINE_SYNC_CREATE(semaphore, Semaphore, createSemaphore)
 
 namespace VulkanHooks {
 
-HWND FindDxgiPresentWindow() {
-    const HWND rendered = g_subclassedHwnd.load(std::memory_order_acquire);
-    return rendered && IsWindow(rendered) ? rendered : g_minecraftHwnd.load(std::memory_order_acquire);
-}
-
-bool IsDxgiPresentImage(const VkImageCreateInfo& info) {
-    constexpr VkImageUsageFlags kPresentUsage =
-        VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
-    if (info.imageType != VK_IMAGE_TYPE_2D || info.mipLevels != 1 || info.arrayLayers != 1 || info.samples != VK_SAMPLE_COUNT_1_BIT ||
-        (info.usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT) == 0 || (info.usage & ~kPresentUsage) != 0) {
-        return false;
-    }
-    for (auto next = static_cast<const VkBaseInStructure*>(info.pNext); next; next = next->pNext) {
-        if (next->sType != VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO) continue;
-        return (reinterpret_cast<const VkExternalMemoryImageCreateInfo*>(next)->handleTypes &
-                VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D12_RESOURCE_BIT) != 0;
-    }
-    return false;
-}
-
 void AddInstance(TrackingSnapshot& snapshot, VkInstance instance) {
     snapshot.instances.push_back(instance);
     snapshot.instance = instance;
@@ -1048,46 +989,12 @@ std::shared_ptr<const TrackingSnapshot> GetSnapshot() {
     return g_snapshot.load(std::memory_order_acquire);
 }
 
-bool HookLoadedVulkanLoader() {
-    // Normally the loader is not here yet, and LWJGL's lookup of vkGetInstanceProcAddr is answered with a hook. If it is
-    // already loaded, LWJGL may keep the real addresses, so hook the functions behind them instead. The loader stays loaded
-    // from then on because a reload would drop the hooks.
-    HMODULE loader = nullptr;
-    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_PIN, L"vulkan-1.dll", &loader) || !loader) return false;
-    g_loaderCameFirst.store(true, std::memory_order_release);
-
-    // A second Toolscreen copy in the game answers lookups through the normal GetProcAddress with its own functions.
-    auto getProcAddress = reinterpret_cast<decltype(&GetProcAddress)>(GetProcAddress(GetModuleHandleW(L"kernelbase.dll"), "GetProcAddress"));
-    if (!getProcAddress) getProcAddress = &GetProcAddress;
-
-    // MinHook writes the trampolines into these pointers while the other threads are stopped.
-    static_assert(sizeof(g_realGetInstanceProcAddr) == sizeof(void*) && sizeof(g_realCreateInstance) == sizeof(void*));
-    MH_STATUS status = MH_CreateHookEx(kExportHookIdent, reinterpret_cast<void*>(getProcAddress(loader, "vkGetInstanceProcAddr")),
-                                       reinterpret_cast<void*>(&hkGetInstanceProcAddr), reinterpret_cast<void**>(&g_realGetInstanceProcAddr));
-    if (status == MH_OK) {
-        status = MH_CreateHookEx(kExportHookIdent, reinterpret_cast<void*>(getProcAddress(loader, "vkCreateInstance")),
-                                 reinterpret_cast<void*>(&hkCreateInstance), reinterpret_cast<void**>(&g_realCreateInstance));
-    }
-    if (status == MH_OK) status = MH_EnableHookEx(kExportHookIdent, MH_ALL_HOOKS);
-    if (status != MH_OK) {
-        MH_RemoveHookEx(kExportHookIdent, MH_ALL_HOOKS);
-        g_realGetInstanceProcAddr.store(nullptr, std::memory_order_release);
-        g_realCreateInstance.store(nullptr, std::memory_order_release);
-        Log(std::string("[VULKAN] WARNING: vulkan-1.dll was loaded before Toolscreen and could not be hooked (") + MH_StatusToString(status) +
-            "). If the game has already looked up its Vulkan functions, Toolscreen will not work with Vulkan in this session.");
-        return false;
-    }
-    g_exportsHooked.store(true, std::memory_order_release);
-    Log("[VULKAN] vulkan-1.dll was loaded before Toolscreen; hooked its functions. Vulkan instances created from now on are tracked.");
-    return true;
-}
-
 bool WarnIfGameVulkanWasMissed(bool gameWindowUsesVulkan, std::chrono::steady_clock::time_point now) {
     // Only used by the thread that waits for the game window.
     static std::chrono::steady_clock::time_point firstSeen{};
     static bool warned = false;
     if (!gameWindowUsesVulkan || g_instanceTracked.load(std::memory_order_acquire) || GetRenderBackend() != RenderBackend::Unknown ||
-        !GetModuleHandleW(L"vulkan-1.dll")) {
+        !platform::vulkan::IsLibraryLoaded()) {
         firstSeen = {};
         return false;
     }
@@ -1099,193 +1006,16 @@ bool WarnIfGameVulkanWasMissed(bool gameWindowUsesVulkan, std::chrono::steady_cl
     return true;
 }
 
-bool EnableProcessLocalObsRedirectLayer(HMODULE toolscreenModule) {
-    if (!toolscreenModule) {
-        LogCategory("init", "[VULKAN][LAYER] Process-local layer enable failed: Toolscreen module is null.");
-        return false;
-    }
-    std::vector<wchar_t> modulePath(32768);
-    const DWORD length = GetModuleFileNameW(
-        toolscreenModule, modulePath.data(),
-        static_cast<DWORD>(modulePath.size()));
-    if (length == 0 || length >= modulePath.size()) {
-        LogCategory("init", "[VULKAN][LAYER] Process-local layer enable failed: module path unavailable.");
-        return false;
-    }
-    std::wstring directory(modulePath.data(), length);
-    const size_t slash = directory.find_last_of(L"\\/");
-    if (slash == std::wstring::npos) {
-        LogCategory("init", "[VULKAN][LAYER] Process-local layer enable failed: module directory unavailable.");
-        return false;
-    }
-    directory.resize(slash);
-    const std::wstring layerDll = directory + L"\\Toolscreen.dll";
-    const std::wstring manifest =
-        directory + L"\\VK_LAYER_TOOLSCREEN_obs_redirect.json";
-    if (GetFileAttributesW(layerDll.c_str()) == INVALID_FILE_ATTRIBUTES ||
-        GetFileAttributesW(manifest.c_str()) == INVALID_FILE_ATTRIBUTES) {
-        LogCategory(
-            "init",
-            "[VULKAN][LAYER] Process-local layer unavailable; expected " +
-                WideToUtf8(layerDll) + " and " + WideToUtf8(manifest) +
-                ". Stock Vulkan/OBS behavior will be preserved.");
-        return false;
-    }
+PFN_vkVoidFunction SubstituteFunction(const char* name, PFN_vkVoidFunction real) { return Substitute(name, real); }
 
-    auto appendEnvironmentValue = [](const wchar_t* name,
-                                     const std::wstring& value,
-                                     wchar_t separator) {
-        const DWORD required = GetEnvironmentVariableW(name, nullptr, 0);
-        std::wstring combined;
-        if (required > 1) {
-            combined.resize(required);
-            const DWORD copied = GetEnvironmentVariableW(
-                name, combined.data(), required);
-            combined.resize(copied);
-            const bool alreadyPresent =
-                combined == value ||
-                combined.find(std::wstring(1, separator) + value) !=
-                    std::wstring::npos ||
-                combined.find(value + std::wstring(1, separator)) !=
-                    std::wstring::npos;
-            if (!alreadyPresent) {
-                combined.push_back(separator);
-                combined += value;
-            }
-        } else {
-            combined = value;
-        }
-        return SetEnvironmentVariableW(name, combined.c_str()) != FALSE;
-    };
-    auto obsLayerRegisteredInHive = [](HKEY hive) {
-        HKEY key = nullptr;
-        if (RegOpenKeyExW(
-                hive, L"SOFTWARE\\Khronos\\Vulkan\\ImplicitLayers", 0,
-                KEY_QUERY_VALUE, &key) != ERROR_SUCCESS) {
-            return false;
-        }
-        bool found = false;
-        for (DWORD index = 0; !found; ++index) {
-            wchar_t name[32768]{};
-            DWORD nameLength = static_cast<DWORD>(std::size(name));
-            DWORD type = 0;
-            DWORD enabled = 1;
-            DWORD dataLength = sizeof(enabled);
-            const LSTATUS status = RegEnumValueW(
-                key, index, name, &nameLength, nullptr, &type,
-                reinterpret_cast<BYTE*>(&enabled), &dataLength);
-            if (status == ERROR_NO_MORE_ITEMS) break;
-            if (status != ERROR_SUCCESS || type != REG_DWORD || enabled != 0)
-                continue;
-            std::wstring path(name, nameLength);
-            const size_t slash = path.find_last_of(L"\\/");
-            const std::wstring leaf =
-                slash == std::wstring::npos ? path : path.substr(slash + 1);
-            found =
-                _wcsicmp(leaf.c_str(), L"obs-vulkan64.json") == 0 &&
-                GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES;
-        }
-        RegCloseKey(key);
-        return found;
-    };
-    const bool obsLayerRegistered =
-        obsLayerRegisteredInHive(HKEY_CURRENT_USER) ||
-        obsLayerRegisteredInHive(HKEY_LOCAL_MACHINE);
-
-    std::wstring orderedLayers =
-        obsLayerRegistered
-            ? L"VK_LAYER_OBS_HOOK;VK_LAYER_TOOLSCREEN_obs_redirect"
-            : L"VK_LAYER_TOOLSCREEN_obs_redirect";
-    const DWORD existingLength =
-        GetEnvironmentVariableW(L"VK_INSTANCE_LAYERS", nullptr, 0);
-    if (existingLength > 1) {
-        std::wstring existing(existingLength, L'\0');
-        existing.resize(GetEnvironmentVariableW(
-            L"VK_INSTANCE_LAYERS", existing.data(), existingLength));
-        size_t start = 0;
-        while (start <= existing.size()) {
-            const size_t end = existing.find(L';', start);
-            const std::wstring layer = existing.substr(
-                start, end == std::wstring::npos ? std::wstring::npos
-                                                 : end - start);
-            if (!layer.empty() &&
-                _wcsicmp(layer.c_str(), L"VK_LAYER_OBS_HOOK") != 0 &&
-                _wcsicmp(
-                    layer.c_str(),
-                    L"VK_LAYER_TOOLSCREEN_obs_redirect") != 0) {
-                orderedLayers += L";" + layer;
-            }
-            if (end == std::wstring::npos) break;
-            start = end + 1;
-        }
-    }
-
-    const bool pathSet =
-        appendEnvironmentValue(L"VK_LAYER_PATH", directory, L';') &&
-        appendEnvironmentValue(L"VK_ADD_LAYER_PATH", directory, L';');
-    SetEnvironmentVariableW(kLayerHostPidVariable, std::to_wstring(GetCurrentProcessId()).c_str());
-    const bool layerSet = SetEnvironmentVariableW(
-        L"VK_INSTANCE_LAYERS", orderedLayers.c_str()) != FALSE;
-    if (!pathSet || !layerSet) {
-        LogCategory(
-            "init",
-            "[VULKAN][LAYER] Failed to enable the process-local Vulkan layer (Win32 error " +
-                std::to_string(GetLastError()) +
-                "); stock Vulkan/OBS behavior will be preserved.");
-        return false;
-    }
-    LogCategory(
-        "init",
-        "[VULKAN][LAYER] Process-local OBS redirect layer enabled before Vulkan instance/device creation: "
-        "orderedLayers=" + WideToUtf8(orderedLayers) +
-            " (first is top-most/closest to application), directory=" +
-            WideToUtf8(directory) +
-            ", obsLayerRegistered=" +
-            std::string(obsLayerRegistered ? "true" : "false") +
-            ". No registry or OBS installation state was modified.");
-    return true;
+void TrackSurface(VkSurfaceKHR surface, VkInstance instance, platform::WindowHandle window) {
+    UpdateSnapshot([&](TrackingSnapshot& s) {
+        s.surfaces[surface] = { instance, window };
+    });
 }
 
-void NotifyModuleLoaded(HMODULE module) {
-    if (!module) return;
-    wchar_t path[MAX_PATH]{};
-    if (!GetModuleFileNameW(module, path, MAX_PATH)) return;
-    std::wstring_view name(path);
-    size_t slash = name.find_last_of(L"\\/");
-    if (slash != std::wstring_view::npos) name.remove_prefix(slash + 1);
-    if (_wcsicmp(std::wstring(name).c_str(), L"vulkan-1.dll") == 0 ||
-        _wcsicmp(std::wstring(name).c_str(), L"lwjgl.dll") == 0) {
-        LogCategory("init", "[VULKAN] Observed graphics module " + WideToUtf8(std::wstring(name)) +
-                                "; awaiting proc-address resolution.");
-    }
-}
-
-FARPROC InterceptLoaderGetProcAddress(HMODULE module, LPCSTR name, FARPROC realFunction) {
-    if (!module || !name || reinterpret_cast<uintptr_t>(name) <= 0xFFFFu || !realFunction) {
-        return realFunction;
-    }
-
-    wchar_t path[MAX_PATH]{};
-    if (!GetModuleFileNameW(module, path, MAX_PATH)) return realFunction;
-    std::wstring_view moduleName(path);
-    const size_t slash = moduleName.find_last_of(L"\\/");
-    if (slash != std::wstring_view::npos) moduleName.remove_prefix(slash + 1);
-    if (_wcsicmp(std::wstring(moduleName).c_str(), L"vulkan-1.dll") != 0) {
-        return realFunction;
-    }
-
-    // The hooks are in the functions themselves. Every lookup must return the same address because Minecraft 26.x compares
-    // the ones that LWJGL and SDL got.
-    if (g_exportsHooked.load(std::memory_order_acquire)) return realFunction;
-
-    PFN_vkVoidFunction real = reinterpret_cast<PFN_vkVoidFunction>(realFunction);
-    if (strcmp(name, "vkGetInstanceProcAddr") == 0) {
-        g_realGetInstanceProcAddr.store(reinterpret_cast<PFN_vkGetInstanceProcAddr>(realFunction), std::memory_order_release);
-        if (!g_loaderCameFirst.load(std::memory_order_acquire)) {
-            Log("[VULKAN] LWJGL requested vkGetInstanceProcAddr; proc-address interception is active.");
-        }
-    }
-    return reinterpret_cast<FARPROC>(Substitute(name, real));
+LoaderHooks GetLoaderHooks() {
+    return { g_realGetInstanceProcAddr, g_realCreateInstance, &hkGetInstanceProcAddr, &hkCreateInstance };
 }
 
 PFN_vkVoidFunction LoadDeviceExtensionFunction(const char* name, VkDevice device) {
@@ -1308,7 +1038,7 @@ PFN_vkVoidFunction LoadRealFunction(const char* name, void* userData) {
 }
 
 void Shutdown() {
-    if (g_exportsHooked.exchange(false, std::memory_order_acq_rel)) MH_RemoveHookEx(kExportHookIdent, MH_ALL_HOOKS);
+    platform::vulkan::Shutdown();
     VulkanRenderer::Shutdown();
 }
 

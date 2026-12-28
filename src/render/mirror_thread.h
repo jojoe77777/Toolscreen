@@ -145,6 +145,6 @@ int GetFallbackGameHeight();
 // No fence wait needed - this is a simple and reliable fallback
 GLuint GetSafeReadTexture();
 
-// OBS redirect is now layered onto the main glBlitFramebuffer hook in dllmain.cpp.
+// OBS redirect is now layered onto the main glBlitFramebuffer hook (render/game_viewport.cpp).
 
 

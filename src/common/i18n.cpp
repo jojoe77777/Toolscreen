@@ -1,6 +1,7 @@
 #include "i18n.h"
 
-#include "platform/resource.h"
+#include "platform/resources.h"
+#include "platform/ui_support.h"
 #include "utils.h"
 
 #include <atomic>
@@ -35,57 +36,31 @@ inline std::unordered_map<std::string, std::string, TransparentStringHash, Trans
 
 constexpr const char* kPrimaryLocale = "en";
 
-HMODULE GetCurrentModuleHandle() {
-    HMODULE hModule = nullptr;
-    GetModuleHandleExW(
-        GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-        (LPCWSTR)&GetCurrentModuleHandle, &hModule
-    );
-    if (!hModule) {
-        throw std::runtime_error("GetModuleHandleExW failed");
-    }
-    return hModule;
-}
-
-const LPWSTR GetTranslationResourceName(const std::string& lang) {
-    static const std::unordered_map<std::string, LPWSTR> langToResName = {
-        {kPrimaryLocale, MAKEINTRESOURCEW(IDR_LANG_EN)},
-        {"zh_CN", MAKEINTRESOURCEW(IDR_LANG_ZH_CN)},
-        {"zh_TW", MAKEINTRESOURCEW(IDR_LANG_ZH_TW)},
-        {"pt_BR", MAKEINTRESOURCEW(IDR_LANG_PT_BR)},
+int GetTranslationResourceId(const std::string& lang) {
+    static const std::unordered_map<std::string, int> langToResId = {
+        {kPrimaryLocale, IDR_LANG_EN},
+        {"zh_CN", IDR_LANG_ZH_CN},
+        {"zh_TW", IDR_LANG_ZH_TW},
+        {"pt_BR", IDR_LANG_PT_BR},
     };
 
-    const auto it = langToResName.find(lang);
-    if (it == langToResName.end()) {
+    const auto it = langToResId.find(lang);
+    if (it == langToResId.end()) {
         throw std::runtime_error("Unsupported language: " + lang);
     }
     return it->second;
 }
 
-nlohmann::json LoadTranslationResource(const std::string& lang) {
-    HMODULE hModule = GetCurrentModuleHandle();
-
-    HRSRC resSrc = FindResourceW(hModule, GetTranslationResourceName(lang), RT_RCDATA);
-    if (!resSrc) {
+nlohmann::json ParseJsonResource(int resourceId) {
+    const std::span<const unsigned char> resource = platform::GetEmbeddedResource(resourceId);
+    if (resource.empty()) {
         throw std::runtime_error("FindResourceW failed");
     }
+    return nlohmann::json::parse(resource.begin(), resource.end());
+}
 
-    HGLOBAL resHandle = LoadResource(hModule, resSrc);
-    if (!resHandle) {
-        throw std::runtime_error("LoadResource failed");
-    }
-
-    auto* const resPtr = LockResource(resHandle);
-    if (!resPtr) {
-        throw std::runtime_error("LockResource failed");
-    }
-
-    const auto resSize = SizeofResource(hModule, resSrc);
-    if (resSize == 0) {
-        throw std::runtime_error("SizeofResource failed");
-    }
-
-    nlohmann::json loadedJson = nlohmann::json::parse((const char*)resPtr, (const char*)resPtr + resSize);
+nlohmann::json LoadTranslationResource(const std::string& lang) {
+    nlohmann::json loadedJson = ParseJsonResource(GetTranslationResourceId(lang));
     if (!loadedJson.is_object()) {
         throw std::runtime_error("Translation JSON must be an object");
     }
@@ -97,29 +72,7 @@ nlohmann::json LoadTranslationResource(const std::string& lang) {
 
 void LoadLangs() {
     try {
-        HMODULE hModule = GetCurrentModuleHandle();
-
-        HRSRC resSrc = FindResourceW(hModule, MAKEINTRESOURCEW(IDR_LANG_LANGS), RT_RCDATA);
-        if (!resSrc) {
-            throw std::exception("FindResourceW failed");
-        }
-
-        HGLOBAL resHandle = LoadResource(hModule, resSrc);
-        if (!resHandle) {
-            throw std::exception("LoadResource failed");
-        }
-
-        auto* const resPtr = LockResource(resHandle);
-        if (!resPtr) {
-            throw std::exception("LockResource failed");
-        }
-
-        const auto resSize = SizeofResource(hModule, resSrc);
-        if (resSize == 0) {
-            throw std::exception("SizeofResource failed");
-        }
-
-        g_langsJson = nlohmann::json::parse((const char*)resPtr, (const char*)resPtr + resSize);
+        g_langsJson = ParseJsonResource(IDR_LANG_LANGS);
     } catch (const std::exception& e) {
         Log(std::string("Failed to load language list: ") + e.what());
     }
@@ -137,6 +90,11 @@ bool LoadTranslation(const std::string& lang) {
             for (auto& [key, value] : localeTranslationJson.items()) {
                 loadedTranslationJson[key] = std::move(value);
             }
+        }
+
+        for (const platform::TextOverride& text : platform::GetTextOverrides()) {
+            const nlohmann::json replacement = loadedTranslationJson.value(text.replacementKey, nlohmann::json());
+            if (replacement.is_string()) { loadedTranslationJson[text.key] = replacement; }
         }
 
         g_translationJson = std::move(loadedTranslationJson);

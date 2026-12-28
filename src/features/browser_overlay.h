@@ -1,15 +1,15 @@
 #pragma once
 
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-
+#include "features/browser_overlay_status.h"
 #include "gui/gui.h"
 #include <GL/glew.h>
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <string>
 #include <vector>
+
+inline constexpr std::size_t kBrowserOverlayMaxFrameBytes = 100ull * 1024ull * 1024ull; // A frame has to be smaller
 
 // Starts the address with "https://" ("http://" for this PC and plain IP addresses) if it only lacks that, like
 // "twitch.tv/name". Empty for anything else.
@@ -22,28 +22,6 @@ template <typename Map> typename Map::iterator NextBrowserOverlayInTurn(Map& pen
     auto it = pending.upper_bound(lastServed);
     return it != pending.end() ? it : pending.begin();
 }
-
-// What the browser of an overlay is doing. Unknown until the browser thread has picked the overlay up.
-enum class BrowserOverlayStatus {
-    Unknown,
-    Starting,
-    Loading,
-    Loaded,
-    InvalidAddress,
-    AddressNotFound,
-    CannotConnect,
-    TimedOut,
-    BadCertificate,
-    HttpError,
-    LoadFailed,
-    WebViewFailed,
-    BrowserExited,
-};
-
-struct BrowserOverlayStatusInfo {
-    BrowserOverlayStatus status = BrowserOverlayStatus::Unknown;
-    int code = 0; // The HTTP status for HttpError, the WebView2 or Windows error for the other failures
-};
 
 struct BrowserOverlayTextureFrame {
     GLuint textureId = 0;

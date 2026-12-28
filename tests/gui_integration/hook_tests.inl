@@ -245,6 +245,25 @@ void RunHookPresentBlitWithoutDirectStateAccessTest(TestRunMode runMode = TestRu
     for (const GameVersion& version : { GameVersion(1, 21, 4), GameVersion(1, 21, 5), GameVersion(1, 21, 11), GameVersion(26, 1, 0) }) {
         Expect(present(version) == placed, "The presented frame should be placed where the mode is shown.");
     }
+
+    // 26.2 and newer read only the part that fits in the window. The whole texture has to be shown, with and without the
+    // functions of OpenGL 4.5 to ask for its size.
+    glBindTexture(GL_TEXTURE_2D, 0);
+    for (const bool directStateAccess : { true, false }) {
+        const auto previousQuery = __glewGetNamedFramebufferAttachmentParameteriv;
+        if (!directStateAccess) { __glewGetNamedFramebufferAttachmentParameteriv = nullptr; }
+        ScopeExit restoreQuery([&] { __glewGetNamedFramebufferAttachmentParameteriv = previousQuery; });
+        if (directStateAccess && !previousQuery) { continue; }
+        g_gameVersion = GameVersion(26, 2, 0);
+        g_capturedBlit = {};
+        hkglBlitFramebuffer(0, 0, 320, 120, 0, 0, 320, 120, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+        Expect(g_capturedBlit == placed, std::string("The whole frame should be shown ") + (directStateAccess ? "with" : "without") +
+                                             " direct state access.");
+        GLint boundTexture = 0;
+        glGetIntegerv(GL_TEXTURE_BINDING_2D, &boundTexture);
+        Expect(boundTexture == 0 && glGetError() == GL_NO_ERROR, "Asking for the size must not change the game's OpenGL state.");
+    }
+
     glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
     Expect(present(GameVersion(1, 21, 5)) == unchanged, "A blit from the window itself is not the game's frame.");
 }
@@ -414,6 +433,134 @@ void RunHookViewportBeforeFirstFrameTest(TestRunMode runMode = TestRunMode::Auto
 #endif
 }
 
+static int s_presentTestCalls = 0;
+static int s_presentTestThrows = 0;
+static std::string s_presentTestModeId;
+static GLint s_presentTestProgram = 0;
+
+// Runs frames through the wglSwapBuffers hook. Each of them has to present exactly once, drawn or not.
+void RunHookOpenGlFramePresentsOnceTest(TestRunMode runMode = TestRunMode::Automated) {
+    DummyWindow window(kWindowWidth, kWindowHeight, runMode == TestRunMode::Visual);
+    if (!window.hasModernGL()) { std::cout << "SKIP (no GL 3.3+)" << std::endl; return; }
+    ResetGlobalTestState(PrepareCaseDirectory("hook_opengl_frame_presents_once"));
+    g_showGui.store(false);
+    const HWND hwnd = window.hwnd();
+    const HDC hdc = GetDC(hwnd);
+    const LONG_PTR originalProc = GetWindowLongPtrW(hwnd, GWLP_WNDPROC);
+    const HWND previousSubclassed = g_subclassedHwnd.exchange(nullptr);
+    const WNDPROC previousOriginal = g_originalWndProc;
+    g_originalWndProc = nullptr;
+    g_logicThreadRunning.store(true); // Keeps the frame from starting it.
+    int libraryWindow = 0;
+    ScopeExit cleanup([&] {
+        ClearTrackedGlfwWindow(&libraryWindow, hwnd);
+        CleanupGPUResources();
+        SetWindowLongPtrW(hwnd, GWLP_WNDPROC, originalProc);
+        g_originalWndProc = previousOriginal;
+        g_subclassedHwnd.store(previousSubclassed);
+        owglSwapBuffers = nullptr;
+        g_isShuttingDown.store(false);
+        g_logicThreadRunning.store(false);
+        g_configLoaded.store(false);
+        g_configLoadFailed.store(false);
+        g_glewLoaded.store(false);
+        platform::CloseFrameTimer();
+        SetRenderBackendForTests(RenderBackend::Unknown);
+        ReleaseDC(hwnd, hdc);
+    });
+    owglSwapBuffers = [](HDC) -> BOOL {
+        ++s_presentTestCalls;
+        s_presentTestModeId = g_lastFrameModeIdBuffers[g_lastFrameModeIdIndex.load()];
+        glGetIntegerv(GL_CURRENT_PROGRAM, &s_presentTestProgram);
+        if (s_presentTestThrows-- > 0) { throw std::runtime_error("present"); }
+        Sleep(20);
+        return TRUE;
+    };
+    const auto swap = [&](const char* state, int expected = 1) {
+        s_presentTestCalls = 0;
+        const BOOL result = hkwglSwapBuffers(hdc);
+        Expect(result == TRUE && s_presentTestCalls == expected,
+               std::string("Expected another number of presents ") + state + ": " + std::to_string(s_presentTestCalls));
+    };
+
+    swap("for a window that is not the game's");
+    Expect(!g_glewLoaded.load() && GetRenderBackend() == RenderBackend::Unknown, "Another window must not start the OpenGL renderer.");
+
+    TrackGlfwWindow(&libraryWindow, hwnd, false, GetCurrentThreadId());
+    swap("before the config is loaded");
+    Expect(g_glewLoaded.load() && GetRenderBackend() == RenderBackend::OpenGL && g_welcomeToastVisible.load(),
+           "The game's first frame should start the OpenGL renderer.");
+    Expect(g_subclassedHwnd.load() == nullptr, "Without a config the frame should leave the window alone.");
+
+    RECT client{};
+    GetClientRect(hwnd, &client);
+    ModeConfig mode;
+    mode.id = "Fullscreen";
+    mode.width = mode.manualWidth = client.right;
+    mode.height = mode.manualHeight = client.bottom;
+    ModeConfig thin = mode;
+    thin.id = "Thin";
+    thin.width = thin.manualWidth = 300;
+    g_config = Config();
+    g_config.defaultMode = mode.id;
+    g_config.modes = { mode, thin };
+    g_config.fpsLimit = 10;
+    PublishConfigSnapshot();
+    const auto publishMode = [](const std::string& id) {
+        std::lock_guard<std::mutex> lock(g_modeIdMutex);
+        g_currentModeId = id;
+        PublishCurrentModeIdBuffer(id);
+    };
+    publishMode(mode.id);
+    g_configLoaded.store(true);
+    Expect(platform::CreateFrameTimer(), "Expected the timer of the FPS limit.");
+
+    swap("for a drawn frame");
+    Expect(s_presentTestModeId == mode.id, "The mode of the frame should be stored before the present.");
+    Expect(g_glInitialized.load() && g_minecraftHwnd.load() == hwnd && g_subclassedHwnd.load() == hwnd,
+           "The first drawn frame should set up the renderer and the window.");
+
+    const GLuint program = CreateShaderProgram("#version 330 core\nvoid main() { gl_Position = vec4(0.0); }",
+                                               "#version 330 core\nout vec4 color;\nvoid main() { color = vec4(1.0); }");
+    glUseProgram(program);
+    publishMode(thin.id);
+    swap("after a mode switch");
+    glUseProgram(0);
+    glDeleteProgram(program);
+    Expect(s_presentTestModeId == thin.id && !g_isTransitioningMode.load(), "The frame after a mode switch should complete the switch.");
+    Expect(program != 0 && s_presentTestProgram == static_cast<GLint>(program), "The game's OpenGL state should be back before the present.");
+
+    // The best of several, since other programs can slow down single frames.
+    double frameMs = 1000.0;
+    double presentMs = 1000.0;
+    const auto start = std::chrono::steady_clock::now();
+    for (int i = 0; i < 6; ++i) {
+        swap("with an FPS limit");
+        if (i == 0) { continue; } // It comes late after the frames above, so it does not wait.
+        frameMs = (std::min)(frameMs, g_lastFrameTimeMs.load());
+        presentMs = (std::min)(presentMs, g_originalFrameTimeMs.load());
+    }
+    const std::chrono::duration<double, std::milli> elapsed = std::chrono::steady_clock::now() - start;
+    Expect(elapsed.count() > 450.0, "Expected the FPS limit to hold back the frames: " + std::to_string(elapsed.count()) + " ms.");
+    Expect(presentMs > 15.0 && presentMs < 60.0, "Expected the time of the present alone: " + std::to_string(presentMs) + " ms.");
+    Expect(frameMs < 20.0, "The time of a frame must not contain the wait for the FPS limit: " + std::to_string(frameMs) + " ms.");
+
+    s_presentTestThrows = 1;
+    swap("after an exception in the present", 2);
+    s_presentTestThrows = 0;
+
+    g_isShuttingDown.store(true);
+    swap("during the exit");
+    g_isShuttingDown.store(false);
+
+    g_configLoaded.store(false);
+    g_configLoadFailed.store(true);
+    g_minecraftHwnd.store(nullptr);
+    Expect(window.PrepareRenderSurface(), "GUI integration test window closed unexpectedly.");
+    swap("for the error screen");
+    Expect(g_minecraftHwnd.load() == hwnd, "The error screen needs the game window for its buttons.");
+}
+
 static WNDPROC s_chainedTestNextProc = nullptr;
 static int s_chainedTestCalls = 0;
 
@@ -485,7 +632,7 @@ void RunHookSdlDisplayChangeResendsModeSizeTest(TestRunMode runMode = TestRunMod
         std::array<int32_t, 2> size{};
         std::memcpy(&type, event, sizeof(type));
         std::memcpy(size.data(), static_cast<const uint8_t*>(event) + 20, sizeof(size));
-        if (type == kPixelSizeChanged) { s_sdlTestPixelSizes.push_back(size); }
+        if (type == kPixelSizeChanged && IsPushingSdlGameWindowResize()) { s_sdlTestPixelSizes.push_back(size); }
         return true;
     });
     ScopeExit cleanup([] { SetSdlGameWindowForTest(nullptr, nullptr); });
@@ -498,6 +645,7 @@ void RunHookSdlDisplayChangeResendsModeSizeTest(TestRunMode runMode = TestRunMod
 
     resize();
     Expect(takeSizes() == modeSizeOnce, "Expected a resize to send the game the mode size.");
+    Expect(!IsPushingSdlGameWindowResize(), "Expected later events not to count as part of the resize.");
     resize();
     Expect(takeSizes().empty(), "Expected the same size not to be sent again.");
 
@@ -515,12 +663,12 @@ void RunHookSdlDisplayChangeResendsModeSizeTest(TestRunMode runMode = TestRunMod
 }
 
 // Minecraft centers the mouse in the mode's size. A point outside the window makes SDL3 drop the mouse at the next click.
+// SDL counts in points on macOS, so it runs with two pixels per point too.
 void RunHookSdlGrabbedMouseStaysInWindowTest(TestRunMode runMode = TestRunMode::Automated) {
     DummyWindow window(kWindowWidth, kWindowHeight, runMode == TestRunMode::Visual);
     PrepareRebindRuntimeCase("hook_sdl_grabbed_mouse_stays_in_window", {});
     PublishTestHotkeys({}, "Thin");
     const HWND hwnd = window.hwnd();
-    SetSdlGameWindowForTest(hwnd, [](void*) { return true; });
     ScopeExit cleanup([previousWindow = g_lastSdlCursorWindow.load(), previousGrabbed = g_nativeCursorGrabbed.load(),
                        previousHwnd = g_minecraftHwnd.load()] {
         SetSdlGameWindowForTest(nullptr, nullptr);
@@ -533,8 +681,10 @@ void RunHookSdlGrabbedMouseStaysInWindowTest(TestRunMode runMode = TestRunMode::
     RECT client{};
     GetClientRect(hwnd, &client);
     using Point = std::pair<float, float>;
+    float density = 1.0f;
     const auto isWindowCenter = [&] {
-        return std::abs(g_sdlMouseForTest.first - client.right / 2.0f) <= 1.0f && std::abs(g_sdlMouseForTest.second - client.bottom / 2.0f) <= 1.0f;
+        return std::abs(g_sdlMouseForTest.first * density - client.right / 2.0f) <= 1.0f &&
+               std::abs(g_sdlMouseForTest.second * density - client.bottom / 2.0f) <= 1.0f;
     };
     const auto warp = [&](const Point& point) { hkSdlWarpMouseInWindow(hwnd, point.first, point.second); };
     const auto check = [&](const Point& gamePoint, const std::string& when) {
@@ -543,34 +693,39 @@ void RunHookSdlGrabbedMouseStaysInWindowTest(TestRunMode runMode = TestRunMode::
         Expect(g_sdlMouseEventForTest == gamePoint, "Expected the game to get its own point " + when + ".");
     };
 
-    for (const auto& [width, height] : { std::pair{ 384, 16384 }, std::pair{ 400, 300 }, std::pair{ 8000, 200 } }) {
-        for (ModeConfig& mode : g_config.modes) {
-            if (mode.id == "Thin") { mode.width = width; mode.height = height; }
-        }
-        PublishConfigSnapshot();
-        (void)SwitchToMode("Fullscreen", "test", true); // The size of a mode is read when it starts.
-        (void)SwitchToMode("Thin", "test", true);
-        const Point center{ width / 2.0f, height / 2.0f };
-        const std::string size = " in a " + std::to_string(width) + "x" + std::to_string(height) + " mode";
-        warp(center);
-        check(center, "before the grab" + size);
-        (void)hkSdlSetWindowRelativeMouseMode(hwnd, true);
-        check(center, "after the grab" + size);
-        warp(center);
-        (void)hkSdlSetWindowRelativeMouseMode(hwnd, true);
-        check(center, "after a resize while grabbed" + size);
-        warp(center);
-        (void)hkSdlSetWindowRelativeMouseMode(hwnd, false);
-        check(center, "after the release" + size);
+    for (const bool usesPoints : { false, true }) {
+        density = usesPoints ? 2.0f : 1.0f;
+        SetSdlGameWindowForTest(hwnd, [](void*) { return true; }, usesPoints ? +[](void*) { return 2.0f; } : nullptr);
+        for (const auto& [width, height] : { std::pair{ 384, 16384 }, std::pair{ 400, 300 }, std::pair{ 8000, 200 } }) {
+            for (ModeConfig& mode : g_config.modes) {
+                if (mode.id == "Thin") { mode.width = width; mode.height = height; }
+            }
+            PublishConfigSnapshot();
+            (void)SwitchToMode("Fullscreen", "test", true); // The size of a mode is read when it starts.
+            (void)SwitchToMode("Thin", "test", true);
+            const Point center{ width / 2.0f / density, height / 2.0f / density };
+            const std::string size = " in a " + std::to_string(width) + "x" + std::to_string(height) + " mode" +
+                                     (usesPoints ? " with two pixels per point" : "");
+            warp(center);
+            check(center, "before the grab" + size);
+            (void)hkSdlSetWindowRelativeMouseMode(hwnd, true);
+            check(center, "after the grab" + size);
+            warp(center);
+            (void)hkSdlSetWindowRelativeMouseMode(hwnd, true);
+            check(center, "after a resize while grabbed" + size);
+            warp(center);
+            (void)hkSdlSetWindowRelativeMouseMode(hwnd, false);
+            check(center, "after the release" + size);
 
-        POINT origin{};
-        ClientToScreen(hwnd, &origin);
-        Point global;
-        (void)hkSdlGetGlobalMouseState(&global.first, &global.second);
-        const Point asked{ global.first - origin.x, global.second - origin.y };
-        Expect(std::abs(asked.first - center.first) <= width / 100 + 2 && std::abs(asked.second - center.second) <= height / 100 + 2,
-               "Expected the game to find the cursor in the center" + size + ", got " + std::to_string(asked.first) + "," +
-                   std::to_string(asked.second) + ".");
+            POINT origin{};
+            ClientToScreen(hwnd, &origin);
+            Point global;
+            (void)hkSdlGetGlobalMouseState(&global.first, &global.second);
+            const Point asked{ global.first - origin.x / density, global.second - origin.y / density };
+            Expect(std::abs(asked.first - center.first) <= width / 100 + 2 && std::abs(asked.second - center.second) <= height / 100 + 2,
+                   "Expected the game to find the cursor in the center" + size + ", got " + std::to_string(asked.first) + "," +
+                       std::to_string(asked.second) + ".");
+        }
     }
 }
 

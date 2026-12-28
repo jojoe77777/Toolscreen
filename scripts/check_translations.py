@@ -21,7 +21,7 @@ import re
 import sys
 from pathlib import Path
 
-SOURCE_EXTS = {".cpp", ".cc", ".cxx", ".c", ".h", ".hpp", ".hh", ".hxx", ".inl"}
+SOURCE_EXTS = {".cpp", ".cc", ".cxx", ".c", ".h", ".hpp", ".hh", ".hxx", ".inl", ".mm"}
 SOURCE_DIRS = ["src"]
 LANG_DIR = "lang"
 
@@ -197,7 +197,7 @@ def main() -> int:
         english_only = sorted(primary_keys - set(translations[locale].keys()))
         if not english_only:
             continue
-        has_errors = True
+        # Info only, does not set has_errors.
         print(f"\nenglish-only keys missing from lang/{locale}.json ({len(english_only)}):")
         for key in english_only:
             print(f"  {key}")

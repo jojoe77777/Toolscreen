@@ -115,7 +115,7 @@ if (BeginSelectableSettingsNestedTabItem(trc("tabs.images"))) {
             }
             ImGui::SameLine();
             if (ImGui::Button((tr("button.browse") + "##img_" + img.name).c_str())) {
-                ImagePickerResult result = OpenImagePickerAndValidate(g_minecraftHwnd.load(), g_toolscreenPath, g_toolscreenPath);
+                ImagePickerResult result = OpenImagePickerAndValidate(g_toolscreenPath, g_toolscreenPath);
 
                 if (result.completed) {
                     if (result.success) {
@@ -146,9 +146,11 @@ if (BeginSelectableSettingsNestedTabItem(trc("tabs.images"))) {
             ;
             if (ImGui::SliderFloat(trc("label.opacity"), &img.opacity, 0.0f, 1.0f)) g_configIsDirty = true;
             if (ImGui::Checkbox(trc("images.pixelated_scaling"), &img.pixelatedScaling)) g_configIsDirty = true;
-            if (ImGui::Checkbox(trc("images.only_on_my_screen"), &img.onlyOnMyScreen)) g_configIsDirty = true;
-            if (ImGui::IsItemHovered()) {
-                ImGui::SetTooltip(trc("images.tooltip.only_on_my_screen"));
+            if (ShowSeparateCapture(img.onlyOnMyScreen)) {
+                if (ImGui::Checkbox(trc("images.only_on_my_screen"), &img.onlyOnMyScreen)) g_configIsDirty = true;
+                if (ImGui::IsItemHovered()) {
+                    ImGui::SetTooltip(trc("images.tooltip.only_on_my_screen"));
+                }
             }
 
             ImGui::Columns(2, "img_render", false);

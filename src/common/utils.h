@@ -16,10 +16,13 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
-#include <windows.h>
 
 #include "gui/gui.h"
 #include "features/game_state_source.h"
+#include "platform/paths.h"
+#include "platform/platform_types.h"
+#include "platform/process.h"
+#include "platform/text.h"
 
 // Config access: Reader threads use GetConfigSnapshot() for safe, lock-free access.
 // g_config is the mutable draft, only touched by the GUI/main thread.
@@ -245,7 +248,7 @@ struct MirrorInstance {
 };
 
 struct LogInstanceInfo {
-    DWORD processId = 0;
+    uint32_t processId = 0;
     uint64_t processStartFileTime = 0;
     std::wstring logFilePath;
 };
@@ -254,7 +257,7 @@ struct LogSession {
     std::wstring logsDirectory;
     std::wstring logFilePath;
     std::wstring ownerFilePath;
-    DWORD processId = 0;
+    uint32_t processId = 0;
     uint64_t processStartFileTime = 0;
     size_t slotIndex = 0;
     std::vector<LogInstanceInfo> otherOpenInstances;
@@ -322,18 +325,15 @@ extern Config g_config;
 extern std::atomic<bool> g_allImagesLoaded;
 extern std::mutex g_decodedImagesMutex;
 extern std::vector<DecodedImageData> g_decodedImagesQueue;
-extern std::atomic<HWND> g_minecraftHwnd;
 // Latched once the game window has existed for 2 seconds. Until then
 // only the Vulkan context capture path may run; every other hook stays inert.
 extern std::atomic<bool> g_gameWindowHooksReady;
 extern std::string g_gameStateBuffers[2];
 extern std::atomic<int> g_currentGameStateIndex;
 extern std::mutex g_hotkeyMainKeysMutex;
-extern std::atomic<HCURSOR> g_specialCursorHandle;
 
 void Log(const std::string& message);
 void Log(const std::wstring& message);
-void APIENTRY BindTextureDirect(GLenum target, GLuint texture);
 void InvalidateTrackedGameTextureId(bool clearSwapThread = false, bool clearCachedTexture = true);
 
 bool AcquireLatestLogSession(const std::wstring& logsDirectory, LogSession& outSession);
@@ -353,12 +353,6 @@ void ReleaseHeldInitLines(bool write);
 // Writes the newest waiting "init" line to the log at once.
 void LogLastHeldInitLine();
 
-std::wstring Utf8ToWide(const std::string& utf8_string);
-std::string WideToUtf8(const std::wstring& wstr);
-// The Windows message for an error code as UTF-8. std::error_code::message() returns ANSI text.
-std::string WindowsErrorText(DWORD error);
-// Empty when the variable is not set. getenv would lose characters outside the ANSI code page.
-std::wstring GetEnvironmentVariableWide(const wchar_t* name);
 std::string SanitizePathForDisplay(const std::string& path);
 std::wstring SanitizePathForDisplay(const std::wstring& path);
 // Hides the values of launcher arguments such as --accessToken and --username in a command line or log text.
@@ -369,13 +363,12 @@ void FindPlayer(const std::string& text, std::set<std::string>& names, std::set<
 // Replaces them in a log, and the network addresses of players who joined or left. Names count as whole words only.
 std::string HidePlayer(const std::string& text, const std::set<std::string>& names, const std::set<std::string>& uuids);
 std::string FileNameForDisplay(const std::string& path);
-std::wstring GetToolscreenPath();
 // Flushes queued log lines, giving up if the log file lock is not free within lockTimeoutMs.
 void FlushLogsBestEffort(int lockTimeoutMs);
 
 bool CompressFileToGzip(const std::wstring& srcPath, const std::wstring& dstPath);
 
-inline std::string GetKeyComboString(const std::vector<DWORD>& keys) {
+inline std::string GetKeyComboString(const std::vector<KeyCode>& keys) {
     std::string keyStr;
     for (size_t k = 0; k < keys.size(); ++k) {
         keyStr += VkToString(keys[k]);
@@ -401,24 +394,11 @@ inline int GetCenteredAxisOffset(int containerSize, int contentSize) {
     return containerSize / 2 - contentSize / 2;
 }
 
-bool GetMonitorRectForWindow(HWND hwnd, RECT& outRect);
-bool GetMonitorSizeForWindow(HWND hwnd, int& outW, int& outH);
-bool GetWindowClientRectInScreen(HWND hwnd, RECT& outRect);
-bool IsWindowInForegroundTree(HWND hwnd);
-BOOL ClipCursorDirect(const RECT* lpRect);
-bool ApplyConfineCursorToGameWindow();
-void ApplyDeferredGuiCursorModeAfterClose();
-void FinalizeGuiCursorStateAfterClose();
-void InvokeCapturedGlfwResizeCallbacks(HWND destinationHwnd, int width, int height);
-void ClearCapturedGlfwResizeCallbacks(HWND destroyedHwnd = NULL);
-void ClearCapturedSdlWindow(HWND destroyedHwnd = NULL);
+bool GetMonitorSizeForWindow(platform::WindowHandle window, int& outW, int& outH);
 
-UINT GetToolscreenBorderlessToggleMessageId();
 void RememberRequestedWindowClientResize(int width, int height);
-bool RequestWindowClientResize(HWND hwnd, int width, int height, const char* source = nullptr);
 bool GetRecentRequestedWindowClientResizes(int& outCurrentW, int& outCurrentH, int& outPreviousW, int& outPreviousH);
-bool CenterWindowedRestoreOnCurrentMonitor(HWND hwnd, const char* source = nullptr);
-void ToggleBorderlessWindowedFullscreen(HWND hwnd);
+void RequestCurrentModeClientResizeSync(platform::WindowHandle window, const char* source);
 bool IsCursorVisible();
 // True while the game leaves the cursor to the player, as in menus. Input uses this rather than IsCursorVisible: from
 // 26.4 on, Minecraft hides the cursor in menus after keyboard navigation, without grabbing it.
@@ -466,26 +446,11 @@ void InvalidateLatestGameViewportSize();
 void SetLatestGameViewportSizeForTests(int width, int height);
 #endif
 
-GLuint CompileShader(GLenum type, const char* source);
-GLuint CreateShaderProgram(const char* vert, const char* frag);
-
 void LoadImageAsync(DecodedImageData::Type type, std::string id, std::string path, const std::wstring& toolscreenPath);
 // Drops the result of loads that are still decoding, for an image that was removed.
 void CancelImageLoad(DecodedImageData::Type type, const std::string& id);
 void CancelAllImageLoads();
 void LoadAllImages();
-
-bool MatchesConfiguredInputKeyEvent(DWORD incomingVk, DWORD incomingRawVk, DWORD configuredKey);
-bool IsConfiguredInputKeyDown(DWORD key);
-
-bool CheckHotkeyMatch(const std::vector<DWORD>& keys, WPARAM wParam, const std::vector<DWORD>& exclusionKeys = {},
-                      bool skipLiveKeyStateChecks = false, size_t minKeyCount = 0, WPARAM rawWParam = 0,
-                      bool hasIncomingKeyState = false, bool incomingIsKeyDown = false, bool skipExclusionChecks = false,
-                      bool isReleaseHotkey = false);
-
-// Translated description of the hotkey that already uses these keys, or an empty string. excludeLabel is one of the fixed names in here.
-std::string FindHotkeyConflict(const std::vector<DWORD>& newKeys, const std::string& excludeLabel);
-
 
 void GetRelativeCoords(const std::string& type, int relX, int relY, int w, int h, int containerW, int containerH, int& outX, int& outY);
 void GetRelativeCoordsForImage(const std::string& type, int relX, int relY, int w, int h, int containerW, int containerH, int& outX,
@@ -514,37 +479,7 @@ void ScreenDeltaToMirrorConfigDelta(const std::string& relativeTo,
 // Mirror output offsets are screen pixels, even when the game is stretched. Only capture zones use game pixels.
 void ScreenDeltaToMirrorOutputDelta(const std::string& relativeTo, int screenDx, int screenDy, int& outConfigDx, int& outConfigDy);
 
-bool IsMouseButtonVk(DWORD vk);
-// Turns the left mouse button into the right one and back. Leaves every other key as it is.
-DWORD SwapLeftRightMouseButton(DWORD vk);
-// GetAsyncKeyState reads the physical mouse buttons, but window messages and hotkeys name them after the Windows setting that
-// swaps them. This takes such a name.
-SHORT GetLogicalAsyncKeyState(DWORD vk);
-bool IsPrimaryMouseButtonDown();
-
-DWORD WINAPI FileMonitorThread(LPVOID lpParam);
-DWORD WINAPI ImageMonitorThread(LPVOID lpParam);
-
-class SE_Exception : public std::exception {
-  public:
-    SE_Exception(unsigned int code, EXCEPTION_POINTERS* info) : m_code(code), m_info(info) {}
-
-    unsigned int getCode() const { return m_code; }
-    EXCEPTION_POINTERS* getInfo() const { return m_info; }
-
-    const char* what() const noexcept override {
-        static char buffer[128];
-        snprintf(buffer, sizeof(buffer), "Structured Exception: 0x%08X", m_code);
-        return buffer;
-    }
-
-  private:
-    unsigned int m_code;
-    EXCEPTION_POINTERS* m_info;
-};
+void FileMonitorThread();
+void ImageMonitorThread();
 
 void LogException(const std::string& context, const std::exception& e);
-void LogException(const std::string& context, DWORD exceptionCode, EXCEPTION_POINTERS* exceptionInfo = nullptr);
-void InstallGlobalExceptionHandlers();
-LONG WINAPI CustomUnhandledExceptionFilter(EXCEPTION_POINTERS* exceptionInfo);
-void SEHTranslator(unsigned int code, EXCEPTION_POINTERS* info);

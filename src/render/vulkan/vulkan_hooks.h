@@ -1,9 +1,9 @@
 #pragma once
 
-#define VK_USE_PLATFORM_WIN32_KHR
+#include "platform/platform_types.h"
+
 #define VK_NO_PROTOTYPES
 #include <vulkan/vulkan.h>
-#include <Windows.h>
 
 #include <atomic>
 #include <chrono>
@@ -97,19 +97,19 @@ struct SwapchainMetadata {
     VkExtent2D extent{};
     VkImageUsageFlags usage = 0;
     uint32_t minImageCount = 0;
-    // The HWND is captured from the exact VkSurfaceKHR supplied when this
+    // The window is captured from the exact VkSurfaceKHR supplied when this
     // swapchain was created.  It is intentionally not inferred from the
     // foreground window: early startup can have splash/helper windows in the
     // same process.
-    HWND hwnd = NULL;
+    platform::WindowHandle window = nullptr;
     std::vector<VkImage> images;
-    // Stands for a DXGI swapchain (see TrackingSnapshot::dxgiPresentImages). There is no VkSwapchainKHR then.
-    bool dxgi = false;
+    // Stands for a DXGI swapchain (see TrackingSnapshot::indirectPresentImages). There is no VkSwapchainKHR then.
+    bool presentedIndirectly = false;
 };
 
 struct SurfaceMetadata {
     VkInstance instance = VK_NULL_HANDLE;
-    HWND hwnd = NULL;
+    platform::WindowHandle window = nullptr;
 };
 
 struct QueueMetadata {
@@ -131,7 +131,7 @@ struct TrackingSnapshot {
     std::unordered_map<VkSwapchainKHR, SwapchainMetadata> swapchains;
     // Minecraft 26.4+ can present through DXGI. Its final blit then goes into a Direct3D 12 texture imported as a
     // VkImage, which Direct3D copies to the back buffer.
-    std::unordered_map<VkImage, SwapchainMetadata> dxgiPresentImages;
+    std::unordered_map<VkImage, SwapchainMetadata> indirectPresentImages;
     std::unordered_map<VkSurfaceKHR, SurfaceMetadata> surfaces;
     std::unordered_map<VkQueue, QueueMetadata> queues;
     std::unordered_map<VkCommandPool, VkDevice> commandPools;
@@ -140,26 +140,26 @@ struct TrackingSnapshot {
     std::unordered_map<VkCommandBuffer, uint32_t> commandBufferFamilies;
 };
 
-// True for the image Minecraft imports from Direct3D 12 to present through DXGI.
-bool IsDxgiPresentImage(const VkImageCreateInfo& info);
-// With DXGI no VkSurfaceKHR names the window. Mods can open windows of their own, so this stays with the one Toolscreen
-// already renders in for as long as it lives.
-HWND FindDxgiPresentWindow();
 void AddInstance(TrackingSnapshot& snapshot, VkInstance instance);
 void RemoveInstance(TrackingSnapshot& snapshot, VkInstance instance);
 
-// Holds the ID of the process that turned on the Vulkan layer. Programs it starts inherit the variable.
-inline constexpr wchar_t kLayerHostPidVariable[] = L"TOOLSCREEN_LAYER_HOST_PID";
-
 std::shared_ptr<const TrackingSnapshot> GetSnapshot();
-// Hooks vulkan-1.dll if it is already loaded; normally it is not. Call before GetProcAddress is hooked.
-bool HookLoadedVulkanLoader();
 // Call every few seconds. Logs once that a game window has used Vulkan for some time without Toolscreen seeing it.
 bool WarnIfGameVulkanWasMissed(bool gameWindowUsesVulkan, std::chrono::steady_clock::time_point now);
-bool EnableProcessLocalObsRedirectLayer(HMODULE toolscreenModule);
-void NotifyModuleLoaded(HMODULE module);
-FARPROC InterceptLoaderGetProcAddress(HMODULE module, LPCSTR name, FARPROC realFunction);
 void Shutdown();
+
+// For the platform's answer to a lookup of a Vulkan function: Toolscreen's wrapper, or real for a function without one.
+// The first real function of a name is kept as the original.
+PFN_vkVoidFunction SubstituteFunction(const char* name, PFN_vkVoidFunction real);
+void TrackSurface(VkSurfaceKHR surface, VkInstance instance, platform::WindowHandle window);
+// The two functions that every program gets from the Vulkan library itself: where the original is kept, and the wrapper.
+struct LoaderHooks {
+    std::atomic<PFN_vkGetInstanceProcAddr>& realGetInstanceProcAddr;
+    std::atomic<PFN_vkCreateInstance>& realCreateInstance;
+    PFN_vkGetInstanceProcAddr getInstanceProcAddr;
+    PFN_vkCreateInstance createInstance;
+};
+LoaderHooks GetLoaderHooks();
 
 // Used by ImGui's Vulkan backend. It deliberately returns the real functions,
 // not Toolscreen wrappers, so Toolscreen's own resource work cannot recurse.

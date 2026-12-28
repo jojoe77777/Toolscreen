@@ -4,9 +4,9 @@
 #define GLEW_STATIC
 #endif
 #include <GL/glew.h>
-#include <windows.h>
+#include <thread>
 
-#include "common/utils.h"
+#include "platform/gl_platform.h"
 
 namespace gloverlay {
 
@@ -126,7 +126,7 @@ private:
 class QuadBatch {
 public:
     bool Ensure() {
-        const DWORD tid = GetCurrentThreadId();
+        const std::thread::id tid = std::this_thread::get_id();
         if (threadId_ != tid) {
             program_ = 0;
             vao_ = 0;
@@ -180,7 +180,7 @@ public:
 private:
     GLuint program_ = 0, vao_ = 0, vbo_ = 0;
     GLint texUniform_ = -1;
-    DWORD threadId_ = 0;
+    std::thread::id threadId_;
     bool ready_ = false;
 };
 

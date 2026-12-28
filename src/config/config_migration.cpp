@@ -1,6 +1,6 @@
 #include "config/config_migration.h"
 
-#include "gui/gui.h"
+#include "config/config_types.h"
 
 bool MigrateConfigToCurrentVersion(Config& config) {
     const int loadedVersion = config.configVersion;

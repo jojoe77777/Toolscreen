@@ -92,6 +92,38 @@ void OnImageDestroyed(VkDevice device, VkImage image);
 void OnSwapchainDestroyed(VkDevice device, VkSwapchainKHR swapchain, const std::vector<VkImage>& images);
 void OnDeviceDestroyed(VkDevice device);
 void Shutdown();
+
+// For platform/vulkan_capture.h. The renderer keeps the last completed second picture; a recorder can copy it instead of
+// the image on the screen. Each acquired one must be retired or abandoned, else its image is never written again.
+struct PublishedComposition {
+    VkImage image = VK_NULL_HANDLE;
+    VkImageLayout layout = VK_IMAGE_LAYOUT_UNDEFINED;
+    VkFormat format = VK_FORMAT_UNDEFINED;
+    VkExtent2D extent{};
+    uint32_t slot = UINT32_MAX;
+    uint64_t serial = 0;
+    uint64_t frameSerial = 0;
+};
+bool AcquirePublishedComposition(VkDevice device, VkImage presentedSwapchainImage, VkFormat format, VkExtent2D extent,
+                                 PublishedComposition& result);
+void OnCompositionReadSubmitted(uint32_t slotIndex, uint64_t serial);
+void OnCompositionReadRetired(uint32_t slotIndex, uint64_t serial, VkResult completion);
+void OnCompositionReadAbandoned(uint32_t slotIndex, uint64_t serial, const char* reason);
+struct CompositionReadCounts {
+    uint64_t submitted = 0;
+    uint64_t retired = 0;
+    uint64_t fallback = 0;
+};
+CompositionReadCounts GetCompositionReadCounts();
+struct OverlayFrameHandles {
+    uint64_t commandBuffer = 0;
+    uint64_t destinationImage = 0;
+    uint64_t serial = 0;
+};
+OverlayFrameHandles GetLastOverlayFrame();
+// True at most every two seconds for the same lastTick.
+bool ShouldLogObsCapture(std::atomic<uint64_t>& lastTick);
+
 // Render thread only. The latest content-detection result for a mirror; false if none has been read back yet.
 bool GetMirrorHasContentForTests(const std::string& mirrorName, bool& hasContent);
 // Render thread only. The EyeZoom snapshot's allocated slots, the size of the image a slide out would show (0x0 if

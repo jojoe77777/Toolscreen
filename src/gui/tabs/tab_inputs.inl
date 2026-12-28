@@ -10,8 +10,8 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                 const bool showMouseSettingsSection = ShouldRenderConfigSearchSection(showAllMouseSections, {
                     trc("inputs.mouse_settings"),
                     trc("label.mouse_sensitivity"),
-                    trc("label.windows_mouse_speed"),
-                    trc("label.let_cursor_escape_window"),
+                    SearchTerm(ShowPointerSpeed(), trc("label.windows_mouse_speed")),
+                    SearchTerm(ShowCursorEscape(), trc("label.let_cursor_escape_window")),
                     trc("label.confine_cursor"),
                     "mouse settings",
                     "mouse sensitivity",
@@ -30,8 +30,8 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                 const bool showCursorTrailSection = ShouldRenderConfigSearchSection(showAllMouseSections, {
                     trc("cursor_trail.section_title"),
                     trc("cursor_trail.enabled"),
-                    trc("cursor_trail.only_on_my_screen"),
-                    trc("cursor_trail.only_on_obs"),
+                    SearchTerm(ShowSeparateCapture(g_config.cursorTrail.onlyOnMyScreen), trc("cursor_trail.only_on_my_screen")),
+                    SearchTerm(ShowSeparateCapture(g_config.cursorTrail.onlyOnObs), trc("cursor_trail.only_on_obs")),
                     trc("cursor_trail.lifetime_ms"),
                     trc("cursor_trail.stamp_spacing"),
                     trc("cursor_trail.color"),
@@ -56,17 +56,19 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                     ImGui::SameLine();
                     HelpMarker(trc("tooltip.mouse_sensitivity"));
 
-                    ImGui::Text(trc("label.windows_mouse_speed"));
-                    ImGui::SetNextItemWidth(600);
-                    int windowsSpeedValue = g_config.windowsMouseSpeed;
-                    if (ImGui::SliderInt("##windowsMouseSpeed", &windowsSpeedValue, 0, 20, windowsSpeedValue == 0 ? trc("label.disabled") : "%d")) {
-                        g_config.windowsMouseSpeed = windowsSpeedValue;
-                        g_configIsDirty = true;
+                    if (ShowPointerSpeed()) {
+                        ImGui::Text(trc("label.windows_mouse_speed"));
+                        ImGui::SetNextItemWidth(600);
+                        int windowsSpeedValue = g_config.windowsMouseSpeed;
+                        if (ImGui::SliderInt("##windowsMouseSpeed", &windowsSpeedValue, 0, 20, windowsSpeedValue == 0 ? trc("label.disabled") : "%d")) {
+                            g_config.windowsMouseSpeed = windowsSpeedValue;
+                            g_configIsDirty = true;
+                        }
+                        ImGui::SameLine();
+                        HelpMarker(trc("tooltip.windows_mouse_speed"));
                     }
-                    ImGui::SameLine();
-                    HelpMarker(trc("tooltip.windows_mouse_speed"));
 
-                    if (g_gameVersion < GameVersion(1, 13, 0)) {
+                    if (g_gameVersion < GameVersion(1, 13, 0) && ShowCursorEscape()) {
                         if (ImGui::Checkbox(trc("label.let_cursor_escape_window"), &g_config.allowCursorEscape)) { g_configIsDirty = true; }
                         ImGui::SameLine();
                         HelpMarker(trc("tooltip.let_cursor_escape_window"));
@@ -75,9 +77,9 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                     if (ImGui::Checkbox(trc("label.confine_cursor"), &g_config.confineCursor)) {
                         g_configIsDirty = true;
                         if (g_config.confineCursor) {
-                            ApplyConfineCursorToGameWindow();
+                            platform::ApplyCursorConfinement();
                         } else {
-                            ClipCursorDirect(NULL);
+                            platform::ReleaseCursorConfinement();
                         }
                     }
                     ImGui::SameLine();
@@ -100,12 +102,11 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                         if (g_toolscreenPath.empty()) {
                             Log("ERROR: Unable to open custom cursor folder because toolscreen path is empty.");
                         } else {
-                            std::wstring cursorsPath = g_toolscreenPath + L"\\cursors";
+                            std::wstring cursorsPath = platform::JoinPath(g_toolscreenPath, L"cursors");
                             std::error_code ec;
                             if (!std::filesystem::exists(cursorsPath, ec)) { std::filesystem::create_directories(cursorsPath, ec); }
 
-                            HINSTANCE shellResult = ShellExecuteW(NULL, L"open", cursorsPath.c_str(), NULL, NULL, SW_SHOWNORMAL);
-                            if ((INT_PTR)shellResult <= 32) { Log("ERROR: Failed to open custom cursor folder."); }
+                            if (!platform::OpenFolder(cursorsPath)) { Log("ERROR: Failed to open custom cursor folder."); }
                         }
                     }
                     ImGui::SameLine();
@@ -202,13 +203,7 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                                         g_configIsDirty = true;
                                         g_cursorsNeedReload = true;
 
-                                        std::wstring cursorPath;
-                                        UINT loadType = IMAGE_CURSOR;
-                                        CursorTextures::GetCursorPathByName(option.key, cursorPath, loadType);
-
-                                        const CursorTextures::CursorData* cursorData =
-                                            CursorTextures::LoadOrFindCursor(cursorPath, loadType, cursorConfig.cursorSize);
-                                        if (cursorData && cursorData->hCursor) { SetCursor(cursorData->hCursor); }
+                                        CursorTextures::PreviewCursor(option.key, cursorConfig.cursorSize);
                                     }
 
                                     if (ImGui::IsItemHovered()) {
@@ -247,12 +242,7 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                                     cursorConfig.cursorSize = newSize;
                                     g_configIsDirty = true;
 
-                                    std::wstring cursorPath;
-                                    UINT loadType = IMAGE_CURSOR;
-                                    CursorTextures::GetCursorPathByName(cursorConfig.cursorName, cursorPath, loadType);
-
-                                    const CursorTextures::CursorData* cursorData = CursorTextures::LoadOrFindCursor(cursorPath, loadType, newSize);
-                                    if (cursorData && cursorData->hCursor) { SetCursor(cursorData->hCursor); }
+                                    CursorTextures::PreviewCursor(cursorConfig.cursorName, newSize);
                                 }
                             }
 
@@ -296,19 +286,23 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                     HelpMarker(trc("cursor_trail.tooltip.enabled"));
 
                     if (trail.enabled) {
-                        if (ImGui::Checkbox(trc("cursor_trail.only_on_my_screen"), &trail.onlyOnMyScreen)) {
-                            if (trail.onlyOnMyScreen) trail.onlyOnObs = false;
-                            g_configIsDirty = true;
+                        if (ShowSeparateCapture(trail.onlyOnMyScreen)) {
+                            if (ImGui::Checkbox(trc("cursor_trail.only_on_my_screen"), &trail.onlyOnMyScreen)) {
+                                if (trail.onlyOnMyScreen) trail.onlyOnObs = false;
+                                g_configIsDirty = true;
+                            }
+                            ImGui::SameLine();
+                            HelpMarker(trc("cursor_trail.tooltip.only_on_my_screen"));
                         }
-                        ImGui::SameLine();
-                        HelpMarker(trc("cursor_trail.tooltip.only_on_my_screen"));
 
-                        if (ImGui::Checkbox(trc("cursor_trail.only_on_obs"), &trail.onlyOnObs)) {
-                            if (trail.onlyOnObs) trail.onlyOnMyScreen = false;
-                            g_configIsDirty = true;
+                        if (ShowSeparateCapture(trail.onlyOnObs)) {
+                            if (ImGui::Checkbox(trc("cursor_trail.only_on_obs"), &trail.onlyOnObs)) {
+                                if (trail.onlyOnObs) trail.onlyOnMyScreen = false;
+                                g_configIsDirty = true;
+                            }
+                            ImGui::SameLine();
+                            HelpMarker(trc("cursor_trail.tooltip.only_on_obs"));
                         }
-                        ImGui::SameLine();
-                        HelpMarker(trc("cursor_trail.tooltip.only_on_obs"));
 
                     
                         const float sliderW = 300.0f;
@@ -421,8 +415,7 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                             }
                             ImGui::SameLine();
                             if (ImGui::Button((tr("button.browse") + "##cursor_trail_browse").c_str())) {
-                                ImagePickerResult result = OpenImagePickerAndValidate(
-                                    g_minecraftHwnd.load(), g_toolscreenPath, g_toolscreenPath);
+                                ImagePickerResult result = OpenImagePickerAndValidate(g_toolscreenPath, g_toolscreenPath);
                                 if (result.completed && result.success) {
                                     trail.spritePath = result.path;
                                     ClearImageError("cursor_trail_sprite");
@@ -480,9 +473,9 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                     trc("inputs.key_rebinding"),
                     trc("inputs.enable_key_rebinding"),
                     trc("inputs.resolve_rebind_targets_for_hotkeys"),
-                    trc("inputs.allow_system_alt_tab"),
-                    trc("inputs.allow_system_alt_f4"),
-                    trc("inputs.suppress_caps_lock_toggle"),
+                    SearchTerm(ShowSystemAltTab(), trc("inputs.allow_system_alt_tab")),
+                    SearchTerm(ShowSystemAltF4(), trc("inputs.allow_system_alt_f4")),
+                    SearchTerm(ShowCapsLockSuppression(), trc("inputs.suppress_caps_lock_toggle")),
                     trc("inputs.rebind_indicator"),
                     trc("inputs.indicator_position"),
                     trc("inputs.rebind_toggle_hotkey"),
@@ -556,7 +549,7 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                     if (startDelayChanged) {
                         g_config.keyRepeatStartDelay = startDelayValue;
                         g_configIsDirty = true;
-                        ApplyKeyRepeatSettings();
+                        platform::ApplyKeyRepeat();
                     }
                     RecordConfigSearchSectionInteractionRect("config.control.inputs.keyboard.key_repeat_start_delay");
                     ImGui::SameLine();
@@ -575,7 +568,7 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                     if (repeatDelayChanged) {
                         g_config.keyRepeatDelay = repeatDelayValue;
                         g_configIsDirty = true;
-                        ApplyKeyRepeatSettings();
+                        platform::ApplyKeyRepeat();
                     }
                     RecordConfigSearchSectionInteractionRect("config.control.inputs.keyboard.key_repeat_delay");
                     ImGui::SameLine();
@@ -592,9 +585,9 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
 
                     if (ImGui::Checkbox(trc("inputs.enable_key_rebinding"), &g_config.keyRebinds.enabled)) {
                         if (!g_config.keyRebinds.enabled) {
-                            ReleaseRebindOutputs(g_minecraftHwnd.load(std::memory_order_relaxed));
+                            ReleaseRebindOutputs(platform::GetGameWindow());
                         } else {
-                            ReleaseHeldPassthroughRebindSources(g_minecraftHwnd.load(std::memory_order_relaxed));
+                            ReleaseHeldPassthroughRebindSources(platform::GetGameWindow());
                         }
                         g_configIsDirty = true;
                         std::lock_guard<std::mutex> hotkeyLock(g_hotkeyMainKeysMutex);
@@ -616,23 +609,29 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
             ImGui::SameLine();
             HelpMarker(trc("inputs.tooltip.resolve_rebind_targets"));
 
-            if (ImGui::Checkbox(trc("inputs.allow_system_alt_tab"), &g_config.keyRebinds.allowSystemAltTab)) {
-                g_configIsDirty = true;
+            if (ShowSystemAltTab()) {
+                if (ImGui::Checkbox(trc("inputs.allow_system_alt_tab"), &g_config.keyRebinds.allowSystemAltTab)) {
+                    g_configIsDirty = true;
+                }
+                ImGui::SameLine();
+                HelpMarker(trc("inputs.tooltip.allow_system_alt_tab"));
             }
-            ImGui::SameLine();
-            HelpMarker(trc("inputs.tooltip.allow_system_alt_tab"));
 
-            if (ImGui::Checkbox(trc("inputs.allow_system_alt_f4"), &g_config.keyRebinds.allowSystemAltF4)) {
-                g_configIsDirty = true;
+            if (ShowSystemAltF4()) {
+                if (ImGui::Checkbox(trc("inputs.allow_system_alt_f4"), &g_config.keyRebinds.allowSystemAltF4)) {
+                    g_configIsDirty = true;
+                }
+                ImGui::SameLine();
+                HelpMarker(trc("inputs.tooltip.allow_system_alt_f4"));
             }
-            ImGui::SameLine();
-            HelpMarker(trc("inputs.tooltip.allow_system_alt_f4"));
 
-            if (ImGui::Checkbox(trc("inputs.suppress_caps_lock_toggle"), &g_config.keyRebinds.suppressCapsLockToggle)) {
-                g_configIsDirty = true;
+            if (ShowCapsLockSuppression()) {
+                if (ImGui::Checkbox(trc("inputs.suppress_caps_lock_toggle"), &g_config.keyRebinds.suppressCapsLockToggle)) {
+                    g_configIsDirty = true;
+                }
+                ImGui::SameLine();
+                HelpMarker(trc("inputs.tooltip.suppress_caps_lock_toggle"));
             }
-            ImGui::SameLine();
-            HelpMarker(trc("inputs.tooltip.suppress_caps_lock_toggle"));
 
             {
                 const char* modeLabels[] = {
@@ -674,7 +673,7 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                     btnW = (std::max)(btnW, 80.0f);
                     ImGui::PushStyleVar(ImGuiStyleVar_Alpha, path.empty() ? 0.5f : 1.0f);
                     if (ImGui::Button((displayName + browseId).c_str(), ImVec2(btnW, 0))) {
-                        ImagePickerResult result = OpenImagePickerAndValidate(g_minecraftHwnd.load(), g_toolscreenPath, g_toolscreenPath);
+                        ImagePickerResult result = OpenImagePickerAndValidate(g_toolscreenPath, g_toolscreenPath);
                         if (result.completed && result.success) {
                             if (DetectVisualMediaKindFromPath(result.path) == VisualMediaKind::VideoMpeg1) {
                                 SetImageError(errorKey, trc("inputs.indicator_error.video_unsupported"));
@@ -739,40 +738,6 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
             {
                 ImGui::Separator();
                 ImGui::Spacing();
-
-                auto getScanCodeWithExtendedFlag = [](DWORD vk) -> DWORD {
-                    // MapVirtualKey gives Pause's E1 1D sequence, which would read as Right Ctrl.
-                    if (vk == VK_PAUSE) { return 0x45; }
-
-                    DWORD scan = MapVirtualKey(vk, MAPVK_VK_TO_VSC_EX);
-                    if (scan == 0) { scan = MapVirtualKey(vk, MAPVK_VK_TO_VSC); }
-
-                    if ((scan & 0xFF00) == 0) {
-                        switch (vk) {
-                        case VK_LEFT:
-                        case VK_RIGHT:
-                        case VK_UP:
-                        case VK_DOWN:
-                        case VK_INSERT:
-                        case VK_DELETE:
-                        case VK_HOME:
-                        case VK_END:
-                        case VK_PRIOR:
-                        case VK_NEXT:
-                        case VK_RCONTROL:
-                        case VK_RMENU:
-                        case VK_DIVIDE:
-                        case VK_NUMLOCK:
-                        case VK_SNAPSHOT:
-                            if ((scan & 0xFF) != 0) { scan |= 0xE000; }
-                            break;
-                        default:
-                            break;
-                        }
-                    }
-
-                    return scan;
-                };
 
                 static int s_rebindFromKeyToBind = -1;
                 static int s_rebindOutputVKToBind = -1;
@@ -849,9 +814,9 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                 auto formatCodepointUPlus = [&](uint32_t cp) -> std::string {
                     char buf[32] = {};
                     if (cp <= 0xFFFFu) {
-                        sprintf_s(buf, "U+%04X", (unsigned)cp);
+                        snprintf(buf, sizeof(buf), "U+%04X", (unsigned)cp);
                     } else {
-                        sprintf_s(buf, "U+%06X", (unsigned)cp);
+                        snprintf(buf, sizeof(buf), "U+%06X", (unsigned)cp);
                     }
                     return std::string(buf);
                 };
@@ -947,7 +912,7 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                 static uint64_t s_layoutAddCustomKeyLastSeq = 0;
                 static bool s_layoutCustomInputCapturePending = false;
                 static uint64_t s_layoutCustomInputCaptureLastSeq = 0;
-                static DWORD s_layoutPendingCustomKeyRemovalVk = 0;
+                static KeyCode s_layoutPendingCustomKeyRemovalVk = 0;
                 static int s_layoutPendingCustomKeyRemovalRebindCount = 0;
                 static bool s_layoutEscapeRequiresRelease = false;
                 static bool s_layoutContextSplitMode = false;
@@ -955,7 +920,7 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                 static bool s_keyboardLayoutWasOpenLastFrame = false;
                 static ImVec2 s_lastKeyboardLayoutWindowSize = ImVec2(-1.0f, -1.0f);
                 static float s_lastKeyboardLayoutGuiScaleFactor = -1.0f;
-                static DWORD s_layoutContextVk = 0;
+                static KeyCode s_layoutContextVk = 0;
                 static int s_layoutContextPreferredIndex = -1;
                 static bool s_layoutContextOpenedFromCustomKey = false;
 #ifdef TOOLSCREEN_GUI_INTEGRATION_TESTS
@@ -992,11 +957,11 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                     ImGui::SetNextWindowPos(center, ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
                 }
 
-                auto isScrollWheelVk = [](DWORD vk) -> bool {
-                    return vk == VK_TOOLSCREEN_SCROLL_UP || vk == VK_TOOLSCREEN_SCROLL_DOWN;
+                auto isScrollWheelVk = [](KeyCode vk) -> bool {
+                    return vk == Key::ScrollUp || vk == Key::ScrollDown;
                 };
 
-                auto canAcceptTypesVkCaptureFor = [&](const KeyRebind* rb, DWORD originalVk, DWORD capturedVk) -> bool {
+                auto canAcceptTypesVkCaptureFor = [&](const KeyRebind* rb, KeyCode originalVk, KeyCode capturedVk) -> bool {
                     if (capturedVk != 0) {
                         KeyRebind capturedCandidate;
                         capturedCandidate.enabled = true;
@@ -1016,34 +981,34 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                     return !DoesKeyRebindTriggerCannotType(candidate);
                 };
 
-                auto normalizeModifierVkForDisplay = [](DWORD vk, DWORD scanCodeWithFlags) -> DWORD {
-                    const DWORD scanLow = (scanCodeWithFlags & 0xFF);
+                auto normalizeModifierVkForDisplay = [](KeyCode vk, ScanCode scanCodeWithFlags) -> KeyCode {
+                    const ScanCode scanLow = (scanCodeWithFlags & 0xFF);
                     const bool isExtended = (scanCodeWithFlags & 0xFF00) != 0;
 
                     switch (vk) {
-                    case VK_SHIFT:
-                        if (scanLow == 0x36) return VK_RSHIFT;
-                        if (scanLow == 0x2A) return VK_LSHIFT;
+                    case Key::Shift:
+                        if (scanLow == 0x36) return Key::RightShift;
+                        if (scanLow == 0x2A) return Key::LeftShift;
                         return vk;
-                    case VK_CONTROL:
-                        return isExtended ? VK_RCONTROL : VK_LCONTROL;
-                    case VK_MENU:
-                        return isExtended ? VK_RMENU : VK_LMENU;
+                    case Key::Control:
+                        return isExtended ? Key::RightControl : Key::LeftControl;
+                    case Key::Alt:
+                        return isExtended ? Key::RightAlt : Key::LeftAlt;
                     default:
                         return vk;
                     }
                 };
 
-                auto usesSpecificModifierDisplayName = [](DWORD vk) -> bool {
-                    return vk == VK_LSHIFT || vk == VK_RSHIFT || vk == VK_LCONTROL || vk == VK_RCONTROL || vk == VK_LMENU ||
-                           vk == VK_RMENU || vk == VK_LWIN || vk == VK_RWIN;
+                auto usesSpecificModifierDisplayName = [](KeyCode vk) -> bool {
+                    return vk == Key::LeftShift || vk == Key::RightShift || vk == Key::LeftControl || vk == Key::RightControl || vk == Key::LeftAlt ||
+                           vk == Key::RightAlt || vk == Key::LeftSuper || vk == Key::RightSuper;
                 };
 
-                auto scanCodeToDisplayName = [&](DWORD scan, DWORD fallbackVk) -> std::string {
-                    const DWORD normalizedFallbackVk = normalizeModifierVkForDisplay(fallbackVk, scan);
+                auto scanCodeToDisplayName = [&](ScanCode scan, KeyCode fallbackVk) -> std::string {
+                    const KeyCode normalizedFallbackVk = normalizeModifierVkForDisplay(fallbackVk, scan);
 
-                    if (fallbackVk == VK_LBUTTON || fallbackVk == VK_RBUTTON || fallbackVk == VK_MBUTTON || fallbackVk == VK_XBUTTON1 ||
-                        fallbackVk == VK_XBUTTON2 || isScrollWheelVk(fallbackVk)) {
+                    if (fallbackVk == Key::MouseLeft || fallbackVk == Key::MouseRight || fallbackVk == Key::MouseMiddle || fallbackVk == Key::MouseX1 ||
+                        fallbackVk == Key::MouseX2 || isScrollWheelVk(fallbackVk)) {
                         return VkToString(fallbackVk);
                     }
 
@@ -1054,27 +1019,25 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                         return std::string(tr("inputs.keyboard_layout_unbound"));
                     }
 
-                    const DWORD scanLow = (scan & 0xFF);
+                    const ScanCode scanLow = (scan & 0xFF);
                     if (scanLow == 0x45) {
-                        if (fallbackVk == VK_NUMLOCK) return VkToString(VK_NUMLOCK);
-                        if (fallbackVk == VK_PAUSE) return VkToString(VK_PAUSE);
+                        if (fallbackVk == Key::NumLock) return VkToString(Key::NumLock);
+                        if (fallbackVk == Key::Pause) return VkToString(Key::Pause);
                     }
-                    // getScanCodeWithExtendedFlag gives Print Screen a code that Windows has no name for.
-                    if (fallbackVk == VK_SNAPSHOT && scan == 0xE054) { return VkToString(VK_SNAPSHOT); }
+                    // KeyToScanCode gives Print Screen a code that Windows has no name for.
+                    if (fallbackVk == Key::PrintScreen && scan == 0xE054) { return VkToString(Key::PrintScreen); }
 
-                    LONG keyNameLParam = static_cast<LONG>((scan & 0xFF) << 16);
-                    if ((scan & 0xFF00) != 0) { keyNameLParam |= (1 << 24); }
                     if (usesSpecificModifierDisplayName(normalizedFallbackVk)) {
                         return VkToString(normalizedFallbackVk);
                     }
-                    const std::string keyName = GetKeyNameUtf8(keyNameLParam);
+                    const std::string keyName = platform::GetScanCodeName(scan, false);
                     if (!keyName.empty()) { return keyName; }
 
-                    DWORD scanDisplayVK = MapVirtualKey(scan, MAPVK_VSC_TO_VK_EX);
+                    KeyCode scanDisplayVK = platform::ScanCodeToKey(scan);
                     scanDisplayVK = normalizeModifierVkForDisplay(scanDisplayVK, scan);
                     if (scanDisplayVK != 0) {
-                        if (scanLow == 0x45 && (fallbackVk == VK_NUMLOCK || fallbackVk == VK_PAUSE) &&
-                            (scanDisplayVK == VK_NUMLOCK || scanDisplayVK == VK_PAUSE) && scanDisplayVK != fallbackVk) {
+                        if (scanLow == 0x45 && (fallbackVk == Key::NumLock || fallbackVk == Key::Pause) &&
+                            (scanDisplayVK == Key::NumLock || scanDisplayVK == Key::Pause) && scanDisplayVK != fallbackVk) {
                             scanDisplayVK = fallbackVk;
                         }
                         return VkToString(scanDisplayVK);
@@ -1175,7 +1138,7 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                             drawList->AddRectFilled(ImVec2(left, y), ImVec2(right, y + barHeight), iconColorU32, barHeight * 0.45f);
                         }
                     } else if (view == kKeyboardLayoutCursorStateViewCursorFree) {
-                        const CursorTextures::CursorData* cursorData = CursorTextures::LoadOrFindSystemCursor(IDC_ARROW);
+                        const CursorTextures::CursorData* cursorData = CursorTextures::LoadOrFindArrowCursor();
                         if (cursorData && cursorData->texture != 0 && cursorData->bitmapWidth > 0 && cursorData->bitmapHeight > 0) {
                             const int contentLeft = cursorData->contentRight > cursorData->contentLeft ? cursorData->contentLeft : 0;
                             const int contentTop = cursorData->contentBottom > cursorData->contentTop ? cursorData->contentTop : 0;
@@ -1228,7 +1191,7 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                     ImGui::PopID();
                 };
 
-                auto findBestRebindIndexForCursorState = [&](DWORD fromVk, const char* cursorStateId) -> int {
+                auto findBestRebindIndexForCursorState = [&](KeyCode fromVk, const char* cursorStateId) -> int {
                     int first = -1;
                     int enabledAny = -1;
                     int enabledConfigured = -1;
@@ -1376,85 +1339,43 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                                      ImGuiWindowFlags_HorizontalScrollbar | ImGuiWindowFlags_AlwaysVerticalScrollbar);
 
                     struct KeyCell {
-                        DWORD vk;
+                        KeyCode vk;
                         const char* labelOverride;
                         float w;
                     };
 
                     auto Spacer = [](float wUnits) -> KeyCell { return KeyCell{ 0, nullptr, wUnits }; };
-                    auto Key = [](DWORD vk, float wUnits = 1.0f, const char* overrideLabel = nullptr) -> KeyCell {
+                    auto KeyCellFor = [](KeyCode vk, float wUnits = 1.0f, const char* overrideLabel = nullptr) -> KeyCell {
                         return KeyCell{ vk, overrideLabel, wUnits };
                     };
 
-                    static HKL s_cachedHkl = nullptr;
+                    static std::uintptr_t s_cachedLayoutId = 0;
                     static bool s_cachedUseISO = false;
-                    static std::unordered_map<DWORD, DWORD> s_cachedVkSwap;
+                    static std::unordered_map<KeyCode, KeyCode> s_cachedVkSwap;
+                    static std::unordered_map<KeyCode, std::string> s_cachedOemLabels;
                     static int s_cachedPhysicalLayout = -1;
                     static int s_cachedKeyLabelLayout = -1;
 
-                    HKL currentHkl = GetKeyboardLayout(0);
-                    const bool layoutChanged = currentHkl != s_cachedHkl ||
+                    const std::uintptr_t currentLayoutId = platform::GetKeyboardLayoutId();
+                    const bool layoutChanged = currentLayoutId != s_cachedLayoutId ||
                                                g_config.keyRebinds.layoutPhysicalKeys != s_cachedPhysicalLayout ||
                                                g_config.keyRebinds.layoutKeyLabels != s_cachedKeyLabelLayout;
                     if (layoutChanged) {
-                        s_cachedHkl = currentHkl;
+                        s_cachedLayoutId = currentLayoutId;
                         s_cachedPhysicalLayout = g_config.keyRebinds.layoutPhysicalKeys;
                         s_cachedKeyLabelLayout = g_config.keyRebinds.layoutKeyLabels;
 
+                        const bool withLabels = g_config.keyRebinds.layoutKeyLabels != 1;
+                        platform::KeyboardLayoutInfo layoutInfo = platform::GetKeyboardLayoutInfo(withLabels);
                         if (g_config.keyRebinds.layoutPhysicalKeys == 1) s_cachedUseISO = false;
                         else if (g_config.keyRebinds.layoutPhysicalKeys == 2) s_cachedUseISO = true;
-                        else {
-                            WORD langId = LOWORD((DWORD_PTR)currentHkl) & 0xFF;
-                            s_cachedUseISO = langId != LANG_ENGLISH;
-                        }
+                        else s_cachedUseISO = layoutInfo.iso;
 
                         s_cachedVkSwap.clear();
-                        if (g_config.keyRebinds.layoutKeyLabels != 1) {
-                            static const UINT remappableScans[] = {
-                                0x10,0x11,0x12,0x13,0x14,0x15,0x16,0x17,0x18,0x19,
-                                0x1E,0x1F,0x20,0x21,0x22,0x23,0x24,0x25,0x26,
-                                0x2C,0x2D,0x2E,0x2F,0x30,0x31,0x32,
-                                0x29,0x0C,0x0D,0x1A,0x1B,0x2B,0x27,0x28,
-                                0x33,0x34,0x35,0x56,
-                            };
-                            static const DWORD qwertyVks[] = {
-                                'Q','W','E','R','T','Y','U','I','O','P',
-                                'A','S','D','F','G','H','J','K','L',
-                                'Z','X','C','V','B','N','M',
-                                VK_OEM_3,VK_OEM_MINUS,VK_OEM_PLUS,VK_OEM_4,VK_OEM_6,VK_OEM_5,VK_OEM_1,VK_OEM_7,
-                                VK_OEM_COMMA,VK_OEM_PERIOD,VK_OEM_2,VK_OEM_102,
-                            };
-                            for (int i = 0; i < sizeof(remappableScans)/sizeof(remappableScans[0]); ++i) {
-                                DWORD mapped = (DWORD)MapVirtualKeyW(remappableScans[i], MAPVK_VSC_TO_VK);
-                                if (mapped != 0 && mapped != qwertyVks[i]) {
-                                    s_cachedVkSwap[qwertyVks[i]] = mapped;
-                                }
-                            }
-                        }
-                    }
-
-                    static std::unordered_map<DWORD, std::string> s_cachedOemLabels;
-                    if (layoutChanged) {
                         s_cachedOemLabels.clear();
-                        if (g_config.keyRebinds.layoutKeyLabels != 1) {
-                            static const DWORD oemVks[] = {
-                                VK_OEM_1, VK_OEM_2, VK_OEM_3, VK_OEM_4, VK_OEM_5, VK_OEM_6, VK_OEM_7,
-                                VK_OEM_PLUS, VK_OEM_MINUS, VK_OEM_COMMA, VK_OEM_PERIOD, VK_OEM_102,
-                            };
-                            for (DWORD vk : oemVks) {
-                                DWORD resolvedVk = vk;
-                                if (auto it = s_cachedVkSwap.find(vk); it != s_cachedVkSwap.end()) resolvedVk = it->second;
-                                BYTE ks[256] = {};
-                                wchar_t wbuf[4] = {};
-                                UINT sc = MapVirtualKeyW(resolvedVk, MAPVK_VK_TO_VSC);
-                                int ret = ToUnicodeEx(resolvedVk, sc, ks, wbuf, 4, 0, currentHkl);
-                                if (ret < 0) { ToUnicodeEx(resolvedVk, sc, ks, wbuf, 4, 0, currentHkl); ret = 1; }
-                                if (ret >= 1 && wbuf[0] >= 32) {
-                                    char buf[8] = {};
-                                    int len = WideCharToMultiByte(CP_UTF8, 0, wbuf, 1, buf, sizeof(buf) - 1, nullptr, nullptr);
-                                    if (len > 0) s_cachedOemLabels[vk] = std::string(buf, len);
-                                }
-                            }
+                        if (withLabels) {
+                            s_cachedVkSwap = std::move(layoutInfo.usToLayout);
+                            s_cachedOemLabels = std::move(layoutInfo.punctuationLabels);
                         }
                     }
 
@@ -1462,50 +1383,66 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                     const auto& vkSwap = s_cachedVkSwap;
                     const auto& oemLabels = s_cachedOemLabels;
 
-                    const std::vector<std::vector<KeyCell>> rows = {
-                                                { Key(VK_ESCAPE), Spacer(1.0f), Key(VK_F1), Key(VK_F2), Key(VK_F3), Key(VK_F4), Spacer(0.5f), Key(VK_F5),
-                          Key(VK_F6), Key(VK_F7), Key(VK_F8), Spacer(0.5f), Key(VK_F9), Key(VK_F10), Key(VK_F11), Key(VK_F12),
-                                                    Spacer(0.5f), Key(VK_SNAPSHOT, 1.25f, "PRTSC"), Key(VK_SCROLL, 1.25f, "SCRLK"), Key(VK_PAUSE, 1.25f, "PAUSE") },
+                    std::vector<std::vector<KeyCell>> rows = {
+                                                { KeyCellFor(Key::Escape), Spacer(1.0f), KeyCellFor(Key::F1), KeyCellFor(Key::F2), KeyCellFor(Key::F3), KeyCellFor(Key::F4), Spacer(0.5f), KeyCellFor(Key::F5),
+                          KeyCellFor(Key::F6), KeyCellFor(Key::F7), KeyCellFor(Key::F8), Spacer(0.5f), KeyCellFor(Key::F9), KeyCellFor(Key::F10), KeyCellFor(Key::F11), KeyCellFor(Key::F12),
+                                                    Spacer(0.5f), KeyCellFor(Key::PrintScreen, 1.25f, "PRTSC"), KeyCellFor(Key::ScrollLock, 1.25f, "SCRLK"), KeyCellFor(Key::Pause, 1.25f, "PAUSE") },
 
-                        { Key(VK_OEM_3, 1.0f, "`") , Key('1'), Key('2'), Key('3'), Key('4'), Key('5'), Key('6'), Key('7'), Key('8'), Key('9'),
-                          Key('0'), Key(VK_OEM_MINUS, 1.0f, "-"), Key(VK_OEM_PLUS, 1.0f, "="), Key(VK_BACK, 2.0f, "BACK"), Spacer(0.5f),
-                                                    Key(VK_INSERT, 1.25f, "INS"), Key(VK_HOME, 1.25f, "HOME"), Key(VK_PRIOR, 1.25f, "PGUP"), Spacer(0.5f),
-                                                    Key(VK_NUMLOCK, 1.25f, "NUMLK"), Key(VK_DIVIDE, 1.25f, "/"), Key(VK_MULTIPLY, 1.25f, "*"), Key(VK_SUBTRACT, 1.25f, "-") },
+                        { KeyCellFor(Key::Grave, 1.0f, "`") , KeyCellFor('1'), KeyCellFor('2'), KeyCellFor('3'), KeyCellFor('4'), KeyCellFor('5'), KeyCellFor('6'), KeyCellFor('7'), KeyCellFor('8'), KeyCellFor('9'),
+                          KeyCellFor('0'), KeyCellFor(Key::Minus, 1.0f, "-"), KeyCellFor(Key::Equal, 1.0f, "="), KeyCellFor(Key::Backspace, 2.0f, "BACK"), Spacer(0.5f),
+                                                    KeyCellFor(Key::Insert, 1.25f, "INS"), KeyCellFor(Key::Home, 1.25f, "HOME"), KeyCellFor(Key::PageUp, 1.25f, "PGUP"), Spacer(0.5f),
+                                                    KeyCellFor(Key::NumLock, 1.25f, "NUMLK"), KeyCellFor(Key::NumpadDivide, 1.25f, "/"), KeyCellFor(Key::NumpadMultiply, 1.25f, "*"), KeyCellFor(Key::NumpadSubtract, 1.25f, "-") },
 
-                        { Key(VK_TAB, 1.5f, "TAB"), Key('Q'), Key('W'), Key('E'), Key('R'), Key('T'), Key('Y'), Key('U'), Key('I'), Key('O'), Key('P'),
-                          Key(VK_OEM_4, 1.0f, "["), Key(VK_OEM_6, 1.0f, "]"), Key(VK_OEM_5, 1.5f, "\\"), Spacer(0.5f),
-                                                    Key(VK_DELETE, 1.25f, "DEL"), Key(VK_END, 1.25f, "END"), Key(VK_NEXT, 1.25f, "PGDN"), Spacer(0.5f),
-                                                    Key(VK_NUMPAD7, 1.25f, "NUM7"), Key(VK_NUMPAD8, 1.25f, "NUM8"), Key(VK_NUMPAD9, 1.25f, "NUM9"), Key(VK_ADD, 1.25f, "+") },
+                        { KeyCellFor(Key::Tab, 1.5f, "TAB"), KeyCellFor('Q'), KeyCellFor('W'), KeyCellFor('E'), KeyCellFor('R'), KeyCellFor('T'), KeyCellFor('Y'), KeyCellFor('U'), KeyCellFor('I'), KeyCellFor('O'), KeyCellFor('P'),
+                          KeyCellFor(Key::LeftBracket, 1.0f, "["), KeyCellFor(Key::RightBracket, 1.0f, "]"), KeyCellFor(Key::Backslash, 1.5f, "\\"), Spacer(0.5f),
+                                                    KeyCellFor(Key::Delete, 1.25f, "DEL"), KeyCellFor(Key::End, 1.25f, "END"), KeyCellFor(Key::PageDown, 1.25f, "PGDN"), Spacer(0.5f),
+                                                    KeyCellFor(Key::Numpad7, 1.25f, "NUM7"), KeyCellFor(Key::Numpad8, 1.25f, "NUM8"), KeyCellFor(Key::Numpad9, 1.25f, "NUM9"), KeyCellFor(Key::NumpadAdd, 1.25f, "+") },
 
-                        { Key(VK_CAPITAL, 1.75f, "CAPS"), Key('A'), Key('S'), Key('D'), Key('F'), Key('G'), Key('H'), Key('J'), Key('K'), Key('L'),
-                          Key(VK_OEM_1, 1.0f, ";"), Key(VK_OEM_7, 1.0f, "'"), Key(VK_RETURN, 2.25f, "ENTER"), Spacer(0.5f),
+                        { KeyCellFor(Key::CapsLock, 1.75f, "CAPS"), KeyCellFor('A'), KeyCellFor('S'), KeyCellFor('D'), KeyCellFor('F'), KeyCellFor('G'), KeyCellFor('H'), KeyCellFor('J'), KeyCellFor('K'), KeyCellFor('L'),
+                          KeyCellFor(Key::Semicolon, 1.0f, ";"), KeyCellFor(Key::Quote, 1.0f, "'"), KeyCellFor(Key::Enter, 2.25f, "ENTER"), Spacer(0.5f),
                                                                                                         Spacer(1.25f), Spacer(1.25f), Spacer(1.25f), Spacer(0.5f),
-                                                                                                        Key(VK_NUMPAD4, 1.25f, "NUM4"), Key(VK_NUMPAD5, 1.25f, "NUM5"), Key(VK_NUMPAD6, 1.25f, "NUM6"),
+                                                                                                        KeyCellFor(Key::Numpad4, 1.25f, "NUM4"), KeyCellFor(Key::Numpad5, 1.25f, "NUM5"), KeyCellFor(Key::Numpad6, 1.25f, "NUM6"),
                                                     Spacer(1.25f) },
 
                         useISO
-                        ? std::vector<KeyCell>{ Key(VK_LSHIFT, 1.25f, "LSHIFT"), Key(VK_OEM_102, 1.0f), Key('Z'), Key('X'), Key('C'), Key('V'), Key('B'), Key('N'), Key('M'),
-                          Key(VK_OEM_COMMA, 1.0f, ","), Key(VK_OEM_PERIOD, 1.0f, "."), Key(VK_OEM_2, 1.0f, "/"), Key(VK_RSHIFT, 2.75f, "RSHIFT"),
-                                                    Spacer(0.5f), Spacer(1.25f), Key(VK_UP, 1.25f, "UP"), Spacer(1.25f), Spacer(0.5f),
-                                                    Key(VK_NUMPAD1, 1.25f, "NUM1"), Key(VK_NUMPAD2, 1.25f, "NUM2"), Key(VK_NUMPAD3, 1.25f, "NUM3"), Key(VK_RETURN, 1.25f, "ENTER") }
-                        : std::vector<KeyCell>{ Key(VK_LSHIFT, 2.25f, "LSHIFT"), Key('Z'), Key('X'), Key('C'), Key('V'), Key('B'), Key('N'), Key('M'),
-                          Key(VK_OEM_COMMA, 1.0f, ","), Key(VK_OEM_PERIOD, 1.0f, "."), Key(VK_OEM_2, 1.0f, "/"), Key(VK_RSHIFT, 2.75f, "RSHIFT"),
-                                                    Spacer(0.5f), Spacer(1.25f), Key(VK_UP, 1.25f, "UP"), Spacer(1.25f), Spacer(0.5f),
-                                                    Key(VK_NUMPAD1, 1.25f, "NUM1"), Key(VK_NUMPAD2, 1.25f, "NUM2"), Key(VK_NUMPAD3, 1.25f, "NUM3"), Key(VK_RETURN, 1.25f, "ENTER") },
+                        ? std::vector<KeyCell>{ KeyCellFor(Key::LeftShift, 1.25f, "LSHIFT"), KeyCellFor(Key::IsoExtra, 1.0f), KeyCellFor('Z'), KeyCellFor('X'), KeyCellFor('C'), KeyCellFor('V'), KeyCellFor('B'), KeyCellFor('N'), KeyCellFor('M'),
+                          KeyCellFor(Key::Comma, 1.0f, ","), KeyCellFor(Key::Period, 1.0f, "."), KeyCellFor(Key::Slash, 1.0f, "/"), KeyCellFor(Key::RightShift, 2.75f, "RSHIFT"),
+                                                    Spacer(0.5f), Spacer(1.25f), KeyCellFor(Key::Up, 1.25f, "UP"), Spacer(1.25f), Spacer(0.5f),
+                                                    KeyCellFor(Key::Numpad1, 1.25f, "NUM1"), KeyCellFor(Key::Numpad2, 1.25f, "NUM2"), KeyCellFor(Key::Numpad3, 1.25f, "NUM3"), KeyCellFor(Key::Enter, 1.25f, "ENTER") }
+                        : std::vector<KeyCell>{ KeyCellFor(Key::LeftShift, 2.25f, "LSHIFT"), KeyCellFor('Z'), KeyCellFor('X'), KeyCellFor('C'), KeyCellFor('V'), KeyCellFor('B'), KeyCellFor('N'), KeyCellFor('M'),
+                          KeyCellFor(Key::Comma, 1.0f, ","), KeyCellFor(Key::Period, 1.0f, "."), KeyCellFor(Key::Slash, 1.0f, "/"), KeyCellFor(Key::RightShift, 2.75f, "RSHIFT"),
+                                                    Spacer(0.5f), Spacer(1.25f), KeyCellFor(Key::Up, 1.25f, "UP"), Spacer(1.25f), Spacer(0.5f),
+                                                    KeyCellFor(Key::Numpad1, 1.25f, "NUM1"), KeyCellFor(Key::Numpad2, 1.25f, "NUM2"), KeyCellFor(Key::Numpad3, 1.25f, "NUM3"), KeyCellFor(Key::Enter, 1.25f, "ENTER") },
 
-                                                { Key(VK_LCONTROL, 1.25f, "LCTRL"), Key(VK_LWIN, 1.25f, "LWIN"), Key(VK_LMENU, 1.25f, "LALT"),
-                                                    Key(VK_SPACE, 6.25f, "SPACE"), Key(VK_RMENU, 1.25f, "RALT"), Key(VK_RWIN, 1.25f, "RWIN"), Key(VK_APPS, 1.25f, "APPS"),
-                                                    Key(VK_RCONTROL, 1.25f, "RCTRL"), Spacer(0.5f), Key(VK_LEFT, 1.25f, "LEFT"), Key(VK_DOWN, 1.25f, "DOWN"), Key(VK_RIGHT, 1.25f, "RIGHT"),
-                                                    Spacer(0.5f), Key(VK_NUMPAD0, 2.5f, "NUM0"), Key(VK_DECIMAL, 1.25f, "NUM."), Spacer(1.25f) },
+                                                { KeyCellFor(Key::LeftControl, 1.25f, "LCTRL"), KeyCellFor(Key::LeftSuper, 1.25f, "LWIN"), KeyCellFor(Key::LeftAlt, 1.25f, "LALT"),
+                                                    KeyCellFor(Key::Space, 6.25f, "SPACE"), KeyCellFor(Key::RightAlt, 1.25f, "RALT"), KeyCellFor(Key::RightSuper, 1.25f, "RWIN"), KeyCellFor(Key::ContextMenu, 1.25f, "APPS"),
+                                                    KeyCellFor(Key::RightControl, 1.25f, "RCTRL"), Spacer(0.5f), KeyCellFor(Key::Left, 1.25f, "LEFT"), KeyCellFor(Key::Down, 1.25f, "DOWN"), KeyCellFor(Key::Right, 1.25f, "RIGHT"),
+                                                    Spacer(0.5f), KeyCellFor(Key::Numpad0, 2.5f, "NUM0"), KeyCellFor(Key::NumpadDecimal, 1.25f, "NUM."), Spacer(1.25f) },
                     };
+                    if (!platform::GetUiFeatures().pcKeyboardLayout) {
+                        const auto replaceRowEnd = [&rows](size_t row, const std::vector<KeyCell>& cells) {
+                            std::copy(cells.begin(), cells.end(), rows[row].end() - cells.size());
+                        };
+                        replaceRowEnd(0, { KeyCellFor(Key::F13, 1.25f, "F13"), KeyCellFor(Key::F14, 1.25f, "F14"), KeyCellFor(Key::F15, 1.25f, "F15") });
+                        replaceRowEnd(1, { KeyCellFor(Key::Backspace, 2.0f, "DELETE"), Spacer(0.5f),
+                                           KeyCellFor(Key::Insert, 1.25f, "HELP"), KeyCellFor(Key::Home, 1.25f, "HOME"), KeyCellFor(Key::PageUp, 1.25f, "PGUP"), Spacer(0.5f),
+                                           KeyCellFor(Key::NumLock, 1.25f, "CLEAR"), KeyCellFor(Key::NumpadEqual, 1.25f, "="), KeyCellFor(Key::NumpadDivide, 1.25f, "/"), KeyCellFor(Key::NumpadMultiply, 1.25f, "*") });
+                        replaceRowEnd(2, { KeyCellFor(Key::Delete, 1.25f, "FWD DEL"), KeyCellFor(Key::End, 1.25f, "END"), KeyCellFor(Key::PageDown, 1.25f, "PGDN"), Spacer(0.5f),
+                                           KeyCellFor(Key::Numpad7, 1.25f, "NUM7"), KeyCellFor(Key::Numpad8, 1.25f, "NUM8"), KeyCellFor(Key::Numpad9, 1.25f, "NUM9"), KeyCellFor(Key::NumpadSubtract, 1.25f, "-") });
+                        replaceRowEnd(3, { KeyCellFor(Key::NumpadAdd, 1.25f, "+") });
+                        rows[5] = { KeyCellFor(Key::LeftControl, 1.25f, "LCTRL"), KeyCellFor(Key::LeftAlt, 1.25f, "LOPTION"), KeyCellFor(Key::LeftSuper, 1.25f, "LCMD"),
+                                    KeyCellFor(Key::Space, 7.5f, "SPACE"), KeyCellFor(Key::RightSuper, 1.25f, "RCMD"), KeyCellFor(Key::RightAlt, 1.25f, "ROPTION"),
+                                    KeyCellFor(Key::RightControl, 1.25f, "RCTRL"), Spacer(0.5f), KeyCellFor(Key::Left, 1.25f, "LEFT"), KeyCellFor(Key::Down, 1.25f, "DOWN"), KeyCellFor(Key::Right, 1.25f, "RIGHT"),
+                                    Spacer(0.5f), KeyCellFor(Key::Numpad0, 2.5f, "NUM0"), KeyCellFor(Key::NumpadDecimal, 1.25f, "NUM."), Spacer(1.25f) };
+                    }
 
-                    auto containsLayoutSourceKey = [](const std::vector<DWORD>& keys, DWORD vk) {
+                    auto containsLayoutSourceKey = [](const std::vector<KeyCode>& keys, KeyCode vk) {
                         return std::find(keys.begin(), keys.end(), vk) != keys.end();
                     };
 
-                    std::vector<DWORD> builtInLayoutKeys;
+                    std::vector<KeyCode> builtInLayoutKeys;
                     builtInLayoutKeys.reserve(96);
-                    auto appendBuiltInLayoutKey = [&](DWORD sourceVk) {
+                    auto appendBuiltInLayoutKey = [&](KeyCode sourceVk) {
                         if (sourceVk == 0 || containsLayoutSourceKey(builtInLayoutKeys, sourceVk)) return;
                         builtInLayoutKeys.push_back(sourceVk);
                     };
@@ -1513,36 +1450,36 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                     for (const auto& row : rows) {
                         for (const KeyCell& cell : row) {
                             if (cell.vk == 0) continue;
-                            DWORD displayVk = cell.vk;
+                            KeyCode displayVk = cell.vk;
                             if (auto it = vkSwap.find(cell.vk); it != vkSwap.end()) {
                                 displayVk = it->second;
                             }
                             appendBuiltInLayoutKey(displayVk);
                         }
                     }
-                    appendBuiltInLayoutKey(VK_LBUTTON);
-                    appendBuiltInLayoutKey(VK_RBUTTON);
-                    appendBuiltInLayoutKey(VK_MBUTTON);
-                    appendBuiltInLayoutKey(VK_XBUTTON1);
-                    appendBuiltInLayoutKey(VK_XBUTTON2);
-                    appendBuiltInLayoutKey(VK_TOOLSCREEN_SCROLL_UP);
-                    appendBuiltInLayoutKey(VK_TOOLSCREEN_SCROLL_DOWN);
+                    appendBuiltInLayoutKey(Key::MouseLeft);
+                    appendBuiltInLayoutKey(Key::MouseRight);
+                    appendBuiltInLayoutKey(Key::MouseMiddle);
+                    appendBuiltInLayoutKey(Key::MouseX1);
+                    appendBuiltInLayoutKey(Key::MouseX2);
+                    appendBuiltInLayoutKey(Key::ScrollUp);
+                    appendBuiltInLayoutKey(Key::ScrollDown);
 
                     auto collectCustomLayoutKeys = [&]() {
-                        std::vector<DWORD> customLayoutKeys;
+                        std::vector<KeyCode> customLayoutKeys;
                         customLayoutKeys.reserve(g_config.keyRebinds.layoutExtraKeys.size() + g_config.keyRebinds.rebinds.size());
 
-                        auto appendStoredCustomLayoutKey = [&](DWORD vk) {
+                        auto appendStoredCustomLayoutKey = [&](KeyCode vk) {
                             if (vk == 0 || containsLayoutSourceKey(customLayoutKeys, vk)) return;
                             customLayoutKeys.push_back(vk);
                         };
 
-                        auto appendFallbackCustomLayoutKey = [&](DWORD vk) {
+                        auto appendFallbackCustomLayoutKey = [&](KeyCode vk) {
                             if (vk == 0 || containsLayoutSourceKey(builtInLayoutKeys, vk) || containsLayoutSourceKey(customLayoutKeys, vk)) return;
                             customLayoutKeys.push_back(vk);
                         };
 
-                        for (DWORD vk : g_config.keyRebinds.layoutExtraKeys) {
+                        for (KeyCode vk : g_config.keyRebinds.layoutExtraKeys) {
                             appendStoredCustomLayoutKey(vk);
                         }
 
@@ -1553,7 +1490,7 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                         return customLayoutKeys;
                     };
 
-                    auto findRebindForKey = [&](DWORD fromVk) -> const KeyRebind* {
+                    auto findRebindForKey = [&](KeyCode fromVk) -> const KeyRebind* {
                         const int idx = findBestRebindIndexForCursorState(fromVk, getKeyboardLayoutCursorStateViewId());
                         if (idx < 0 || idx >= (int)g_config.keyRebinds.rebinds.size()) {
                             return nullptr;
@@ -1589,7 +1526,7 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                         }
                     };
 
-                    auto countRebindsForSourceKey = [&](DWORD sourceVk) -> int {
+                    auto countRebindsForSourceKey = [&](KeyCode sourceVk) -> int {
                         int count = 0;
                         for (const auto& rebind : g_config.keyRebinds.rebinds) {
                             if (rebind.fromKey == sourceVk) {
@@ -1599,7 +1536,7 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                         return count;
                     };
 
-                    auto removeCustomLayoutKeyOnly = [&](DWORD sourceVk) {
+                    auto removeCustomLayoutKeyOnly = [&](KeyCode sourceVk) {
                         bool removedLayoutKey = false;
                         auto layoutExtraKeyIt = std::remove(g_config.keyRebinds.layoutExtraKeys.begin(),
                                                             g_config.keyRebinds.layoutExtraKeys.end(), sourceVk);
@@ -1615,7 +1552,7 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                         return removedLayoutKey;
                     };
 
-                    auto removeCustomLayoutKeyAndRebinds = [&](DWORD sourceVk) {
+                    auto removeCustomLayoutKeyAndRebinds = [&](KeyCode sourceVk) {
                         bool removedLayoutKey = removeCustomLayoutKeyOnly(sourceVk);
 
                         int removedRebindCount = 0;
@@ -1753,7 +1690,7 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
 
                     const ImGuiID rebindPopupId = ImGui::GetID(trc("inputs.rebind_config"));
                     bool layoutContextOpenedThisFrame = false;
-                    auto openRebindContextFor = [&](DWORD vk, bool openedFromCustomKey) {
+                    auto openRebindContextFor = [&](KeyCode vk, bool openedFromCustomKey) {
                         layoutContextOpenedThisFrame = true;
                         s_layoutContextVk = vk;
                         s_layoutContextPreferredIndex = -1;
@@ -1781,9 +1718,9 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                         return s;
                     };
 
-                    auto isModifierVk = [](DWORD vk) -> bool {
-                        return vk == VK_CONTROL || vk == VK_LCONTROL || vk == VK_RCONTROL || vk == VK_SHIFT || vk == VK_LSHIFT ||
-                               vk == VK_RSHIFT || vk == VK_MENU || vk == VK_LMENU || vk == VK_RMENU || vk == VK_LWIN || vk == VK_RWIN;
+                    auto isModifierVk = [](KeyCode vk) -> bool {
+                        return vk == Key::Control || vk == Key::LeftControl || vk == Key::RightControl || vk == Key::Shift || vk == Key::LeftShift ||
+                               vk == Key::RightShift || vk == Key::Alt || vk == Key::LeftAlt || vk == Key::RightAlt || vk == Key::LeftSuper || vk == Key::RightSuper;
                     };
 
                     auto isConsumeOnlyLayoutRebind = [](const KeyRebind* rb) -> bool {
@@ -1808,21 +1745,21 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                                rb->shiftLayerOutputDisabled && !isConsumeOnlyLayoutRebind(rb);
                     };
 
-                    auto hasShiftLayerOverride = [&](const KeyRebind* rb, DWORD originalVk) -> bool {
+                    auto hasShiftLayerOverride = [&](const KeyRebind* rb, KeyCode originalVk) -> bool {
                         if (!rb || !rb->shiftLayerEnabled) return false;
                         if (isShiftTypesOutputDisabled(rb)) return true;
                         if (rb->shiftLayerOutputUnicode != 0) return true;
                         if (rb->shiftLayerOutputVK == 0) return false;
                         if (rb->useCustomOutput && rb->customOutputUnicode != 0) return true;
 
-                        DWORD baseTextVk = (rb->useCustomOutput && rb->customOutputVK != 0) ? rb->customOutputVK : originalVk;
+                        KeyCode baseTextVk = (rb->useCustomOutput && rb->customOutputVK != 0) ? rb->customOutputVK : originalVk;
                         if (baseTextVk == 0) baseTextVk = originalVk;
                         if (rb->shiftLayerOutputVK != baseTextVk) return true;
                         // Keep explicit Shift-layer settings visible/configured even when VK matches base output.
                         return true;
                     };
 
-                    auto isNoOpRebindForKey = [&](const KeyRebind& r, DWORD originalVk) -> bool {
+                    auto isNoOpRebindForKey = [&](const KeyRebind& r, KeyCode originalVk) -> bool {
                         if (r.fromKey != originalVk) return false;
                         if (r.triggerOutputDisabled) return false;
                         if (r.baseOutputDisabled) return false;
@@ -1837,73 +1774,68 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                         return true;
                     };
 
-                    auto isMouseButtonVk = [](DWORD vk) -> bool {
-                        return vk == VK_LBUTTON || vk == VK_RBUTTON || vk == VK_MBUTTON || vk == VK_XBUTTON1 || vk == VK_XBUTTON2;
+                    auto isMouseButtonVk = [](KeyCode vk) -> bool {
+                        return vk == Key::MouseLeft || vk == Key::MouseRight || vk == Key::MouseMiddle || vk == Key::MouseX1 || vk == Key::MouseX2;
                     };
 
-                    auto normalizeCapturedLayoutSourceVk = [&](DWORD vk, LPARAM lParam) -> DWORD {
+                    auto normalizeCapturedLayoutSourceVk = [&](KeyCode vk, ScanCode scanWithFlags) -> KeyCode {
                         if (isMouseButtonVk(vk) || isScrollWheelVk(vk)) return vk;
 
-                        uint64_t rawLParam = static_cast<uint64_t>(lParam);
-                        DWORD scanWithFlags = static_cast<DWORD>((rawLParam >> 16) & 0xFFu);
-                        if ((rawLParam & (1ull << 24)) != 0) {
-                            scanWithFlags |= 0xE000u;
-                        }
                         return normalizeModifierVkForDisplay(vk, scanWithFlags);
                     };
 
-                    auto getLayoutSourceButtonLabel = [&](DWORD vk) -> std::string {
+                    auto getLayoutSourceButtonLabel = [&](KeyCode vk) -> std::string {
                         if (isMouseButtonVk(vk) || isScrollWheelVk(vk)) {
                             return normalizeMouseButtonLabel(VkToString(vk));
                         }
 
-                        const DWORD displayScan = getScanCodeWithExtendedFlag(vk);
+                        const ScanCode displayScan = platform::KeyToScanCode(vk);
                         return normalizeMouseButtonLabel(scanCodeToDisplayName(displayScan, vk));
                     };
 
-                    auto getCompactLayoutSourceButtonLabel = [&](DWORD vk) -> std::string {
-                        if (vk == VK_TOOLSCREEN_SCROLL_UP) return "UP";
-                        if (vk == VK_TOOLSCREEN_SCROLL_DOWN) return "DN";
+                    auto getCompactLayoutSourceButtonLabel = [&](KeyCode vk) -> std::string {
+                        if (vk == Key::ScrollUp) return "UP";
+                        if (vk == Key::ScrollDown) return "DN";
                         return getLayoutSourceButtonLabel(vk);
                     };
 
-                    auto customLayoutSourceVkFromScan = [&](DWORD scan) -> DWORD {
-                        DWORD vkFromScan = MapVirtualKey(scan, MAPVK_VSC_TO_VK_EX);
+                    auto customLayoutSourceVkFromScan = [&](ScanCode scan) -> KeyCode {
+                        KeyCode vkFromScan = platform::ScanCodeToKey(scan);
                         if ((scan & 0xFF00) == 0) {
                             switch (scan) {
-                            case 0x47: vkFromScan = VK_NUMPAD7; break;
-                            case 0x48: vkFromScan = VK_NUMPAD8; break;
-                            case 0x49: vkFromScan = VK_NUMPAD9; break;
-                            case 0x4B: vkFromScan = VK_NUMPAD4; break;
-                            case 0x4C: vkFromScan = VK_NUMPAD5; break;
-                            case 0x4D: vkFromScan = VK_NUMPAD6; break;
-                            case 0x4F: vkFromScan = VK_NUMPAD1; break;
-                            case 0x50: vkFromScan = VK_NUMPAD2; break;
-                            case 0x51: vkFromScan = VK_NUMPAD3; break;
-                            case 0x4A: vkFromScan = VK_SUBTRACT; break;
-                            case 0x4E: vkFromScan = VK_ADD; break;
-                            case 0x52: vkFromScan = VK_NUMPAD0; break;
-                            case 0x53: vkFromScan = VK_DECIMAL; break;
+                            case 0x47: vkFromScan = Key::Numpad7; break;
+                            case 0x48: vkFromScan = Key::Numpad8; break;
+                            case 0x49: vkFromScan = Key::Numpad9; break;
+                            case 0x4B: vkFromScan = Key::Numpad4; break;
+                            case 0x4C: vkFromScan = Key::Numpad5; break;
+                            case 0x4D: vkFromScan = Key::Numpad6; break;
+                            case 0x4F: vkFromScan = Key::Numpad1; break;
+                            case 0x50: vkFromScan = Key::Numpad2; break;
+                            case 0x51: vkFromScan = Key::Numpad3; break;
+                            case 0x4A: vkFromScan = Key::NumpadSubtract; break;
+                            case 0x4E: vkFromScan = Key::NumpadAdd; break;
+                            case 0x52: vkFromScan = Key::Numpad0; break;
+                            case 0x53: vkFromScan = Key::NumpadDecimal; break;
                             default: break;
                             }
                         }
                         return normalizeModifierVkForDisplay(vkFromScan, scan);
                     };
 
-                    auto canMoveCustomLayoutSourceKey = [&](DWORD sourceVk, DWORD newSourceVk) {
+                    auto canMoveCustomLayoutSourceKey = [&](KeyCode sourceVk, KeyCode newSourceVk) {
                         if (sourceVk == 0 || newSourceVk == 0) return false;
                         if (sourceVk == newSourceVk) return true;
                         if (containsLayoutSourceKey(g_config.keyRebinds.layoutExtraKeys, newSourceVk)) return false;
                         return countRebindsForSourceKey(newSourceVk) == 0;
                     };
 
-                    auto moveCustomLayoutSourceKey = [&](DWORD sourceVk, DWORD newSourceVk) {
+                    auto moveCustomLayoutSourceKey = [&](KeyCode sourceVk, KeyCode newSourceVk) {
                         if (!canMoveCustomLayoutSourceKey(sourceVk, newSourceVk)) return false;
                         if (sourceVk == newSourceVk) return true;
 
                         bool changed = false;
                         bool movedStoredCustomKey = false;
-                        for (DWORD& storedVk : g_config.keyRebinds.layoutExtraKeys) {
+                        for (KeyCode& storedVk : g_config.keyRebinds.layoutExtraKeys) {
                             if (storedVk != sourceVk) continue;
                             storedVk = newSourceVk;
                             movedStoredCustomKey = true;
@@ -1952,7 +1884,7 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                         return true;
                     };
 
-                    auto queueCustomLayoutKeyRemoval = [&](DWORD sourceVk) {
+                    auto queueCustomLayoutKeyRemoval = [&](KeyCode sourceVk) {
                         const bool builtInSourceKey = containsLayoutSourceKey(builtInLayoutKeys, sourceVk);
                         const bool isStoredCustomKey = containsLayoutSourceKey(g_config.keyRebinds.layoutExtraKeys, sourceVk);
                         const bool isFallbackOnlyCustomKey = !builtInSourceKey && countRebindsForSourceKey(sourceVk) > 0;
@@ -1976,7 +1908,7 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                         openRemoveCustomKeyConfirmPopup = true;
                     };
 
-                    auto isNonTypableTextVk = [&](DWORD vk) -> bool {
+                    auto isNonTypableTextVk = [&](KeyCode vk) -> bool {
                         if (vk == 0) return false;
                         KeyRebind candidate;
                         candidate.enabled = true;
@@ -1984,16 +1916,16 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                         return DoesKeyRebindTriggerCannotType(candidate);
                     };
 
-                    auto resolveBaseTypesVkFor = [&](const KeyRebind* rb, DWORD originalVk) -> DWORD {
+                    auto resolveBaseTypesVkFor = [&](const KeyRebind* rb, KeyCode originalVk) -> KeyCode {
                         if (isBaseTypesOutputDisabled(rb)) return 0;
 
-                        DWORD textVk = (rb && rb->useCustomOutput && rb->customOutputVK != 0) ? rb->customOutputVK : originalVk;
+                        KeyCode textVk = (rb && rb->useCustomOutput && rb->customOutputVK != 0) ? rb->customOutputVK : originalVk;
                         if (textVk == 0) textVk = originalVk;
                         return textVk;
                     };
 
-                    auto resolveTypesVkFor = [&](const KeyRebind* rb, DWORD originalVk, bool useShiftLayer) -> DWORD {
-                        DWORD textVk = resolveBaseTypesVkFor(rb, originalVk);
+                    auto resolveTypesVkFor = [&](const KeyRebind* rb, KeyCode originalVk, bool useShiftLayer) -> KeyCode {
+                        KeyCode textVk = resolveBaseTypesVkFor(rb, originalVk);
                         if (rb && useShiftLayer && rb->shiftLayerEnabled) {
                             if (isShiftTypesOutputDisabled(rb)) return 0;
                             if (rb->shiftLayerOutputVK != 0) {
@@ -2003,26 +1935,26 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                         return textVk;
                     };
 
-                    auto resolveTriggerVkFor = [&](const KeyRebind* rb, DWORD originalVk) -> DWORD {
+                    auto resolveTriggerVkFor = [&](const KeyRebind* rb, KeyCode originalVk) -> KeyCode {
                         if (isTriggerOutputDisabled(rb)) return 0;
-                        DWORD triggerVk = rb ? rb->toKey : originalVk;
+                        KeyCode triggerVk = rb ? rb->toKey : originalVk;
                         if (triggerVk == 0) triggerVk = originalVk;
                         return triggerVk;
                     };
 
-                    auto resolveTriggerScanFor = [&](const KeyRebind* rb, DWORD originalVk) -> DWORD {
-                        const DWORD triggerVk = resolveTriggerVkFor(rb, originalVk);
+                    auto resolveTriggerScanFor = [&](const KeyRebind* rb, KeyCode originalVk) -> ScanCode {
+                        const KeyCode triggerVk = resolveTriggerVkFor(rb, originalVk);
                         if (triggerVk == 0) return 0;
-                        DWORD displayScan = (rb && rb->useCustomOutput && rb->customOutputScanCode != 0) ? rb->customOutputScanCode
-                                                                                                            : getScanCodeWithExtendedFlag(triggerVk);
+                        ScanCode displayScan = (rb && rb->useCustomOutput && rb->customOutputScanCode != 0) ? rb->customOutputScanCode
+                                                                                                            : platform::KeyToScanCode(triggerVk);
                         if (displayScan != 0 && (displayScan & 0xFF00) == 0) {
-                            DWORD derived = getScanCodeWithExtendedFlag(triggerVk);
+                            ScanCode derived = platform::KeyToScanCode(triggerVk);
                             if ((derived & 0xFF00) != 0 && ((derived & 0xFF) == (displayScan & 0xFF))) { displayScan = derived; }
                         }
                         return displayScan;
                     };
 
-                    auto cannotTypeFor = [&](const KeyRebind* rb, DWORD originalVk) -> bool {
+                    auto cannotTypeFor = [&](const KeyRebind* rb, KeyCode originalVk) -> bool {
                         KeyRebind candidate;
                         if (rb != nullptr) {
                             candidate = *rb;
@@ -2034,7 +1966,7 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                         return DoesKeyRebindTriggerCannotType(candidate);
                     };
 
-                    auto typesValueForDisplay = [&](const KeyRebind* rb, DWORD originalVk) -> std::string {
+                    auto typesValueForDisplay = [&](const KeyRebind* rb, KeyCode originalVk) -> std::string {
                         if (isConsumeOnlyLayoutRebind(rb)) return tr("label.none");
                         if (isBaseTypesOutputDisabled(rb)) return tr("label.none");
                         if (cannotTypeFor(rb, originalVk)) return tr("inputs.cannot_type");
@@ -2042,12 +1974,12 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                             return codepointToDisplay((uint32_t)rb->customOutputUnicode);
                         }
 
-                        DWORD textVk = resolveTypesVkFor(rb, originalVk, false);
+                        KeyCode textVk = resolveTypesVkFor(rb, originalVk, false);
                         if (isNonTypableTextVk(textVk)) return tr("inputs.cannot_type");
                         return normalizeMouseButtonLabel(VkToString(textVk));
                     };
 
-                    auto typesShiftValueForDisplay = [&](const KeyRebind* rb, DWORD originalVk) -> std::string {
+                    auto typesShiftValueForDisplay = [&](const KeyRebind* rb, KeyCode originalVk) -> std::string {
                         if (isConsumeOnlyLayoutRebind(rb)) return tr("label.none");
                         if (isShiftTypesOutputDisabled(rb)) return tr("label.none");
                         if (cannotTypeFor(rb, originalVk)) return tr("inputs.cannot_type");
@@ -2056,7 +1988,7 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                             return codepointToDisplay((uint32_t)rb->shiftLayerOutputUnicode);
                         }
 
-                        DWORD textVk = resolveTypesVkFor(rb, originalVk, true);
+                        KeyCode textVk = resolveTypesVkFor(rb, originalVk, true);
                         if (isNonTypableTextVk(textVk)) return tr("inputs.cannot_type");
                         return normalizeMouseButtonLabel(VkToString(textVk));
                     };
@@ -2066,7 +1998,7 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                         return text == cannotTypeText ? std::string("CT") : text;
                     };
 
-                    auto defaultLayoutChangesKey = [&](DWORD vk) {
+                    auto defaultLayoutChangesKey = [&](KeyCode vk) {
                         return std::any_of(g_config.keyRebinds.rebinds.begin(), g_config.keyRebinds.rebinds.end(), [&](const KeyRebind& other) {
                             return other.enabled && other.cursorState == kKeyRebindCursorStateAny &&
                                    MatchesConfiguredInputKeyEvent(vk, vk, other.fromKey) && !isNoOpRebindForKey(other, other.fromKey);
@@ -2078,7 +2010,7 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                         return r.cursorState != kKeyRebindCursorStateAny && defaultLayoutChangesKey(r.fromKey);
                     };
 
-                    auto isConfiguredLayoutRebind = [&](const KeyRebind* rb, DWORD originalVk) -> bool {
+                    auto isConfiguredLayoutRebind = [&](const KeyRebind* rb, KeyCode originalVk) -> bool {
                         if (!rb || rb->fromKey == 0) return false;
                         if (isConsumeOnlyLayoutRebind(rb)) return true;
                         if (isTriggerOutputDisabled(rb)) return true;
@@ -2094,7 +2026,7 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                     };
 
                     // The rebind of the default layout that the key uses in a cursor-state layout without an entry of its own.
-                    auto findInheritedRebindForKey = [&](DWORD vk) -> const KeyRebind* {
+                    auto findInheritedRebindForKey = [&](KeyCode vk) -> const KeyRebind* {
                         if (s_keyboardLayoutCursorStateView == kKeyboardLayoutCursorStateViewAny || findRebindForKey(vk)) return nullptr;
                         for (const auto& r : g_config.keyRebinds.rebinds) {
                             if (!r.enabled || r.cursorState != kKeyRebindCursorStateAny ||
@@ -2106,7 +2038,7 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                         return nullptr;
                     };
 
-                    auto findShownRebindForKey = [&](DWORD vk, bool& inherited) -> const KeyRebind* {
+                    auto findShownRebindForKey = [&](KeyCode vk, bool& inherited) -> const KeyRebind* {
                         const KeyRebind* own = findRebindForKey(vk);
                         const KeyRebind* fromDefault = own ? nullptr : findInheritedRebindForKey(vk);
                         inherited = fromDefault != nullptr;
@@ -2116,7 +2048,7 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                     const ImVec4 inheritedTextColor(0.50f, 0.72f, 1.00f, 1.00f);
                     constexpr ImU32 kInheritedOutline = IM_COL32(100, 150, 225, 200);
 
-                    auto renderLayoutKeyTooltip = [&](DWORD vk, const std::string& keyName, const KeyRebind* rb, bool inherited,
+                    auto renderLayoutKeyTooltip = [&](KeyCode vk, const std::string& keyName, const KeyRebind* rb, bool inherited,
                                                       const char* hint) {
                         ImGui::BeginTooltip();
                         ImGui::Text("%s (%u)", keyName.c_str(), static_cast<unsigned>(vk));
@@ -2124,7 +2056,7 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                             if (isConsumeOnlyLayoutRebind(rb)) {
                                 ImGui::TextUnformatted(trc("label.disabled"));
                             } else {
-                                const DWORD triggerVk = resolveTriggerVkFor(rb, vk);
+                                const KeyCode triggerVk = resolveTriggerVkFor(rb, vk);
                                 const std::string triggers =
                                     (triggerVk == 0) ? std::string(layoutNoneLabel)
                                                      : normalizeMouseButtonLabel(scanCodeToDisplayName(resolveTriggerScanFor(rb, vk), triggerVk));
@@ -2144,10 +2076,10 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                     extern std::atomic<bool> g_isGameFocused;
                     const bool keyboardLayoutGameFocused = g_isGameFocused.load(std::memory_order_acquire);
 
-                    auto drawKeyCell = [&](DWORD vk, const char* label, const ImVec2& pMin, const ImVec2& pMax, const KeyRebind* rb,
+                    auto drawKeyCell = [&](KeyCode vk, const char* label, const ImVec2& pMin, const ImVec2& pMax, const KeyRebind* rb,
                                            bool inherited) {
                         const bool hovered = ImGui::IsItemHovered();
-                        const bool physDown = keyboardLayoutGameFocused && !isScrollWheelVk(vk) && (GetLogicalAsyncKeyState(vk) & 0x8000) != 0;
+                        const bool physDown = keyboardLayoutGameFocused && !isScrollWheelVk(vk) && platform::IsKeyDownNow(vk);
                         const bool active = ImGui::IsItemActive() || physDown;
 
                         struct KeyTheme {
@@ -2169,16 +2101,16 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                             return (ImU32)(r | (g << 8) | (b << 16) | (a << 24));
                         };
 
-                        auto themeForVk = [&](DWORD v) -> KeyTheme {
-                            const bool isMouse = (v == VK_LBUTTON || v == VK_RBUTTON || v == VK_MBUTTON || v == VK_XBUTTON1 || v == VK_XBUTTON2);
-                            const bool isFn = (v == VK_ESCAPE || (v >= VK_F1 && v <= VK_F24) || v == VK_SNAPSHOT || v == VK_SCROLL || v == VK_PAUSE);
-                            const bool isMod = (v == VK_SHIFT || v == VK_LSHIFT || v == VK_RSHIFT || v == VK_CONTROL || v == VK_LCONTROL ||
-                                                v == VK_RCONTROL || v == VK_MENU || v == VK_LMENU || v == VK_RMENU || v == VK_LWIN || v == VK_RWIN ||
-                                                v == VK_TAB || v == VK_CAPITAL || v == VK_BACK || v == VK_RETURN || v == VK_SPACE || v == VK_APPS);
-                            const bool isNav = (v == VK_INSERT || v == VK_DELETE || v == VK_HOME || v == VK_END || v == VK_PRIOR || v == VK_NEXT ||
-                                                v == VK_UP || v == VK_DOWN || v == VK_LEFT || v == VK_RIGHT);
-                            const bool isNum = (v >= VK_NUMPAD0 && v <= VK_NUMPAD9) || v == VK_ADD || v == VK_SUBTRACT || v == VK_MULTIPLY ||
-                                                v == VK_DIVIDE || v == VK_DECIMAL || v == VK_NUMLOCK;
+                        auto themeForVk = [&](KeyCode v) -> KeyTheme {
+                            const bool isMouse = (v == Key::MouseLeft || v == Key::MouseRight || v == Key::MouseMiddle || v == Key::MouseX1 || v == Key::MouseX2);
+                            const bool isFn = (v == Key::Escape || (v >= Key::F1 && v <= Key::F24) || v == Key::PrintScreen || v == Key::ScrollLock || v == Key::Pause);
+                            const bool isMod = (v == Key::Shift || v == Key::LeftShift || v == Key::RightShift || v == Key::Control || v == Key::LeftControl ||
+                                                v == Key::RightControl || v == Key::Alt || v == Key::LeftAlt || v == Key::RightAlt || v == Key::LeftSuper || v == Key::RightSuper ||
+                                                v == Key::Tab || v == Key::CapsLock || v == Key::Backspace || v == Key::Enter || v == Key::Space || v == Key::ContextMenu);
+                            const bool isNav = (v == Key::Insert || v == Key::Delete || v == Key::Home || v == Key::End || v == Key::PageUp || v == Key::PageDown ||
+                                                v == Key::Up || v == Key::Down || v == Key::Left || v == Key::Right);
+                            const bool isNum = (v >= Key::Numpad0 && v <= Key::Numpad9) || v == Key::NumpadAdd || v == Key::NumpadSubtract || v == Key::NumpadMultiply ||
+                                                v == Key::NumpadDivide || v == Key::NumpadDecimal || v == Key::NumLock;
 
                             KeyTheme t{ IM_COL32(80, 86, 98, 255), IM_COL32(45, 49, 60, 255), IM_COL32(18, 18, 20, 255),
                                         IM_COL32(245, 245, 245, 255) };
@@ -2266,8 +2198,8 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                             return true;
                         }();
                         const bool showRebindInfo = hasConfigured && !isNoOp;
-                        DWORD triggerVK = (showRebindInfo && !disabledOutput) ? resolveTriggerVkFor(rb, vk) : vk;
-                        DWORD outScan = (showRebindInfo && !disabledOutput) ? resolveTriggerScanFor(rb, vk) : 0;
+                        KeyCode triggerVK = (showRebindInfo && !disabledOutput) ? resolveTriggerVkFor(rb, vk) : vk;
+                        ScanCode outScan = (showRebindInfo && !disabledOutput) ? resolveTriggerScanFor(rb, vk) : 0;
                         const std::string primaryText = disabledOutput
                                                             ? std::string(layoutNoneLabel)
                                                             : (showRebindInfo ? keyboardLayoutIndicatorText(typesValueForDisplay(rb, vk))
@@ -2572,7 +2504,7 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                     };
 
 #ifdef TOOLSCREEN_GUI_INTEGRATION_TESTS
-                    if (const DWORD requestedContextVk = ConsumeGuiTestOpenKeyboardLayoutContextRequest(); requestedContextVk != 0) {
+                    if (const KeyCode requestedContextVk = ConsumeGuiTestOpenKeyboardLayoutContextRequest(); requestedContextVk != 0) {
                         const bool requestOpenedFromCustomKey =
                             containsLayoutSourceKey(g_config.keyRebinds.layoutExtraKeys, requestedContextVk) ||
                             !containsLayoutSourceKey(builtInLayoutKeys, requestedContextVk);
@@ -2605,7 +2537,7 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                                 continue;
                             }
 
-                            if (kc.vk == VK_ADD && rowIdx == 2) {
+                            if (kc.vk == Key::NumpadAdd && rowIdx == 2) {
                                 const ImVec2 aMin = ImGui::GetCursorScreenPos();
                                 ImGui::Dummy(ImVec2(keyW, keyH));
                                 const ImVec2 aMax = ImVec2(aMin.x + keyW, aMin.y + keyH);
@@ -2617,7 +2549,7 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                                 continue;
                             }
 
-                            if (kc.vk == VK_RETURN && rowIdx == 4 && kc.w < 1.6f) {
+                            if (kc.vk == Key::Enter && rowIdx == 4 && kc.w < 1.6f) {
                                 const ImVec2 aMin = ImGui::GetCursorScreenPos();
                                 ImGui::Dummy(ImVec2(keyW, keyH));
                                 const ImVec2 aMax = ImVec2(aMin.x + keyW, aMin.y + keyH);
@@ -2639,7 +2571,7 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                             RecordGuiTestKeyboardLayoutKeyRect(kc.vk, pMin, pMax);
 #endif
 
-                            DWORD displayVk = kc.vk;
+                            KeyCode displayVk = kc.vk;
                             if (auto it = vkSwap.find(kc.vk); it != vkSwap.end()) {
                                 displayVk = it->second;
                             }
@@ -2669,7 +2601,7 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
 
                     }
 
-                    auto drawTallKey = [&](DWORD vk, const char* label, const ImVec2& anchorMin, const ImVec2& anchorMax) {
+                    auto drawTallKey = [&](KeyCode vk, const char* label, const ImVec2& anchorMin, const ImVec2& anchorMax) {
                         const float w = anchorMax.x - anchorMin.x;
                         const float h = keyH * 2.0f + gap;
 
@@ -2699,10 +2631,10 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                     };
 
                     if (haveNumpadPlusAnchor) {
-                        drawTallKey(VK_ADD, "+", numpadPlusAnchorMin, numpadPlusAnchorMax);
+                        drawTallKey(Key::NumpadAdd, "+", numpadPlusAnchorMin, numpadPlusAnchorMax);
                     }
                     if (haveNumpadEnterAnchor) {
-                        drawTallKey(VK_RETURN, "ENTER", numpadEnterAnchorMin, numpadEnterAnchorMax);
+                        drawTallKey(Key::Enter, "ENTER", numpadEnterAnchorMin, numpadEnterAnchorMax);
                     }
 
                     const float mousePanelX = layoutStart.x + keyboardMaxRowW + unit * 0.9f;
@@ -2734,7 +2666,7 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                         const float topH = (innerMax.y - innerMin.y) * 0.52f;
                         const float splitY = innerMin.y + topH;
 
-                        auto drawMouseSegment = [&](DWORD vk, const char* label, const ImVec2& segMin, const ImVec2& segMax, float segR, ImDrawFlags segFlags) {
+                        auto drawMouseSegment = [&](KeyCode vk, const char* label, const ImVec2& segMin, const ImVec2& segMax, float segR, ImDrawFlags segFlags) {
                             const bool hovered = ImGui::IsItemHovered();
                             const bool active = ImGui::IsItemActive();
 
@@ -2783,7 +2715,7 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                             const bool configured = isConfiguredLayoutRebind(rb, vk);
                             std::string outputLabel;
                             if (configured && !isScrollWheelVk(vk)) { // The scroll buttons are too small for a second line.
-                                const DWORD triggerVk = resolveTriggerVkFor(rb, vk);
+                                const KeyCode triggerVk = resolveTriggerVkFor(rb, vk);
                                 if (isConsumeOnlyLayoutRebind(rb)) {
                                     outputLabel = layoutNoneLabel;
                                 } else if (triggerVk == 0) {
@@ -2882,49 +2814,49 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                         ImGui::InvisibleButton("##mouse_left", ImVec2(leftMax.x - leftMin.x, leftMax.y - leftMin.y),
                                               ImGuiButtonFlags_MouseButtonLeft | ImGuiButtonFlags_MouseButtonRight);
 #ifdef TOOLSCREEN_GUI_INTEGRATION_TESTS
-                        RecordGuiTestKeyboardLayoutKeyRect(VK_LBUTTON, ImGui::GetItemRectMin(), ImGui::GetItemRectMax());
+                        RecordGuiTestKeyboardLayoutKeyRect(Key::MouseLeft, ImGui::GetItemRectMin(), ImGui::GetItemRectMax());
 #endif
-                        drawMouseSegment(VK_LBUTTON, "MB1", leftMin, leftMax, bodyR * 0.75f, ImDrawFlags_RoundCornersTopLeft);
+                        drawMouseSegment(Key::MouseLeft, "MB1", leftMin, leftMax, bodyR * 0.75f, ImDrawFlags_RoundCornersTopLeft);
 
                         ImGui::SetCursorScreenPos(rightMin);
                         ImGui::InvisibleButton("##mouse_right", ImVec2(rightMax.x - rightMin.x, rightMax.y - rightMin.y),
                                               ImGuiButtonFlags_MouseButtonLeft | ImGuiButtonFlags_MouseButtonRight);
 #ifdef TOOLSCREEN_GUI_INTEGRATION_TESTS
-                        RecordGuiTestKeyboardLayoutKeyRect(VK_RBUTTON, ImGui::GetItemRectMin(), ImGui::GetItemRectMax());
+                        RecordGuiTestKeyboardLayoutKeyRect(Key::MouseRight, ImGui::GetItemRectMin(), ImGui::GetItemRectMax());
 #endif
-                        drawMouseSegment(VK_RBUTTON, "MB2", rightMin, rightMax, bodyR * 0.75f, ImDrawFlags_RoundCornersTopRight);
+                        drawMouseSegment(Key::MouseRight, "MB2", rightMin, rightMax, bodyR * 0.75f, ImDrawFlags_RoundCornersTopRight);
 
                         ImGui::SetCursorScreenPos(wheelMin);
                         ImGui::InvisibleButton("##mouse_mid", ImVec2(wheelMax.x - wheelMin.x, wheelMax.y - wheelMin.y),
                                               ImGuiButtonFlags_MouseButtonLeft | ImGuiButtonFlags_MouseButtonRight);
 #ifdef TOOLSCREEN_GUI_INTEGRATION_TESTS
-                        RecordGuiTestKeyboardLayoutKeyRect(VK_MBUTTON, ImGui::GetItemRectMin(), ImGui::GetItemRectMax());
+                        RecordGuiTestKeyboardLayoutKeyRect(Key::MouseMiddle, ImGui::GetItemRectMin(), ImGui::GetItemRectMax());
 #endif
-                        drawMouseSegment(VK_MBUTTON, "MB3", wheelMin, wheelMax, 6.0f * keyboardScale, ImDrawFlags_RoundCornersAll);
+                        drawMouseSegment(Key::MouseMiddle, "MB3", wheelMin, wheelMax, 6.0f * keyboardScale, ImDrawFlags_RoundCornersAll);
 
                         ImGui::SetCursorScreenPos(side1Min);
                         ImGui::InvisibleButton("##mouse_x1", ImVec2(side1Max.x - side1Min.x, side1Max.y - side1Min.y),
                                               ImGuiButtonFlags_MouseButtonLeft | ImGuiButtonFlags_MouseButtonRight);
 #ifdef TOOLSCREEN_GUI_INTEGRATION_TESTS
-                        RecordGuiTestKeyboardLayoutKeyRect(VK_XBUTTON2, ImGui::GetItemRectMin(), ImGui::GetItemRectMax());
+                        RecordGuiTestKeyboardLayoutKeyRect(Key::MouseX2, ImGui::GetItemRectMin(), ImGui::GetItemRectMax());
 #endif
-                        drawMouseSegment(VK_XBUTTON2, "MB5", side1Min, side1Max, 6.0f * keyboardScale, ImDrawFlags_RoundCornersAll);
+                        drawMouseSegment(Key::MouseX2, "MB5", side1Min, side1Max, 6.0f * keyboardScale, ImDrawFlags_RoundCornersAll);
 
                         ImGui::SetCursorScreenPos(side2Min);
                         ImGui::InvisibleButton("##mouse_x2", ImVec2(side2Max.x - side2Min.x, side2Max.y - side2Min.y),
                                               ImGuiButtonFlags_MouseButtonLeft | ImGuiButtonFlags_MouseButtonRight);
 #ifdef TOOLSCREEN_GUI_INTEGRATION_TESTS
-                        RecordGuiTestKeyboardLayoutKeyRect(VK_XBUTTON1, ImGui::GetItemRectMin(), ImGui::GetItemRectMax());
+                        RecordGuiTestKeyboardLayoutKeyRect(Key::MouseX1, ImGui::GetItemRectMin(), ImGui::GetItemRectMax());
 #endif
-                        drawMouseSegment(VK_XBUTTON1, "MB4", side2Min, side2Max, 6.0f * keyboardScale, ImDrawFlags_RoundCornersAll);
+                        drawMouseSegment(Key::MouseX1, "MB4", side2Min, side2Max, 6.0f * keyboardScale, ImDrawFlags_RoundCornersAll);
 
                         ImGui::SetCursorScreenPos(scrollUpMin);
                         ImGui::InvisibleButton("##mouse_scroll_up", ImVec2(scrollUpMax.x - scrollUpMin.x, scrollUpMax.y - scrollUpMin.y),
                                               ImGuiButtonFlags_MouseButtonLeft | ImGuiButtonFlags_MouseButtonRight);
 #ifdef TOOLSCREEN_GUI_INTEGRATION_TESTS
-                        RecordGuiTestKeyboardLayoutKeyRect(VK_TOOLSCREEN_SCROLL_UP, ImGui::GetItemRectMin(), ImGui::GetItemRectMax());
+                        RecordGuiTestKeyboardLayoutKeyRect(Key::ScrollUp, ImGui::GetItemRectMin(), ImGui::GetItemRectMax());
 #endif
-                        drawMouseSegment(VK_TOOLSCREEN_SCROLL_UP, "UP", scrollUpMin, scrollUpMax, 6.0f * keyboardScale,
+                        drawMouseSegment(Key::ScrollUp, "UP", scrollUpMin, scrollUpMax, 6.0f * keyboardScale,
                                          ImDrawFlags_RoundCornersAll);
 
                         ImGui::SetCursorScreenPos(scrollDownMin);
@@ -2932,9 +2864,9 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                                               ImVec2(scrollDownMax.x - scrollDownMin.x, scrollDownMax.y - scrollDownMin.y),
                                               ImGuiButtonFlags_MouseButtonLeft | ImGuiButtonFlags_MouseButtonRight);
 #ifdef TOOLSCREEN_GUI_INTEGRATION_TESTS
-                        RecordGuiTestKeyboardLayoutKeyRect(VK_TOOLSCREEN_SCROLL_DOWN, ImGui::GetItemRectMin(), ImGui::GetItemRectMax());
+                        RecordGuiTestKeyboardLayoutKeyRect(Key::ScrollDown, ImGui::GetItemRectMin(), ImGui::GetItemRectMax());
 #endif
-                        drawMouseSegment(VK_TOOLSCREEN_SCROLL_DOWN, "DN", scrollDownMin, scrollDownMax, 6.0f * keyboardScale,
+                        drawMouseSegment(Key::ScrollDown, "DN", scrollDownMin, scrollDownMax, 6.0f * keyboardScale,
                                          ImDrawFlags_RoundCornersAll);
                     }
 
@@ -3022,7 +2954,7 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
 
                         syncUnicodeEditBuffers();
 
-                        auto eraseRebindsForKeyAndCursorState = [&](DWORD fromVk, const char* cursorStateId) {
+                        auto eraseRebindsForKeyAndCursorState = [&](KeyCode fromVk, const char* cursorStateId) {
                             for (int eraseIdx = (int)g_config.keyRebinds.rebinds.size() - 1; eraseIdx >= 0; --eraseIdx) {
                                 const auto& rebind = g_config.keyRebinds.rebinds[eraseIdx];
                                 if (rebind.fromKey != fromVk || rebind.cursorState != cursorStateId) continue;
@@ -3030,7 +2962,7 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                             }
                         };
 
-                        auto findBestRebindIndexForKey = [&](DWORD fromVk) -> int {
+                        auto findBestRebindIndexForKey = [&](KeyCode fromVk) -> int {
                             return findBestRebindIndexForCursorState(fromVk, getKeyboardLayoutCursorStateViewId());
                         };
 
@@ -3043,7 +2975,7 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                             s_layoutContextPreferredIndex = idx;
                         }
 
-                        auto createRebindForKeyIfMissing = [&](DWORD fromVk) -> int {
+                        auto createRebindForKeyIfMissing = [&](KeyCode fromVk) -> int {
                             s_layoutAddedRebindIndex = -1;
                             const char* cursorStateId = getKeyboardLayoutCursorStateViewId();
                             // An old config can hold several for one key. Edit the one that the menu shows.
@@ -3080,7 +3012,7 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                         };
 
                         // For edits that can still be cancelled. They must not change the rebind before they are applied.
-                        auto createRebindForPendingEdit = [&](DWORD fromVk) -> int {
+                        auto createRebindForPendingEdit = [&](KeyCode fromVk) -> int {
                             s_layoutCustomInputCapturePending = false; // One key press must not answer both.
                             const int addedIdx = s_layoutAddedRebindIndex;
                             const size_t oldCount = g_config.keyRebinds.rebinds.size();
@@ -3089,11 +3021,11 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                             return editIdx;
                         };
 
-                        auto typesValueFor = [&](const KeyRebind* rb, DWORD originalVk) -> std::string {
+                        auto typesValueFor = [&](const KeyRebind* rb, KeyCode originalVk) -> std::string {
                             return typesValueForDisplay(rb, originalVk);
                         };
 
-                        auto typesShiftValueFor = [&](const KeyRebind* rb, DWORD originalVk) -> std::string {
+                        auto typesShiftValueFor = [&](const KeyRebind* rb, KeyCode originalVk) -> std::string {
                             const std::string shiftValue = typesShiftValueForDisplay(rb, originalVk);
                             if (!hasShiftLayerOverride(rb, originalVk)) {
                                 return tr("inputs.types_shift_inherits_format", shiftValue.c_str());
@@ -3101,13 +3033,13 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                             return shiftValue;
                         };
 
-                        auto triggersValueFor = [&](const KeyRebind* rb, DWORD originalVk) -> std::string {
+                        auto triggersValueFor = [&](const KeyRebind* rb, KeyCode originalVk) -> std::string {
                             if (isConsumeOnlyLayoutRebind(rb)) return tr("label.disabled");
                             if (isConsumeOnlyLayoutRebind(rb)) return tr("label.none");
                             if (isTriggerOutputDisabled(rb)) return tr("label.none");
-                            DWORD triggerVk = resolveTriggerVkFor(rb, originalVk);
+                            KeyCode triggerVk = resolveTriggerVkFor(rb, originalVk);
                             if (triggerVk == 0) return tr("label.none");
-                            DWORD displayScan = resolveTriggerScanFor(rb, originalVk);
+                            ScanCode displayScan = resolveTriggerScanFor(rb, originalVk);
                             return scanCodeToDisplayName(displayScan, triggerVk);
                         };
 
@@ -3115,7 +3047,7 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                             r.useCustomOutput = (r.customOutputVK != 0) || (r.customOutputUnicode != 0) || (r.customOutputScanCode != 0);
                         };
 
-                        auto clearBaseTypesOverrideIfDefault = [&](KeyRebind& r, DWORD originalVk) {
+                        auto clearBaseTypesOverrideIfDefault = [&](KeyRebind& r, KeyCode originalVk) {
                             if (r.baseOutputDisabled) {
                                 syncCustomOutputState(r);
                                 return;
@@ -3126,7 +3058,7 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                             syncCustomOutputState(r);
                         };
 
-                        auto clearShiftLayerOverrideIfDefault = [&](KeyRebind& r, DWORD originalVk) {
+                        auto clearShiftLayerOverrideIfDefault = [&](KeyRebind& r, KeyCode originalVk) {
                             if (!r.shiftLayerEnabled) {
                                 r.shiftLayerUsesCapsLock = false;
                                 r.shiftLayerOutputDisabled = false;
@@ -3150,7 +3082,7 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                                 return;
                             }
 
-                            const DWORD baseTypesVk = resolveTypesVkFor(&r, originalVk, false);
+                            const KeyCode baseTypesVk = resolveTypesVkFor(&r, originalVk, false);
                             if (r.shiftLayerOutputVK == 0) {
                                 r.shiftLayerOutputVK = baseTypesVk;
                             }
@@ -3175,8 +3107,8 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                             r.enabled = enabled;
                         };
 
-                        auto setFullRebindState = [&](KeyRebind& r, DWORD originalVk) {
-                            DWORD unifiedVk = resolveTriggerVkFor(&r, originalVk);
+                        auto setFullRebindState = [&](KeyRebind& r, KeyCode originalVk) {
+                            KeyCode unifiedVk = resolveTriggerVkFor(&r, originalVk);
                             if (unifiedVk == 0) unifiedVk = originalVk;
 
                             r.toKey = unifiedVk;
@@ -3194,7 +3126,7 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                             clearBaseTypesOverrideIfDefault(r, originalVk);
                         };
 
-                        auto isSplitRebindUiMode = [&](const KeyRebind* rb, DWORD originalVk) -> bool {
+                        auto isSplitRebindUiMode = [&](const KeyRebind* rb, KeyCode originalVk) -> bool {
                             if (!rb) return false;
                             if (rb->triggerOutputDisabled) return true;
                             if (rb->baseOutputDisabled) return true;
@@ -3207,15 +3139,15 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                             return resolveTypesVkFor(rb, originalVk, false) != resolveTriggerVkFor(rb, originalVk);
                         };
 
-                        struct KnownScanCode { DWORD scan; std::string name; int group; };
+                        struct KnownScanCode { ScanCode scan; std::string name; int group; };
                         enum ScanGroup { SG_Alpha=0, SG_Digit, SG_Function, SG_Nav, SG_Numpad, SG_Modifier, SG_Other, SG_Raw, SG_COUNT };
 
                         static std::vector<KnownScanCode> s_knownScanCodes;
                         static bool s_knownScanCodesBuilt = false;
-                        static HKL s_knownScanCodesHkl = nullptr;
-                        if (!s_knownScanCodesBuilt || s_knownScanCodesHkl != currentHkl) {
+                        static std::uintptr_t s_knownScanCodesLayoutId = 0;
+                        if (!s_knownScanCodesBuilt || s_knownScanCodesLayoutId != currentLayoutId) {
                             struct ScanMenuEntry {
-                                DWORD scan = 0;
+                                ScanCode scan = 0;
                                 std::string name;
                                 std::string sortName;
                                 int group = 0;
@@ -3234,134 +3166,134 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                                 return s;
                             };
 
-                            auto navOrderForVk = [](DWORD vk) -> int {
+                            auto navOrderForVk = [](KeyCode vk) -> int {
                                 switch (vk) {
-                                case VK_INSERT: return 0;
-                                case VK_HOME: return 1;
-                                case VK_PRIOR: return 2;
-                                case VK_DELETE: return 3;
-                                case VK_END: return 4;
-                                case VK_NEXT: return 5;
-                                case VK_UP: return 6;
-                                case VK_LEFT: return 7;
-                                case VK_DOWN: return 8;
-                                case VK_RIGHT: return 9;
-                                case VK_SNAPSHOT: return 10;
-                                case VK_SCROLL: return 11;
-                                case VK_PAUSE: return 12;
+                                case Key::Insert: return 0;
+                                case Key::Home: return 1;
+                                case Key::PageUp: return 2;
+                                case Key::Delete: return 3;
+                                case Key::End: return 4;
+                                case Key::PageDown: return 5;
+                                case Key::Up: return 6;
+                                case Key::Left: return 7;
+                                case Key::Down: return 8;
+                                case Key::Right: return 9;
+                                case Key::PrintScreen: return 10;
+                                case Key::ScrollLock: return 11;
+                                case Key::Pause: return 12;
                                 default: return 1000 + (int)vk;
                                 }
                             };
 
-                            auto numpadOrderFor = [](DWORD vk, DWORD scan) -> int {
+                            auto numpadOrderFor = [](KeyCode vk, ScanCode scan) -> int {
                                 switch (vk) {
-                                case VK_NUMLOCK: return 0;
-                                case VK_DIVIDE: return 1;
-                                case VK_MULTIPLY: return 2;
-                                case VK_SUBTRACT: return 3;
-                                case VK_NUMPAD7: return 4;
-                                case VK_NUMPAD8: return 5;
-                                case VK_NUMPAD9: return 6;
-                                case VK_ADD: return 7;
-                                case VK_NUMPAD4: return 8;
-                                case VK_NUMPAD5: return 9;
-                                case VK_NUMPAD6: return 10;
-                                case VK_NUMPAD1: return 11;
-                                case VK_NUMPAD2: return 12;
-                                case VK_NUMPAD3: return 13;
-                                case VK_RETURN: return ((scan & 0xFF00) != 0) ? 14 : 1000;
-                                case VK_NUMPAD0: return 15;
-                                case VK_DECIMAL: return 16;
+                                case Key::NumLock: return 0;
+                                case Key::NumpadDivide: return 1;
+                                case Key::NumpadMultiply: return 2;
+                                case Key::NumpadSubtract: return 3;
+                                case Key::Numpad7: return 4;
+                                case Key::Numpad8: return 5;
+                                case Key::Numpad9: return 6;
+                                case Key::NumpadAdd: return 7;
+                                case Key::Numpad4: return 8;
+                                case Key::Numpad5: return 9;
+                                case Key::Numpad6: return 10;
+                                case Key::Numpad1: return 11;
+                                case Key::Numpad2: return 12;
+                                case Key::Numpad3: return 13;
+                                case Key::Enter: return ((scan & 0xFF00) != 0) ? 14 : 1000;
+                                case Key::Numpad0: return 15;
+                                case Key::NumpadDecimal: return 16;
                                 default: return 1000 + (int)vk;
                                 }
                             };
 
-                            auto modifierOrderForVk = [](DWORD vk) -> int {
+                            auto modifierOrderForVk = [](KeyCode vk) -> int {
                                 switch (vk) {
-                                case VK_ESCAPE: return 0;
-                                case VK_TAB: return 1;
-                                case VK_CAPITAL: return 2;
-                                case VK_SHIFT:
-                                case VK_LSHIFT:
-                                case VK_RSHIFT:
+                                case Key::Escape: return 0;
+                                case Key::Tab: return 1;
+                                case Key::CapsLock: return 2;
+                                case Key::Shift:
+                                case Key::LeftShift:
+                                case Key::RightShift:
                                     return 3;
-                                case VK_CONTROL:
-                                case VK_LCONTROL:
-                                case VK_RCONTROL:
+                                case Key::Control:
+                                case Key::LeftControl:
+                                case Key::RightControl:
                                     return 4;
-                                case VK_MENU:
-                                case VK_LMENU:
-                                case VK_RMENU:
+                                case Key::Alt:
+                                case Key::LeftAlt:
+                                case Key::RightAlt:
                                     return 5;
-                                case VK_LWIN:
-                                case VK_RWIN:
+                                case Key::LeftSuper:
+                                case Key::RightSuper:
                                     return 6;
-                                case VK_SPACE: return 7;
-                                case VK_RETURN: return 8;
-                                case VK_BACK: return 9;
-                                case VK_APPS: return 10;
+                                case Key::Space: return 7;
+                                case Key::Enter: return 8;
+                                case Key::Backspace: return 9;
+                                case Key::ContextMenu: return 10;
                                 default: return 1000 + (int)vk;
                                 }
                             };
 
 
-                            auto classifyGroupOrder = [&](DWORD scan, DWORD vk) -> std::pair<int, int> {
+                            auto classifyGroupOrder = [&](ScanCode scan, KeyCode vk) -> std::pair<int, int> {
                                 if (vk >= 'A' && vk <= 'Z') {
                                     return { SG_Alpha, (int)(vk - 'A') };
                                 }
                                 if (vk >= '0' && vk <= '9') {
                                     return { SG_Digit, (int)(vk - '0') };
                                 }
-                                if (vk >= VK_F1 && vk <= VK_F24) {
-                                    return { SG_Function, (int)(vk - VK_F1) };
+                                if (vk >= Key::F1 && vk <= Key::F24) {
+                                    return { SG_Function, (int)(vk - Key::F1) };
                                 }
 
                                 switch (vk) {
-                                case VK_INSERT:
-                                case VK_HOME:
-                                case VK_PRIOR:
-                                case VK_DELETE:
-                                case VK_END:
-                                case VK_NEXT:
-                                case VK_UP:
-                                case VK_LEFT:
-                                case VK_DOWN:
-                                case VK_RIGHT:
-                                case VK_SNAPSHOT:
-                                case VK_SCROLL:
-                                case VK_PAUSE:
+                                case Key::Insert:
+                                case Key::Home:
+                                case Key::PageUp:
+                                case Key::Delete:
+                                case Key::End:
+                                case Key::PageDown:
+                                case Key::Up:
+                                case Key::Left:
+                                case Key::Down:
+                                case Key::Right:
+                                case Key::PrintScreen:
+                                case Key::ScrollLock:
+                                case Key::Pause:
                                     return { SG_Nav, navOrderForVk(vk) };
                                 default:
                                     break;
                                 }
 
                                 const bool isNumpad =
-                                    (vk >= VK_NUMPAD0 && vk <= VK_NUMPAD9) || vk == VK_NUMLOCK || vk == VK_DIVIDE ||
-                                    vk == VK_MULTIPLY || vk == VK_SUBTRACT || vk == VK_ADD || vk == VK_DECIMAL ||
-                                    (vk == VK_RETURN && ((scan & 0xFF00) != 0));
+                                    (vk >= Key::Numpad0 && vk <= Key::Numpad9) || vk == Key::NumLock || vk == Key::NumpadDivide ||
+                                    vk == Key::NumpadMultiply || vk == Key::NumpadSubtract || vk == Key::NumpadAdd || vk == Key::NumpadDecimal ||
+                                    (vk == Key::Enter && ((scan & 0xFF00) != 0));
                                 if (isNumpad) {
                                     return { SG_Numpad, numpadOrderFor(vk, scan) };
                                 }
 
                                 switch (vk) {
-                                case VK_ESCAPE:
-                                case VK_TAB:
-                                case VK_CAPITAL:
-                                case VK_SHIFT:
-                                case VK_LSHIFT:
-                                case VK_RSHIFT:
-                                case VK_CONTROL:
-                                case VK_LCONTROL:
-                                case VK_RCONTROL:
-                                case VK_MENU:
-                                case VK_LMENU:
-                                case VK_RMENU:
-                                case VK_LWIN:
-                                case VK_RWIN:
-                                case VK_SPACE:
-                                case VK_RETURN:
-                                case VK_BACK:
-                                case VK_APPS:
+                                case Key::Escape:
+                                case Key::Tab:
+                                case Key::CapsLock:
+                                case Key::Shift:
+                                case Key::LeftShift:
+                                case Key::RightShift:
+                                case Key::Control:
+                                case Key::LeftControl:
+                                case Key::RightControl:
+                                case Key::Alt:
+                                case Key::LeftAlt:
+                                case Key::RightAlt:
+                                case Key::LeftSuper:
+                                case Key::RightSuper:
+                                case Key::Space:
+                                case Key::Enter:
+                                case Key::Backspace:
+                                case Key::ContextMenu:
                                     return { SG_Modifier, modifierOrderForVk(vk) };
                                 default:
                                     break;
@@ -3374,29 +3306,29 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                                 return { SG_Other, (int)vk };
                             };
 
-                            auto numpadVkForNonExtendedScan = [](DWORD scan) -> DWORD {
+                            auto numpadVkForNonExtendedScan = [](ScanCode scan) -> KeyCode {
                                 switch (scan) {
-                                case 0x47: return VK_NUMPAD7;
-                                case 0x48: return VK_NUMPAD8;
-                                case 0x49: return VK_NUMPAD9;
-                                case 0x4B: return VK_NUMPAD4;
-                                case 0x4C: return VK_NUMPAD5;
-                                case 0x4D: return VK_NUMPAD6;
-                                case 0x4F: return VK_NUMPAD1;
-                                case 0x50: return VK_NUMPAD2;
-                                case 0x51: return VK_NUMPAD3;
-                                case 0x4A: return VK_SUBTRACT;
-                                case 0x4E: return VK_ADD;
-                                case 0x52: return VK_NUMPAD0;
-                                case 0x53: return VK_DECIMAL;
+                                case 0x47: return Key::Numpad7;
+                                case 0x48: return Key::Numpad8;
+                                case 0x49: return Key::Numpad9;
+                                case 0x4B: return Key::Numpad4;
+                                case 0x4C: return Key::Numpad5;
+                                case 0x4D: return Key::Numpad6;
+                                case 0x4F: return Key::Numpad1;
+                                case 0x50: return Key::Numpad2;
+                                case 0x51: return Key::Numpad3;
+                                case 0x4A: return Key::NumpadSubtract;
+                                case 0x4E: return Key::NumpadAdd;
+                                case 0x52: return Key::Numpad0;
+                                case 0x53: return Key::NumpadDecimal;
                                 default: return 0;
                                 }
                             };
 
-                            auto appendScan = [&](DWORD scan) {
-                                DWORD vkFromScan = MapVirtualKey(scan, MAPVK_VSC_TO_VK_EX);
+                            auto appendScan = [&](ScanCode scan) {
+                                KeyCode vkFromScan = platform::ScanCodeToKey(scan);
                                 if ((scan & 0xFF00) == 0) {
-                                    DWORD npVk = numpadVkForNonExtendedScan(scan);
+                                    KeyCode npVk = numpadVkForNonExtendedScan(scan);
                                     if (npVk != 0) vkFromScan = npVk;
                                 }
                                 vkFromScan = normalizeModifierVkForDisplay(vkFromScan, scan);
@@ -3411,11 +3343,11 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                                 entries.push_back(std::move(e));
                             };
 
-                            for (DWORD low = 1; low <= 0xFF; ++low) {
+                            for (ScanCode low = 1; low <= 0xFF; ++low) {
                                 appendScan(low);
                             }
 
-                            for (DWORD low = 1; low <= 0xFF; ++low) {
+                            for (ScanCode low = 1; low <= 0xFF; ++low) {
                                 appendScan(0xE000 | low);
                             }
 
@@ -3431,10 +3363,10 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                             }
 
                             s_knownScanCodesBuilt = true;
-                            s_knownScanCodesHkl = currentHkl;
+                            s_knownScanCodesLayoutId = currentLayoutId;
                         }
 
-                        auto formatScanHex = [](DWORD scan) -> std::string {
+                        auto formatScanHex = [](ScanCode scan) -> std::string {
                             auto hex2 = [](unsigned v) -> std::string {
                                 static const char* kHex = "0123456789ABCDEF";
                                 std::string s;
@@ -3454,11 +3386,11 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                             s_layoutBindIndex < (int)g_config.keyRebinds.rebinds.size()) {
                             MarkRebindCaptureActive();
 
-                            DWORD capturedVk = 0;
-                            LPARAM capturedLParam = 0;
+                            KeyCode capturedVk = 0;
+                            ScanCode capturedScanCode = 0;
                             bool capturedIsMouse = false;
-                            if (ConsumeBindingInputEventSince(s_layoutBindLastSeq, capturedVk, capturedLParam, capturedIsMouse)) {
-                                if (capturedVk == VK_ESCAPE) {
+                            if (ConsumeBindingInputEventSince(s_layoutBindLastSeq, capturedVk, capturedScanCode, capturedIsMouse)) {
+                                if (capturedVk == Key::Escape) {
                                     endLayoutEdit();
                                 } else {
                                     auto& r = g_config.keyRebinds.rebinds[s_layoutBindIndex];
@@ -3479,7 +3411,7 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                                             r.baseOutputDisabled = false;
                                             r.useCustomOutput = true;
                                             r.customOutputVK = capturedVk;
-                                            if (capturedVk == VK_PAUSE) r.legacyPauseScanCode = false;
+                                            if (capturedVk == Key::Pause) r.legacyPauseScanCode = false;
                                             if (isScrollWheelVk(capturedVk)) r.scrollsAgainOnRelease = false;
                                             r.customOutputUnicode = 0;
                                             if (s_layoutBindIndex >= 0 && s_layoutBindIndex < (int)s_rebindUnicodeTextEdit.size()) {
@@ -3496,7 +3428,7 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                                             r.shiftLayerEnabled = true;
                                             r.shiftLayerOutputDisabled = false;
                                             r.shiftLayerOutputVK = capturedVk;
-                                            if (capturedVk == VK_PAUSE) r.legacyPauseScanCode = false;
+                                            if (capturedVk == Key::Pause) r.legacyPauseScanCode = false;
                                             if (isScrollWheelVk(capturedVk)) r.scrollsAgainOnRelease = false;
                                             r.shiftLayerOutputUnicode = 0;
 
@@ -3524,7 +3456,7 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                                         const int boundIdx = s_layoutBindIndex;
                                         s_layoutBindTarget = LayoutBindTarget::None;
                                         s_layoutBindIndex = -1;
-                                        (void)capturedLParam;
+                                        (void)capturedScanCode;
                                         (void)capturedIsMouse;
                                         removeEmptyLayoutRebind(boundIdx);
                                     }
@@ -3577,11 +3509,11 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                                         if (r.shiftLayerOutputVK == 0) {
                                             r.shiftLayerOutputVK = resolveTypesVkFor(&r, r.fromKey, false);
                                         }
-                                        r.shiftLayerOutputUnicode = (DWORD)cp;
+                                        r.shiftLayerOutputUnicode = (KeyCode)cp;
                                         if (cp == 0) { clearShiftLayerOverrideIfDefault(r, r.fromKey); }
                                     } else {
                                         r.baseOutputDisabled = false;
-                                        r.customOutputUnicode = (DWORD)cp;
+                                        r.customOutputUnicode = (KeyCode)cp;
                                         if (cp != 0) {
                                             r.useCustomOutput = true;
                                         } else if (r.customOutputVK == 0 && r.customOutputScanCode == 0) {
@@ -3628,10 +3560,10 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                         };
 
                         // The Toolscreen hotkeys that use a key, for information only.
-                        auto listHotkeysUsingKey = [&](DWORD vk, bool mainKeyOnly, bool isPhysicalKey) -> std::string {
+                        auto listHotkeysUsingKey = [&](KeyCode vk, bool mainKeyOnly, bool isPhysicalKey) -> std::string {
                             std::string names;
-                            const auto isKey = [&](DWORD key) { return MatchesConfiguredInputKeyEvent(vk, vk, key); };
-                            const auto check = [&](const std::vector<DWORD>& keys, bool isGuiHotkey = false) {
+                            const auto isKey = [&](KeyCode key) { return MatchesConfiguredInputKeyEvent(vk, vk, key); };
+                            const auto check = [&](const std::vector<KeyCode>& keys, bool isGuiHotkey = false) {
                                 if (keys.empty()) return;
                                 if (mainKeyOnly && !isGuiHotkey ? !isKey(keys.back()) : std::none_of(keys.begin(), keys.end(), isKey)) return;
                                 const std::string label = FindHotkeyConflict(keys, "");
@@ -3677,7 +3609,7 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                             }
                             if (g_config.keyRebinds.resolveRebindTargetsForHotkeys && shown && shown->enabled &&
                                 !isConsumeOnlyLayoutRebind(shown)) {
-                                const DWORD targetVk = resolveTriggerVkFor(shown, s_layoutContextVk);
+                                const KeyCode targetVk = resolveTriggerVkFor(shown, s_layoutContextVk);
                                 if (targetVk != 0 && targetVk != s_layoutContextVk) {
                                     if (const std::string names = listHotkeysUsingKey(targetVk, true, false); !names.empty()) {
                                         ImGui::TextUnformatted(
@@ -3714,8 +3646,8 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                             MarkRebindBindingActive();
                         };
 
-                        auto getScrollWheelPopupLabel = [&](DWORD vk) -> const char* {
-                            return (vk == VK_TOOLSCREEN_SCROLL_DOWN) ? trc("inputs.scroll_down_label") : trc("inputs.scroll_up_label");
+                        auto getScrollWheelPopupLabel = [&](KeyCode vk) -> const char* {
+                            return (vk == Key::ScrollDown) ? trc("inputs.scroll_down_label") : trc("inputs.scroll_up_label");
                         };
 
                         auto setLayoutDisabledState = [&](LayoutDisableTarget target, bool disabled) {
@@ -3855,15 +3787,15 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                         };
 
                         // The key that the output replaces, when it could take over the source key. 0 when there is nothing to offer.
-                        auto findSwapVk = [&]() -> DWORD {
+                        auto findSwapVk = [&]() -> KeyCode {
                             if (!rbPtr || !rbPtr->enabled || s_layoutBindTarget != LayoutBindTarget::None || isConsumeOnlyLayoutRebind(rbPtr)) return 0;
                             // Nothing here may be set to press left click.
-                            if (s_layoutContextVk == VK_LBUTTON) return 0;
-                            const DWORD outputVk = resolveTriggerVkFor(rbPtr, s_layoutContextVk);
+                            if (s_layoutContextVk == Key::MouseLeft) return 0;
+                            const KeyCode outputVk = resolveTriggerVkFor(rbPtr, s_layoutContextVk);
                             if (outputVk == 0 || outputVk > 0xFF || outputVk == s_layoutContextVk) return 0;
-                            if (rbPtr->customOutputScanCode != 0 && rbPtr->customOutputScanCode != getScanCodeWithExtendedFlag(outputVk)) return 0;
+                            if (rbPtr->customOutputScanCode != 0 && rbPtr->customOutputScanCode != platform::KeyToScanCode(outputVk)) return 0;
                             // A modifier without a side is not a key of its own.
-                            if (outputVk == VK_SHIFT || outputVk == VK_CONTROL || outputVk == VK_MENU) return 0;
+                            if (outputVk == Key::Shift || outputVk == Key::Control || outputVk == Key::Alt) return 0;
                             if (findInheritedRebindForKey(outputVk)) return 0;
                             const bool hasRebind = std::any_of(
                                 g_config.keyRebinds.rebinds.begin(), g_config.keyRebinds.rebinds.end(), [&](const KeyRebind& other) {
@@ -3906,15 +3838,15 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                         if (allowCustomLayoutInputPicker && s_layoutCustomInputCapturePending) {
                             MarkRebindCaptureActive();
 
-                            DWORD capturedVk = 0;
-                            LPARAM capturedLParam = 0;
+                            KeyCode capturedVk = 0;
+                            ScanCode capturedScanCode = 0;
                             bool capturedIsMouse = false;
-                            if (ConsumeBindingInputEventSince(s_layoutCustomInputCaptureLastSeq, capturedVk, capturedLParam, capturedIsMouse)) {
+                            if (ConsumeBindingInputEventSince(s_layoutCustomInputCaptureLastSeq, capturedVk, capturedScanCode, capturedIsMouse)) {
                                 (void)capturedIsMouse;
-                                if (capturedVk == VK_ESCAPE) {
+                                if (capturedVk == Key::Escape) {
                                     s_layoutCustomInputCapturePending = false;
                                 } else {
-                                    const DWORD sourceVk = normalizeCapturedLayoutSourceVk(capturedVk, capturedLParam);
+                                    const KeyCode sourceVk = normalizeCapturedLayoutSourceVk(capturedVk, capturedScanCode);
                                     s_layoutCustomInputCapturePending = false;
                                     (void)moveCustomLayoutSourceKey(s_layoutContextVk, sourceVk);
                                 }
@@ -4210,7 +4142,7 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                                     RecordConfigSearchSectionInteractionRect("inputs.keyboard_layout.popup.output_pick");
                                 }
 
-                                if (const DWORD swapVk = findSwapVk(); swapVk != 0) {
+                                if (const KeyCode swapVk = findSwapVk(); swapVk != 0) {
                                     ImGui::TableNextRow();
                                     ImGui::TableSetColumnIndex(1);
                                     const std::string swapLabel = tr("inputs.swap_also_set_format", getLayoutSourceButtonLabel(swapVk),
@@ -4552,21 +4484,21 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                                 }
                                 ImGui::Spacing();
 
-                                auto tryApplyCustomInputSource = [&](DWORD requestedVk) -> bool {
+                                auto tryApplyCustomInputSource = [&](KeyCode requestedVk) -> bool {
                                     if (!moveCustomLayoutSourceKey(s_layoutContextVk, requestedVk)) return false;
                                     ImGui::CloseCurrentPopup();
                                     return true;
                                 };
 
 #ifdef TOOLSCREEN_GUI_INTEGRATION_TESTS
-                                if (const DWORD requestedScan = ConsumeGuiTestKeyboardLayoutSelectCustomInputScanRequest(); requestedScan != 0) {
+                                if (const ScanCode requestedScan = ConsumeGuiTestKeyboardLayoutSelectCustomInputScanRequest(); requestedScan != 0) {
                                     (void)tryApplyCustomInputSource(customLayoutSourceVkFromScan(requestedScan));
                                 }
 #endif
 
                                 ImGui::BeginChild("##custom_input_source_list", ImVec2(0.0f, 260.0f * popupUiScale), true);
-                                std::unordered_set<DWORD> shownCustomInputVks;
-                                auto appendCustomInputOption = [&](DWORD optionVk, const std::string& optionLabel, int optionGroup) {
+                                std::unordered_set<KeyCode> shownCustomInputVks;
+                                auto appendCustomInputOption = [&](KeyCode optionVk, const std::string& optionLabel, int optionGroup) {
                                     if (optionVk == 0) return;
                                     if (s_customInputFilterGroup >= 0 && optionGroup != s_customInputFilterGroup) return;
                                     if (!containsFilterText(optionLabel, s_customInputFilterText)) return;
@@ -4582,18 +4514,18 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
 
                                 for (const auto& it : s_knownScanCodes) {
                                     if (it.group == SG_Raw) continue;
-                                    const DWORD optionVk = customLayoutSourceVkFromScan(it.scan);
+                                    const KeyCode optionVk = customLayoutSourceVkFromScan(it.scan);
                                     if (optionVk == 0) continue;
                                     appendCustomInputOption(optionVk, getLayoutSourceButtonLabel(optionVk), it.group);
                                 }
 
-                                appendCustomInputOption(VK_LBUTTON, getLayoutSourceButtonLabel(VK_LBUTTON), SG_Other);
-                                appendCustomInputOption(VK_RBUTTON, getLayoutSourceButtonLabel(VK_RBUTTON), SG_Other);
-                                appendCustomInputOption(VK_MBUTTON, getLayoutSourceButtonLabel(VK_MBUTTON), SG_Other);
-                                appendCustomInputOption(VK_XBUTTON1, getLayoutSourceButtonLabel(VK_XBUTTON1), SG_Other);
-                                appendCustomInputOption(VK_XBUTTON2, getLayoutSourceButtonLabel(VK_XBUTTON2), SG_Other);
-                                appendCustomInputOption(VK_TOOLSCREEN_SCROLL_UP, getLayoutSourceButtonLabel(VK_TOOLSCREEN_SCROLL_UP), SG_Other);
-                                appendCustomInputOption(VK_TOOLSCREEN_SCROLL_DOWN, getLayoutSourceButtonLabel(VK_TOOLSCREEN_SCROLL_DOWN), SG_Other);
+                                appendCustomInputOption(Key::MouseLeft, getLayoutSourceButtonLabel(Key::MouseLeft), SG_Other);
+                                appendCustomInputOption(Key::MouseRight, getLayoutSourceButtonLabel(Key::MouseRight), SG_Other);
+                                appendCustomInputOption(Key::MouseMiddle, getLayoutSourceButtonLabel(Key::MouseMiddle), SG_Other);
+                                appendCustomInputOption(Key::MouseX1, getLayoutSourceButtonLabel(Key::MouseX1), SG_Other);
+                                appendCustomInputOption(Key::MouseX2, getLayoutSourceButtonLabel(Key::MouseX2), SG_Other);
+                                appendCustomInputOption(Key::ScrollUp, getLayoutSourceButtonLabel(Key::ScrollUp), SG_Other);
+                                appendCustomInputOption(Key::ScrollDown, getLayoutSourceButtonLabel(Key::ScrollDown), SG_Other);
                                 ImGui::EndChild();
 
                                 ImGui::EndPopup();
@@ -4619,12 +4551,12 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                                 }
 
                                 const KeyRebind* shown = r ? r : findInheritedRebindForKey(s_layoutContextVk);
-                                DWORD curTriggerVk = shown ? shown->toKey : s_layoutContextVk;
+                                KeyCode curTriggerVk = shown ? shown->toKey : s_layoutContextVk;
                                 if (curTriggerVk == 0) curTriggerVk = s_layoutContextVk;
-                                DWORD curScan = (shown && shown->useCustomOutput && shown->customOutputScanCode != 0) ? shown->customOutputScanCode
-                                                                                                          : getScanCodeWithExtendedFlag(curTriggerVk);
+                                ScanCode curScan = (shown && shown->useCustomOutput && shown->customOutputScanCode != 0) ? shown->customOutputScanCode
+                                                                                                          : platform::KeyToScanCode(curTriggerVk);
                                 std::string preview = scanCodeToDisplayName(curScan, curTriggerVk);
-                                const DWORD defaultScan = getScanCodeWithExtendedFlag(curTriggerVk);
+                                const ScanCode defaultScan = platform::KeyToScanCode(curTriggerVk);
                                 const std::string defaultPreview = scanCodeToDisplayName(defaultScan, curTriggerVk);
 
                                 const std::string currentPreviewText = tr("inputs.current_format", preview.c_str());
@@ -4660,14 +4592,14 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                                     r = &rr;
                                 };
 
-                                auto tryApplyTriggerCustomScan = [&](DWORD requestedScan) -> bool {
+                                auto tryApplyTriggerCustomScan = [&](ScanCode requestedScan) -> bool {
                                     const auto found = std::find_if(s_knownScanCodes.begin(), s_knownScanCodes.end(),
                                                                     [&](const KnownScanCode& known) { return known.scan == requestedScan; });
                                     if (found == s_knownScanCodes.end()) return false;
                                     if (found->group == SG_Raw) return false;
                                     if (s_scanFilterGroup >= 0 && found->group != s_scanFilterGroup) return false;
 
-                                    const DWORD requestedVk = customLayoutSourceVkFromScan(requestedScan);
+                                    const KeyCode requestedVk = customLayoutSourceVkFromScan(requestedScan);
                                     if (requestedVk == 0) return false;
 
                                     idx = createRebindForKeyIfMissing(s_layoutContextVk);
@@ -4732,7 +4664,7 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                                 ImGui::Spacing();
 
 #ifdef TOOLSCREEN_GUI_INTEGRATION_TESTS
-                                if (const DWORD requestedScan = ConsumeGuiTestKeyboardLayoutSelectScanRequest(); requestedScan != 0) {
+                                if (const ScanCode requestedScan = ConsumeGuiTestKeyboardLayoutSelectScanRequest(); requestedScan != 0) {
                                     (void)tryApplyTriggerCustomScan(requestedScan);
                                 }
 #endif
@@ -4741,7 +4673,7 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                                 for (const auto& it : s_knownScanCodes) {
                                     if (it.group == SG_Raw) continue;
                                     if (s_scanFilterGroup >= 0 && it.group != s_scanFilterGroup) continue;
-                                    const DWORD scan = it.scan;
+                                    const ScanCode scan = it.scan;
                                     const std::string& name = it.name;
                                     const std::string itemText = name + "  (" + formatScanHex(scan) + ")";
                                     if (!containsFilterText(itemText, s_scanFilterText)) continue;
@@ -4810,7 +4742,7 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
 
                     const float totalH = (keyboardTotalH > mouseDiagramTotalH) ? keyboardTotalH : mouseDiagramTotalH;
 
-                    auto hasCustomLayoutSourceKey = [&](DWORD vk) {
+                    auto hasCustomLayoutSourceKey = [&](KeyCode vk) {
                         if (containsLayoutSourceKey(g_config.keyRebinds.layoutExtraKeys, vk)) return true;
                         for (const auto& rebind : g_config.keyRebinds.rebinds) {
                             if (rebind.fromKey == vk && !containsLayoutSourceKey(builtInLayoutKeys, vk)) {
@@ -4823,17 +4755,17 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                     if (s_layoutAddCustomKeyPending) {
                         MarkRebindCaptureActive();
 
-                        DWORD capturedVk = 0;
-                        LPARAM capturedLParam = 0;
+                        KeyCode capturedVk = 0;
+                        ScanCode capturedScanCode = 0;
                         bool capturedIsMouse = false;
-                        if (ConsumeBindingInputEventSince(s_layoutAddCustomKeyLastSeq, capturedVk, capturedLParam, capturedIsMouse)) {
+                        if (ConsumeBindingInputEventSince(s_layoutAddCustomKeyLastSeq, capturedVk, capturedScanCode, capturedIsMouse)) {
                             (void)capturedIsMouse;
-                            const bool cancelled = capturedVk == VK_ESCAPE;
+                            const bool cancelled = capturedVk == Key::Escape;
                             if (cancelled) {
                                 s_layoutEscapeRequiresRelease = true;
                                 layoutEscapeConsumedThisFrame = true;
                             }
-                            const DWORD sourceVk = cancelled ? 0 : normalizeCapturedLayoutSourceVk(capturedVk, capturedLParam);
+                            const KeyCode sourceVk = cancelled ? 0 : normalizeCapturedLayoutSourceVk(capturedVk, capturedScanCode);
                             const bool existingCustomSourceKey = hasCustomLayoutSourceKey(sourceVk);
 
                             // A key of the picture needs no second button below it.
@@ -4851,7 +4783,7 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                         }
                     }
 
-                    const std::vector<DWORD> customLayoutKeys = collectCustomLayoutKeys();
+                    const std::vector<KeyCode> customLayoutKeys = collectCustomLayoutKeys();
 
                     ImGui::SetCursorPos(ImVec2(layoutStart.x, layoutStart.y + totalH + gap));
 
@@ -4892,12 +4824,12 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                         float customKeyBottomY = customKeyY;
 
 #ifdef TOOLSCREEN_GUI_INTEGRATION_TESTS
-                        if (const DWORD requestedRemoveCustomKey = ConsumeGuiTestKeyboardLayoutRemoveCustomKeyRequest(); requestedRemoveCustomKey != 0) {
+                        if (const KeyCode requestedRemoveCustomKey = ConsumeGuiTestKeyboardLayoutRemoveCustomKeyRequest(); requestedRemoveCustomKey != 0) {
                             queueCustomLayoutKeyRemoval(requestedRemoveCustomKey);
                         }
 #endif
 
-                        for (DWORD vk : customLayoutKeys) {
+                        for (KeyCode vk : customLayoutKeys) {
                             const std::string keyLabel = getCompactLayoutSourceButtonLabel(vk);
                             const float keyW = unit;
                             const float customKeyGroupW = keyW;
@@ -5039,7 +4971,7 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                             const std::string fromStr = getLayoutSourceButtonLabel(r.fromKey);
                             if (isConsumeOnlySummaryRebind(r)) return tr("inputs.rebind_row_disabled_format", fromStr);
 
-                            const DWORD triggerVk = resolveTriggerVkFor(&r, r.fromKey);
+                            const KeyCode triggerVk = resolveTriggerVkFor(&r, r.fromKey);
                             const std::string triggersStr =
                                 (triggerVk == 0) ? std::string(layoutNoneLabel)
                                                  : normalizeMouseButtonLabel(scanCodeToDisplayName(resolveTriggerScanFor(&r, r.fromKey), triggerVk));
@@ -5134,7 +5066,7 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                         }
 
                         if (rebindToOpen >= 0) {
-                            const DWORD fromVk = g_config.keyRebinds.rebinds[rebindToOpen].fromKey;
+                            const KeyCode fromVk = g_config.keyRebinds.rebinds[rebindToOpen].fromKey;
                             s_layoutAddCustomKeyPending = false;
                             openRebindContextFor(fromVk, !containsLayoutSourceKey(builtInLayoutKeys, fromVk));
                             s_layoutContextPreferredIndex = rebindToOpen;
@@ -5237,11 +5169,11 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                     static uint64_t s_lastBindingInputSeqInputs1 = 0;
                     if (ImGui::IsWindowAppearing()) { s_lastBindingInputSeqInputs1 = GetLatestBindingInputSequence(); }
 
-                    DWORD capturedVk = 0;
-                    LPARAM capturedLParam = 0;
+                    KeyCode capturedVk = 0;
+                    ScanCode capturedScanCode = 0;
                     bool capturedIsMouse = false;
-                    if (ConsumeBindingInputEventSince(s_lastBindingInputSeqInputs1, capturedVk, capturedLParam, capturedIsMouse)) {
-                        if (capturedVk == VK_ESCAPE) {
+                    if (ConsumeBindingInputEventSince(s_lastBindingInputSeqInputs1, capturedVk, capturedScanCode, capturedIsMouse)) {
+                        if (capturedVk == Key::Escape) {
                             s_rebindFromKeyToBind = -1;
                             ImGui::CloseCurrentPopup();
                         } else {
@@ -5251,7 +5183,7 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                                 g_configIsDirty = true;
                                 std::lock_guard<std::mutex> hotkeyLock(g_hotkeyMainKeysMutex);
                                 RebuildHotkeyMainKeys_Internal();
-                                (void)capturedLParam;
+                                (void)capturedScanCode;
                                 (void)capturedIsMouse;
                             }
                             s_rebindFromKeyToBind = -1;
@@ -5274,11 +5206,11 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                     static uint64_t s_lastBindingInputSeqInputs2 = 0;
                     if (ImGui::IsWindowAppearing()) { s_lastBindingInputSeqInputs2 = GetLatestBindingInputSequence(); }
 
-                    DWORD capturedVk = 0;
-                    LPARAM capturedLParam = 0;
+                    KeyCode capturedVk = 0;
+                    ScanCode capturedScanCode = 0;
                     bool capturedIsMouse = false;
-                    if (ConsumeBindingInputEventSince(s_lastBindingInputSeqInputs2, capturedVk, capturedLParam, capturedIsMouse)) {
-                        if (capturedVk == VK_ESCAPE) {
+                    if (ConsumeBindingInputEventSince(s_lastBindingInputSeqInputs2, capturedVk, capturedScanCode, capturedIsMouse)) {
+                        if (capturedVk == Key::Escape) {
                             s_rebindOutputVKToBind = -1;
                             ImGui::CloseCurrentPopup();
                         } else {
@@ -5288,7 +5220,7 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                                 rebind.OnOutputKeyEdited();
                                 // Do not touch custom text override here.
                                 g_configIsDirty = true;
-                                (void)capturedLParam;
+                                (void)capturedScanCode;
                                 (void)capturedIsMouse;
                             }
                             s_rebindOutputVKToBind = -1;
@@ -5319,11 +5251,11 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                     static uint64_t s_lastBindingInputSeqInputs2b = 0;
                     if (ImGui::IsWindowAppearing()) { s_lastBindingInputSeqInputs2b = GetLatestBindingInputSequence(); }
 
-                    DWORD capturedVk = 0;
-                    LPARAM capturedLParam = 0;
+                    KeyCode capturedVk = 0;
+                    ScanCode capturedScanCode = 0;
                     bool capturedIsMouse = false;
-                    if (ConsumeBindingInputEventSince(s_lastBindingInputSeqInputs2b, capturedVk, capturedLParam, capturedIsMouse)) {
-                        if (capturedVk == VK_ESCAPE) {
+                    if (ConsumeBindingInputEventSince(s_lastBindingInputSeqInputs2b, capturedVk, capturedScanCode, capturedIsMouse)) {
+                        if (capturedVk == Key::Escape) {
                             s_rebindTextOverrideVKToBind = -1;
                             ImGui::CloseCurrentPopup();
                         } else {
@@ -5334,13 +5266,13 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                                 if (canAcceptTypesVkCaptureFor(&rebind, rebind.fromKey, capturedVk)) {
                                     rebind.useCustomOutput = true;
                                     rebind.customOutputVK = capturedVk;
-                                    if (capturedVk == VK_PAUSE) rebind.legacyPauseScanCode = false;
+                                    if (capturedVk == Key::Pause) rebind.legacyPauseScanCode = false;
                                     if (isScrollWheelVk(capturedVk)) rebind.scrollsAgainOnRelease = false;
                                     g_configIsDirty = true;
                                 } else {
                                     closePopup = false;
                                 }
-                                (void)capturedLParam;
+                                (void)capturedScanCode;
                                 (void)capturedIsMouse;
                             }
                             if (closePopup) {
@@ -5365,11 +5297,13 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                     static uint64_t s_lastBindingInputSeqInputs3 = 0;
                     if (ImGui::IsWindowAppearing()) { s_lastBindingInputSeqInputs3 = GetLatestBindingInputSequence(); }
 
-                    DWORD capturedVk = 0;
-                    LPARAM capturedLParam = 0;
+                    KeyCode capturedVk = 0;
+                    ScanCode capturedScanCode = 0;
                     bool capturedIsMouse = false;
-                    if (ConsumeBindingInputEventSince(s_lastBindingInputSeqInputs3, capturedVk, capturedLParam, capturedIsMouse)) {
-                        if (capturedVk == VK_ESCAPE) {
+                    long long capturedLParam = 0;
+                    if (ConsumeBindingInputEventSince(s_lastBindingInputSeqInputs3, capturedVk, capturedScanCode, capturedIsMouse,
+                                                      &capturedLParam)) {
+                        if (capturedVk == Key::Escape) {
                             s_rebindOutputScanToBind = -1;
                             ImGui::CloseCurrentPopup();
                         } else {
@@ -5377,24 +5311,19 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                                 auto& rebind = g_config.keyRebinds.rebinds[s_rebindOutputScanToBind];
                                 rebind.OnOutputKeyEdited();
 
-                                if (capturedVk == VK_LBUTTON || capturedVk == VK_RBUTTON || capturedVk == VK_MBUTTON ||
-                                    capturedVk == VK_XBUTTON1 || capturedVk == VK_XBUTTON2) {
+                                if (capturedVk == Key::MouseLeft || capturedVk == Key::MouseRight || capturedVk == Key::MouseMiddle ||
+                                    capturedVk == Key::MouseX1 || capturedVk == Key::MouseX2) {
                                     rebind.toKey = capturedVk;
                                     rebind.customOutputScanCode = 0;
                                 } else {
-                                    UINT scanCode = static_cast<UINT>((capturedLParam >> 16) & 0xFF);
-                                    if ((capturedLParam & (1LL << 24)) != 0) { scanCode |= 0xE000; }
-                                    if ((capturedLParam & (1LL << 24)) == 0 && scanCode == 0) {
-                                        scanCode = getScanCodeWithExtendedFlag(capturedVk);
-                                    }
-
-                                    if ((scanCode & 0xFF00) == 0) { scanCode = getScanCodeWithExtendedFlag(capturedVk); }
+                                    ScanCode scanCode = capturedScanCode;
+                                    if ((scanCode & 0xFF00) == 0) { scanCode = platform::KeyToScanCode(capturedVk); }
 
                                     rebind.customOutputScanCode = scanCode;
                                     rebind.useCustomOutput = true;
 
                                     Log("[Rebind][GameKeybind] capturedVk=" + std::to_string(capturedVk) +
-                                        " capturedLParam=" + std::to_string(static_cast<long long>(capturedLParam)) +
+                                        " capturedLParam=" + std::to_string(capturedLParam) +
                                         " storedScan=" + std::to_string(scanCode) + " ext=" + std::string((scanCode & 0xFF00) ? "1" : "0"));
                                 }
 

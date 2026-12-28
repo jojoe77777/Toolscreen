@@ -3,7 +3,7 @@
 #endif
 #include "MinHook.h"
 #include "base64.h"
-#include "../src/common/lwjgl_thread_guard.h"
+#include "../src/platform/windows/lwjgl_thread_guard.h"
 #include <jni.h>
 #include <Windows.h>
 #include <winternl.h>

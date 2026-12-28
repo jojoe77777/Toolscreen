@@ -4,7 +4,6 @@ allowCursorEscape = true
 basicModeEnabled = true
 configVersion = 4
 defaultMode = 'Fullscreen'
-fontPath = 'c:\Windows\Fonts\Arial.ttf'
 fpsLimit = 0
 fpsLimitOnVulkan = true
 fpsLimitSleepThreshold = 1000
