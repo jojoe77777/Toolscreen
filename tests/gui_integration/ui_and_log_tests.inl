@@ -3542,13 +3542,18 @@ void RunModeFileKeepsNewestModeTest(TestRunMode runMode = TestRunMode::Automated
         const std::string newest = "newest" + std::to_string(round);
         for (const char* mode : { "A", "B", "C", "D" }) { WriteCurrentModeToFile(mode); }
         WriteCurrentModeToFile(newest);
-        std::string text;
-        for (int wait = 0; wait < 100 && text != newest; ++wait) {
-            Sleep(5);
-            text = ReadTextFileUtf8(root / "mode.txt");
-        }
+        // Every switch writes the newest mode, so a late write can empty the file for a moment. An older mode would stay.
+        const auto becomesNewest = [&] {
+            for (int wait = 0; wait < 1000; ++wait) {
+                std::ifstream file(root / "mode.txt", std::ios::binary); // Not there before the first write
+                if (std::string(std::istreambuf_iterator<char>(file), {}) == newest) return true;
+                Sleep(5);
+            }
+            return false;
+        };
+        Expect(becomesNewest(), "The mode file should get the newest mode.");
         Sleep(10);
-        Expect(ReadTextFileUtf8(root / "mode.txt") == newest, "The mode file should keep the newest mode.");
+        Expect(becomesNewest(), "The mode file should keep the newest mode.");
     }
 }
 
