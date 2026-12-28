@@ -1,0 +1,114 @@
+name: Build macOS
+
+on:
+  push:
+    paths-ignore:
+      - README.md
+      - 'docs/**'
+      - LICENSE
+      - '.github/ISSUE_TEMPLATE/**'
+  pull_request:
+    paths-ignore:
+      - README.md
+      - 'docs/**'
+      - LICENSE
+      - '.github/ISSUE_TEMPLATE/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # Not a job of build.yml: its bundle job would wait for this one and keep Windows builds back when it fails.
+  macos:
+    name: Build universal package
+    # Fixed versions: a newer Xcode can drop x86_64 or change the C++ library.
+    runs-on: macos-26
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Restore CMake dependency cache
+        uses: actions/cache@v4
+        with:
+          path: out/build-macos/_deps
+          key: macos-build-deps-v1-${{ hashFiles('CMakeLists.txt', 'cmake/**', 'CMakePresets.json') }}
+          restore-keys: |
+            macos-build-deps-v1-
+
+      # The Java of Minecraft 1.16.1, which has no version for Apple Silicon.
+      - name: Set up x64 Java 8
+        id: java_x64
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '8'
+          architecture: x64
+
+      - name: Set up arm64 Java 25
+        id: java_arm64_new
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '25'
+          architecture: arm64
+
+      # Last, because liblogger takes its headers from JAVA_HOME.
+      - name: Set up arm64 Java 17
+        id: java_arm64
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+          architecture: arm64
+
+      - name: Install Rosetta
+        shell: bash
+        run: arch -x86_64 /usr/bin/true 2>/dev/null || sudo softwareupdate --install-rosetta --agree-to-license
+
+      - name: Build, test and package
+        shell: bash
+        run: bash ./build-macos.sh release --test --package
+
+      - name: Run the tests as x86_64
+        shell: bash
+        run: |
+          set -euo pipefail
+          for tests in out/build-macos/bin/Release/toolscreen_*_tests; do
+            arch -x86_64 "$tests" --list | while IFS= read -r test_case; do
+              echo "$(basename "$tests") $test_case"
+              # 77 is a skipped test: no GPU
+              arch -x86_64 "$tests" --run "$test_case" < /dev/null || [[ $? == 77 ]]
+            done
+          done
+
+      - name: Load Toolscreen into Java
+        shell: bash
+        run: |
+          bash scripts/macos/check_package.sh out/package-macos/Toolscreen-*-macos \
+            "${{ steps.java_arm64.outputs.path }}" "${{ steps.java_arm64_new.outputs.path }}" "${{ steps.java_x64.outputs.path }}"
+
+      - name: Prepare the upload
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p out/upload
+          for package in out/package-macos/*.zip; do
+            cp "$package" "out/upload/$(basename "$package" .zip)-not-legal-for-speedruns.zip"
+          done
+          tar -czf out/upload/Toolscreen-macos-dSYM.tar.gz -C out/package-macos Toolscreen.dylib.dSYM
+
+      - name: Upload the package
+        uses: actions/upload-artifact@v4
+        with:
+          name: Toolscreen-macos-${{ github.sha }}-unsigned
+          if-no-files-found: error
+          retention-days: 7
+          path: out/upload/

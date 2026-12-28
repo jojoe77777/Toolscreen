@@ -1,0 +1,3 @@
+# The JVM looks these up. Nothing else may be visible: SDL takes an exported vk* function for a Vulkan library that is part of the game.
+_Agent_OnLoad
+_Agent_OnUnload

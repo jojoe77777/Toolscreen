@@ -1,0 +1,31 @@
+toolscreen_add_macos_test(toolscreen_macos_input_tests
+    SOURCES
+        tests/macos/input_tests.cpp
+        src/platform/macos/game_input.cpp
+        src/platform/macos/input_dispatch.cpp
+        src/platform/macos/input_state.cpp
+        src/platform/macos/key_repeat.cpp
+        src/platform/macos/key_table.cpp
+    CASES
+        key_table_is_consistent
+        iso_keyboards_swap_two_keys
+        letters_follow_the_layout
+        key_state_combines_player_and_rebinds
+        keys_reach_the_game
+        hotkeys_can_take_a_key
+        rebinds_send_other_keys
+        rebound_modifiers_are_hidden
+        rebound_modifiers_change_the_text
+        exit_waits_for_a_frame
+        caps_lock_is_a_full_press
+        wheel_turns_into_notches
+        mouse_positions_are_converted
+        lost_focus_releases_everything
+        new_window_gets_nothing_old
+        own_key_repeats
+)
+target_include_directories(toolscreen_macos_input_tests PRIVATE
+    ${TOOLSCREEN_GENERATED_DIR}
+    ${nlohmann_json_SOURCE_DIR}/single_include
+)
+target_link_libraries(toolscreen_macos_input_tests PRIVATE Toolscreen::glew toolscreen_imgui)

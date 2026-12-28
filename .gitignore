@@ -1,4 +1,5 @@
 *
+!.gitattributes
 !.gitignore
 !CMakeLists.txt
 !CMakePresets.json
@@ -6,6 +7,9 @@
 !README.md
 !ToolscreenVersion.cmake
 !build.bat
+!build-macos.sh
+!cmake/
+!cmake/**
 !scripts/
 !scripts/verify_pe_metadata.ps1
 !scripts/**

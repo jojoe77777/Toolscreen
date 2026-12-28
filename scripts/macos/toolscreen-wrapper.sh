@@ -1,0 +1,54 @@
+#!/bin/sh
+# Launchers run this as: toolscreen-wrapper <java> <java arguments...>
+# It adds Toolscreen to the JVM. When something is wrong, the game starts without Toolscreen.
+# The launcher talks to the game through stdin and can pass the login token as an argument: do not read stdin, do not print "$@".
+
+say() { printf '[Toolscreen] %s\n' "$1" >&2; }
+
+if [ "$#" -eq 0 ]; then
+  say "Launchers use this file as a wrapper command. Run install.sh to set it up."
+  exit 64
+fi
+
+start_without() {
+  say "$1 The game starts without Toolscreen."
+  shift
+  exec "$@"
+}
+
+directory=$(CDPATH='' cd -- "$(dirname -- "$0")" 2>/dev/null && pwd -P) || start_without "Could not find the install folder." "$@"
+library="$directory/Toolscreen.dylib"
+
+[ "${TOOLSCREEN_DISABLE:-0}" = 1 ] && start_without "TOOLSCREEN_DISABLE is set." "$@"
+[ "${1##*/}" = java ] || start_without "The command after the wrapper is not java." "$@"
+[ -r "$library" ] || start_without "$library is missing. Run install.sh again." "$@"
+
+# "=" would end the path in -agentpath.
+case "$library" in *=*) start_without "The install folder has a = in its name." "$@" ;; esac
+
+for argument in "$@"; do
+  case "$argument" in
+    -agentpath:*Toolscreen.dylib*)
+      say "The Java arguments load Toolscreen already."
+      exec "$@"
+      ;;
+  esac
+done
+
+minimum=$(cat "$directory/min-macos" 2>/dev/null)
+current=$(/usr/bin/sw_vers -productVersion </dev/null 2>/dev/null)
+if [ -n "$minimum" ] && [ -n "$current" ] && ! printf '%s %s\n' "$current" "$minimum" |
+  awk '{ split($1, a, "."); split($2, b, "."); exit !(a[1] + 0 > b[1] + 0 || (a[1] + 0 == b[1] + 0 && a[2] + 0 >= b[2] + 0)) }'; then
+  start_without "Toolscreen needs macOS $minimum or newer, and this is $current." "$@"
+fi
+
+for file in "$library" "$directory/liblogger.dylib"; do
+  if /usr/bin/xattr -p com.apple.quarantine "$file" </dev/null >/dev/null 2>&1; then
+    start_without "macOS has ${file##*/} in quarantine. Run install.sh again." "$@"
+  fi
+done
+
+say "Loading Toolscreen $(cat "$directory/VERSION" 2>/dev/null)"
+java=$1
+shift
+exec "$java" "-agentpath:$library" "$@"
