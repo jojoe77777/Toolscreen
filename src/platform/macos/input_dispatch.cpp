@@ -16,6 +16,7 @@
 #include "platform/macos/input_state.h"
 #include "platform/macos/key_repeat.h"
 #include "platform/macos/keyboard_layout.h"
+#include "platform/macos/pointer_speed.h"
 #include "render/render.h"
 #include "runtime/app_state.h"
 
@@ -445,6 +446,7 @@ void OnEventPumpEnd() {
     if (library == WindowLibrary::Glfw && g_isFocused) CatchMissedCapsLock();
     key_repeat::Run(GetSteadyNs());
     RefreshCursor();
+    UpdatePointerSpeed();
 }
 
 } // namespace platform::macos

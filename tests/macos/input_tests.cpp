@@ -21,6 +21,7 @@
 #include "platform/macos/key_repeat.h"
 #include "platform/macos/key_table.h"
 #include "platform/macos/keyboard_layout.h"
+#include "platform/macos/pointer_speed.h"
 #include "platform/macos/present_scope.h"
 #include "render/render.h"
 #include "runtime/app_state.h"
@@ -197,6 +198,7 @@ void ImGuiInputQueue_EnqueueText(char32_t text) { Note("settings text " + std::t
 namespace platform {
 void ApplyPointerSpeed() {}
 void RestorePointerSpeed() {}
+void macos::UpdatePointerSpeed() {}
 bool ApplyCursorConfinement() { return false; }
 void ReleaseCursorConfinement() {}
 char32_t GetRebindText(const RebindTextRequest& request) {

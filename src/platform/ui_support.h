@@ -4,11 +4,12 @@
 
 namespace platform {
 
-// Options that make sense on this system. All true on Windows, except superInHotkeys. The settings hide the others, but still show one whose stored
+// Options that make sense on this system. All true on Windows, except trackingSpeed and superInHotkeys. The settings hide the others, but still show one whose stored
 // value is on, so that the player can turn it off. Hiding does not change the config.
 struct UiFeatures {
     bool separateCaptureImage = false; // "Only on OBS", "Only on my screen", "Hide animations in game"
     bool pointerSpeed = false;
+    bool trackingSpeed = false; // The pointer speed of macOS. False on Windows
     bool rawInputNote = false;
     bool cursorEscape = false;
     bool systemWindowSwitch = false; // Allow System Alt+Tab

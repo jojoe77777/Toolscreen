@@ -921,6 +921,7 @@ struct Config {
     bool confineCursor = false;
     float mouseSensitivity = 1.0f;
     int windowsMouseSpeed = 0;                              // Windows mouse speed override (0 = disabled, 1-20 = override)
+    int trackingSpeed = 0;                                  // The same for macOS (0 = disabled, 1-10 = steps of System Settings)
     bool hideAnimationsInGame = false;
     bool captureFakeCursor = ConfigDefaults::CONFIG_CAPTURE_FAKE_CURSOR;
     bool limitCaptureFramerate = ConfigDefaults::CONFIG_LIMIT_CAPTURE_FRAMERATE;

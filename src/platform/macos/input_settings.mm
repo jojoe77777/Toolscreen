@@ -28,10 +28,6 @@ void ReadKeyRepeat() {
 
 } // namespace
 
-void ApplyPointerSpeed() {}
-
-void RestorePointerSpeed() {}
-
 void GetSystemKeyRepeat(int& startDelayMs, int& repeatDelayMs) {
     if (macos::IsMainThread()) {
         ReadKeyRepeat();

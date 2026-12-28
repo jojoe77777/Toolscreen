@@ -961,6 +961,7 @@ void RunProfileApplyFieldsRoundtripTest(TestRunMode runMode = TestRunMode::Autom
     g_config.mirrorGammaMode = MirrorGammaMode::AssumeLinear;
     g_config.mouseSensitivity = 3.5f;
     g_config.windowsMouseSpeed = 7;
+    g_config.trackingSpeed = 9;
     g_config.allowCursorEscape = true;
     g_config.confineCursor = true;
     g_config.useSystemKeyRepeat = true;
@@ -997,6 +998,7 @@ void RunProfileApplyFieldsRoundtripTest(TestRunMode runMode = TestRunMode::Autom
     Expect(dst.mirrorGammaMode == MirrorGammaMode::AssumeLinear, "mirrorGammaMode should roundtrip.");
     Expect(std::abs(dst.mouseSensitivity - 3.5f) < 0.01f, "mouseSensitivity should roundtrip.");
     Expect(dst.windowsMouseSpeed == 7, "windowsMouseSpeed should roundtrip.");
+    Expect(dst.trackingSpeed == 9, "trackingSpeed should roundtrip.");
     Expect(dst.allowCursorEscape, "allowCursorEscape should roundtrip.");
     Expect(dst.confineCursor, "confineCursor should roundtrip.");
     Expect(dst.useSystemKeyRepeat, "useSystemKeyRepeat should roundtrip.");

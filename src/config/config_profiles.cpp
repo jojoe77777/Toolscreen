@@ -589,6 +589,7 @@ void ApplyProfileFields(const Config& src, Config& dst, const ProfileSectionSele
         dst.confineCursor = src.confineCursor;
         dst.mouseSensitivity = src.mouseSensitivity;
         dst.windowsMouseSpeed = src.windowsMouseSpeed;
+        dst.trackingSpeed = src.trackingSpeed;
         dst.useSystemKeyRepeat = src.useSystemKeyRepeat;
         dst.keyRepeatStartDelay = src.keyRepeatStartDelay;
         dst.keyRepeatDelay = src.keyRepeatDelay;

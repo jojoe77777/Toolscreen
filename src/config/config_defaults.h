@@ -237,6 +237,7 @@ constexpr bool CONFIG_ALLOW_CURSOR_ESCAPE = false;
 constexpr bool CONFIG_DISABLE_HOOK_CHAINING = false;
 constexpr float CONFIG_MOUSE_SENSITIVITY = 1.0f;
 constexpr int CONFIG_WINDOWS_MOUSE_SPEED = 0;
+constexpr int CONFIG_TRACKING_SPEED = 0;
 constexpr bool CONFIG_HIDE_ANIMATIONS_IN_GAME = false;
 constexpr bool CONFIG_CAPTURE_FAKE_CURSOR = false;
 constexpr bool CONFIG_LIMIT_CAPTURE_FRAMERATE = false;

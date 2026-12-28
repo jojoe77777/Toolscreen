@@ -2379,6 +2379,7 @@ void ConfigToToml(const Config& config, toml::table& out) {
     out.insert("confineCursor", config.confineCursor);
     out.insert("mouseSensitivity", config.mouseSensitivity);
     out.insert("windowsMouseSpeed", config.windowsMouseSpeed);
+    out.insert("trackingSpeed", config.trackingSpeed);
     out.insert("hideAnimationsInGame", config.hideAnimationsInGame);
     out.insert("captureFakeCursor", config.captureFakeCursor);
     out.insert("limitCaptureFramerate", config.limitCaptureFramerate);
@@ -2686,6 +2687,7 @@ void ConfigFromToml(const toml::table& tbl, Config& config) {
     config.confineCursor = GetOr(tbl, "confineCursor", false);
     config.mouseSensitivity = GetOr(tbl, "mouseSensitivity", ConfigDefaults::CONFIG_MOUSE_SENSITIVITY);
     config.windowsMouseSpeed = GetOr(tbl, "windowsMouseSpeed", ConfigDefaults::CONFIG_WINDOWS_MOUSE_SPEED);
+    config.trackingSpeed = GetOr(tbl, "trackingSpeed", ConfigDefaults::CONFIG_TRACKING_SPEED);
     config.hideAnimationsInGame = GetOr(tbl, "hideAnimationsInGame", ConfigDefaults::CONFIG_HIDE_ANIMATIONS_IN_GAME);
     config.captureFakeCursor = GetOr(tbl, "captureFakeCursor", ConfigDefaults::CONFIG_CAPTURE_FAKE_CURSOR);
     config.limitCaptureFramerate = GetOr(tbl, "limitCaptureFramerate", ConfigDefaults::CONFIG_LIMIT_CAPTURE_FRAMERATE);
@@ -3174,6 +3176,7 @@ const std::vector<std::string>& GetConfigTomlOrderedKeys() {
         "confineCursor",
         "mouseSensitivity",
         "windowsMouseSpeed",
+        "trackingSpeed",
         "hideAnimationsInGame",
         "captureFakeCursor",
         "limitCaptureFramerate",

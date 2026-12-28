@@ -4,7 +4,7 @@ namespace platform {
 
 const UiFeatures& GetUiFeatures() {
     static const UiFeatures features = [] {
-        UiFeatures result{ .superInHotkeys = true };
+        UiFeatures result{ .trackingSpeed = true, .superInHotkeys = true };
         if (__builtin_available(macOS 12.3, *)) result.windowOverlays = true; // The first with ScreenCaptureKit
         return result;
     }();

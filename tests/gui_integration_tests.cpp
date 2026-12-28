@@ -1744,6 +1744,7 @@ void PopulateRichConfigFixture() {
     g_config.allowCursorEscape = true;
     g_config.mouseSensitivity = 1.75f;
     g_config.windowsMouseSpeed = 13;
+    g_config.trackingSpeed = 6;
     g_config.hideAnimationsInGame = true;
     g_config.limitCaptureFramerate = false;
     g_config.obsFramerate = 73;
@@ -2187,6 +2188,7 @@ void VerifyRichGlobalSettings() {
     Expect(g_config.allowCursorEscape, "Expected allowCursorEscape to roundtrip.");
     ExpectFloatNear(g_config.mouseSensitivity, 1.75f, "Expected mouse sensitivity to roundtrip.");
     Expect(g_config.windowsMouseSpeed == 13, "Expected Windows mouse speed to roundtrip.");
+    Expect(g_config.trackingSpeed == 6, "Expected the tracking speed to roundtrip.");
     Expect(g_config.hideAnimationsInGame, "Expected hideAnimationsInGame to roundtrip.");
     Expect(!g_config.limitCaptureFramerate, "Expected limitCaptureFramerate to roundtrip.");
     Expect(g_config.obsFramerate == 73, "Expected obsFramerate to roundtrip.");

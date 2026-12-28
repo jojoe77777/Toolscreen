@@ -11,6 +11,7 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                     trc("inputs.mouse_settings"),
                     trc("label.mouse_sensitivity"),
                     SearchTerm(ShowPointerSpeed(), trc("label.windows_mouse_speed")),
+                    SearchTerm(platform::GetUiFeatures().trackingSpeed, trc("label.tracking_speed")),
                     SearchTerm(ShowCursorEscape(), trc("label.let_cursor_escape_window")),
                     trc("label.confine_cursor"),
                     "mouse settings",
@@ -66,6 +67,16 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.inputs"))) {
                         }
                         ImGui::SameLine();
                         HelpMarker(trc("tooltip.windows_mouse_speed"));
+                    }
+                    if (platform::GetUiFeatures().trackingSpeed) {
+                        ImGui::Text(trc("label.tracking_speed"));
+                        ImGui::SetNextItemWidth(600);
+                        if (ImGui::SliderInt("##trackingSpeed", &g_config.trackingSpeed, 0, 10, g_config.trackingSpeed == 0 ? trc("label.disabled") : "%d",
+                                             ImGuiSliderFlags_AlwaysClamp)) {
+                            g_configIsDirty = true;
+                        }
+                        ImGui::SameLine();
+                        HelpMarker(trc("tooltip.tracking_speed"));
                     }
 
                     if (g_gameVersion < GameVersion(1, 13, 0) && ShowCursorEscape()) {

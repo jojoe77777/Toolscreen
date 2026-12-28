@@ -39,6 +39,7 @@ static uint64_t s_lastCachedViewportSnapshotVersion = 0;
 
 static bool s_wasInWorld = false;
 static int s_lastAppliedWindowsMouseSpeed = -1;
+static int s_lastAppliedTrackingSpeed = -1;
 static std::string s_previousGameStateForReset = "init";
 
 static std::atomic<int> s_cachedScreenWidth{ 0 };
@@ -485,9 +486,11 @@ void CheckWindowsMouseSpeedChange() {
     PROFILE_SCOPE_CAT("LT Mouse Speed Check", "Logic Thread");
     auto cfgSnap = GetConfigSnapshot();
     int currentWindowsMouseSpeed = cfgSnap ? cfgSnap->windowsMouseSpeed : 0;
-    if (currentWindowsMouseSpeed != s_lastAppliedWindowsMouseSpeed) {
+    const int currentTrackingSpeed = cfgSnap ? cfgSnap->trackingSpeed : 0;
+    if (currentWindowsMouseSpeed != s_lastAppliedWindowsMouseSpeed || currentTrackingSpeed != s_lastAppliedTrackingSpeed) {
         platform::ApplyPointerSpeed();
         s_lastAppliedWindowsMouseSpeed = currentWindowsMouseSpeed;
+        s_lastAppliedTrackingSpeed = currentTrackingSpeed;
     }
 }
 

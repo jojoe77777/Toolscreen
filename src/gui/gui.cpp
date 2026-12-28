@@ -829,6 +829,7 @@ void SetNextSettingsModalCentered(ImGuiCond condition = ImGuiCond_Always) {
                 trc("inputs.cursor_configuration"),
                 trc("label.mouse_sensitivity"),
                 SearchTerm(ShowPointerSpeed(), trc("label.windows_mouse_speed")),
+                SearchTerm(platform::GetUiFeatures().trackingSpeed, trc("label.tracking_speed")),
                 SearchTerm(ShowCursorEscape(), trc("label.let_cursor_escape_window")),
                 trc("label.confine_cursor"),
                 trc("inputs.enable_custom_cursors"),

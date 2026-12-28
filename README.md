@@ -77,7 +77,7 @@ Not supported on macOS:
 - Clicking and typing in a window overlay. It only shows the window
 - A separate picture for OBS. OBS records what you see, so the settings "Only on OBS", "Only on my screen" and "Hide animations in game" are missing
 - Choosing what only the OBS Virtual Camera shows. The camera itself is meant to work with OBS 30 or newer
-- Settings for Windows itself, such as the Windows mouse speed and turning off Caps Lock
+- Settings for Windows itself, such as turning off Caps Lock. Instead of the Windows mouse speed there is a mouse speed for menus
 
 ## Configuration
 
