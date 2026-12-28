@@ -254,9 +254,10 @@ class Game:
         self.failures = 0
         self.density = 1.0
         self.pictures = 0
+        self.started = time.monotonic()
 
     def expect(self, condition, message):
-        print(f"{'ok' if condition else 'FAILED'}: {message}", flush=True)
+        print(f"{'ok' if condition else 'FAILED'}: {message} [{time.monotonic() - self.started:.0f} s]", flush=True)
         self.failures += not condition
 
     def drive(self, *arguments):
@@ -278,7 +279,7 @@ class Game:
         result = self.wait_for(what, seconds, condition, pause)
         if not result:
             raise Stop(f"Not within {seconds} s: {what}.")
-        print(f"ok: {what}", flush=True)
+        self.expect(True, what)
         return result
 
     def read_log(self, path):
