@@ -34,11 +34,14 @@ class Server:
     def __init__(self):
         self.answers = {}
         self.requests = []
+        self.silent = False
         outer = self
 
         class Handler(BaseHTTPRequestHandler):
             def do_GET(self):
                 outer.requests.append(self.path)
+                while outer.silent:
+                    time.sleep(0.2)
                 data = outer.answers.get(self.path)
                 self.send_response(200 if data is not None else 404)
                 self.send_header("Content-Length", str(len(data or b"")))
@@ -119,6 +122,9 @@ class Check:
         path = self.target / "VERSION"
         return path.read_text().strip() if path.is_file() else None
 
+    def app_version(self):
+        return plistlib.loads((self.target / "Toolscreen.app/Contents/Info.plist").read_bytes())["CFBundleShortVersionString"]
+
     def make_package(self, version):
         """The same package, with another version"""
         folder = self.output / f"package-{version}"
@@ -182,11 +188,12 @@ class Check:
         self.expect(self.wait_for(lambda: not (self.target / "no-update-check").exists(), 5), "and on")
         window.kill()
 
-    def launch(self):
+    def launch(self, update_url=None):
         """Starts the game as a launcher does"""
         arguments = self.home / "java-arguments"
         arguments.unlink(missing_ok=True)
-        return self.start(self.target / "toolscreen-wrapper", self.home / "java", "-version"), arguments
+        environment = ["/usr/bin/env", f"TOOLSCREEN_UPDATE_URL={update_url}"] if update_url else []
+        return self.start(*environment, self.target / "toolscreen-wrapper", self.home / "java", "-version"), arguments
 
     def find_dialog(self, launcher):
         """The app that the wrapper runs"""
@@ -229,15 +236,25 @@ class Check:
         self.expect_game(launcher, arguments, self.version, "a damaged download changes nothing, and the game starts")
 
         self.server.offer("99.0.0", newer)
-        launcher, arguments = self.launch()
-        self.press(self.find_dialog(launcher), "Update Now")
-        self.expect_game(launcher, arguments, "99.0.0", "Update Now installs the new version and starts the game", 90)
+        launchers = [self.launch() for _ in range(2)]
+        for dialog in [self.find_dialog(launcher) for launcher, _ in launchers]:
+            self.press(dialog, "Update Now")
+        for launcher, arguments in launchers:
+            self.expect_game(launcher, arguments, "99.0.0", "Update Now installs the new version and starts the game, also twice at once", 90)
+        self.expect(self.app_version() == "99.0.0", "the installed app is the new one")
+        self.expect(not list(self.target.glob(".new.*")), "no temporary files are left")
         launcher, arguments = self.launch()
         self.expect_game(launcher, arguments, "99.0.0", "the next start has no question", 8)
 
         self.server.answers.clear()
         launcher, arguments = self.launch()
-        self.expect_game(launcher, arguments, "99.0.0", "without an answer from GitHub the game starts as well", 10)
+        self.expect_game(launcher, arguments, "99.0.0", "the game starts when GitHub has no release", 8)
+        launcher, arguments = self.launch("http://127.0.0.1:9/latest")
+        self.expect_game(launcher, arguments, "99.0.0", "the game starts without a connection", 8)
+        self.server.silent = True
+        launcher, arguments = self.launch()
+        self.expect_game(launcher, arguments, "99.0.0", "the game starts when GitHub does not answer", 9)
+        self.server.silent = False
 
     def open_old_app(self):
         """The downloaded app is older than the installed one now, and hands over to it."""
@@ -260,25 +277,38 @@ class Check:
         self.capture(window, "update-in-window")
         self.press(window, "Update to 100.0.0")
         self.expect(self.wait_for(lambda: self.installed_version() == "100.0.0", 90), "the window installs an update too")
-        self.wait_for(lambda: window.poll() is not None, 30)
-        if process := self.wait_for(find, 30):
+        self.expect(self.wait_for(lambda: window.poll() is not None, 30), "the old window closes")
+        self.expect(self.app_version() == "100.0.0", "the installed app is the new one")
+        process = self.wait_for(find, 30)
+        self.expect(process, "and the new app opens")
+        if process:
             subprocess.run(["/bin/kill", process], check=False)
 
     def uninstall(self):
+        # As after an update that stopped half way. The app must not open itself again and again.
+        (self.target / "VERSION").write_text("200.0.0\n")
         window = self.start(self.target / "Toolscreen.app/Contents/MacOS/Toolscreen")
         self.need_text(window, "Installed, and on for 1 instance.")
         self.press(window, "Uninstall…")
         self.need_text(window, "Uninstall Toolscreen?")
         self.capture(window, "uninstall")
         self.press(window, "Uninstall")
-        self.need_text(window, "Not installed. Choose the instances that should use it.", 60)
+        self.need_text(window, "Toolscreen is removed", 60)
+        self.capture(window, "removed")
+        self.press(window, "OK")
+        self.expect(self.wait_for(lambda: window.poll() is not None), "the removed app closes")
         left = sorted(path.name for path in self.target.iterdir())
         self.expect(left == ["toolscreen-wrapper"], f"only the wrapper is left: {left}")
         self.expect(all(self.config(name) == text for name, text in INSTANCES.items()), "the instances are as before")
-        window.kill()
         launcher, arguments = self.launch()
         self.wait_for(lambda: launcher.poll() is not None)
         self.expect(arguments.is_file() and arguments.read_text() == "-version\n", "a leftover wrapper command starts the game without Toolscreen")
+
+        window = self.start(self.app / "Contents/MacOS/Toolscreen")
+        self.need_text(window, "Not installed. Choose the instances that should use it.")
+        texts = self.drive("texts", window.pid)
+        self.expect("[ ] Speedrun 1.16.1" in texts and "[ ] Practice" in texts, "the downloaded app can install it again")
+        window.kill()
 
     def run(self):
         try:

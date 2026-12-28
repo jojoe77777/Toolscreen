@@ -1,40 +1,67 @@
 #include "install_script.h"
 
 #include <algorithm>
+#include <cstdio>
+#include <fcntl.h>
+#include <sys/file.h>
+#include <unistd.h>
 
 namespace installer {
 namespace {
 
 NSString* Trim(NSString* text) { return [text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet]; }
 
-NSString* ReadText(NSFileHandle* file) {
-    NSData* const data = [file readDataToEndOfFileAndReturnError:nil];
-    return [[NSString alloc] initWithData:data ?: [NSData data] encoding:NSUTF8StringEncoding] ?: @"";
-}
+// A file without a name for the output of a program. A pipe would end the program as soon as this app quits.
+class OutputFile {
+  public:
+    ~OutputFile() {
+        if (m_file) { std::fclose(m_file); }
+    }
+    NSFileHandle* GetHandle() const {
+        return m_file ? [[NSFileHandle alloc] initWithFileDescriptor:fileno(m_file) closeOnDealloc:NO] : NSFileHandle.fileHandleWithNullDevice;
+    }
+    NSString* Read() const {
+        if (!m_file) { return @""; }
+        NSMutableData* const data = [NSMutableData data];
+        std::rewind(m_file);
+        char buffer[4096];
+        while (const std::size_t count = std::fread(buffer, 1, sizeof(buffer), m_file)) { [data appendBytes:buffer length:count]; }
+        return [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding] ?: @"";
+    }
+
+  private:
+    std::FILE* const m_file = std::tmpfile();
+};
+
+NSString* GetScript() { return [NSBundle.mainBundle.bundlePath stringByAppendingPathComponent:@"Contents/Resources/install.sh"]; }
 
 } // namespace
 
+InstallLock::InstallLock() {
+    NSString* const path = [NSTemporaryDirectory() stringByAppendingPathComponent:@"toolscreen-install.lock"];
+    m_file = open(path.fileSystemRepresentation, O_CREAT | O_RDWR | O_CLOEXEC, 0600);
+    if (m_file >= 0) { flock(m_file, LOCK_EX); }
+}
+
+InstallLock::~InstallLock() {
+    if (m_file >= 0) { close(m_file); }
+}
+
 Result RunProgram(NSString* path, NSArray<NSString*>* arguments) {
     NSTask* const task = [[NSTask alloc] init];
-    NSPipe* const output = [NSPipe pipe];
-    NSPipe* const errors = [NSPipe pipe];
+    const OutputFile output;
+    const OutputFile errors;
     task.executableURL = [NSURL fileURLWithPath:path];
     task.arguments = arguments;
     task.standardInput = NSFileHandle.fileHandleWithNullDevice;
-    task.standardOutput = output;
-    task.standardError = errors;
+    task.standardOutput = output.GetHandle();
+    task.standardError = errors.GetHandle();
     NSError* problem = nil;
     if (![task launchAndReturnError:&problem]) { return { .error = problem.localizedDescription ?: @"" }; }
 
-    // Both at once, because a full pipe stops the program.
-    __block NSString* errorText = @"";
-    const dispatch_group_t group = dispatch_group_create();
-    dispatch_group_async(group, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{ errorText = ReadText(errors.fileHandleForReading); });
-    NSString* const outputText = ReadText(output.fileHandleForReading);
-    dispatch_group_wait(group, DISPATCH_TIME_FOREVER);
     [task waitUntilExit];
 
-    Result result{ .ok = task.terminationStatus == 0, .output = outputText, .error = Trim(errorText) };
+    Result result{ .ok = task.terminationStatus == 0, .output = output.Read(), .error = Trim(errors.Read()) };
     if ([result.error hasPrefix:@"Error: "]) { result.error = [result.error substringFromIndex:7]; } // As install.sh writes it
     if (!result.ok && result.error.length == 0) {
         result.error = [NSString stringWithFormat:@"%@ ended with %d.", path.lastPathComponent, task.terminationStatus];
@@ -43,14 +70,15 @@ Result RunProgram(NSString* path, NSArray<NSString*>* arguments) {
 }
 
 Result RunInstallScript(NSArray<NSString*>* arguments) {
-    NSString* const script = [NSBundle.mainBundle pathForResource:@"install" ofType:@"sh"];
-    if (!script) { return { .error = @"This copy of Toolscreen.app is incomplete. Download Toolscreen again." }; }
-    return RunProgram(@"/bin/bash", [@[ script ] arrayByAddingObjectsFromArray:arguments]);
+    if (WasThisAppDeleted()) { return { .error = @"This copy of Toolscreen.app is incomplete. Download Toolscreen again." }; }
+    return RunProgram(@"/bin/bash", [@[ GetScript() ] arrayByAddingObjectsFromArray:arguments]);
 }
 
 Installation ReadInstallation() {
     Installation installation;
-    for (NSString* line in [RunInstallScript(@[ @"--list" ]).output componentsSeparatedByString:@"\n"]) {
+    const Result list = RunInstallScript(@[ @"--list" ]);
+    if (!list.ok) { installation.error = list.error; }
+    for (NSString* line in [list.output componentsSeparatedByString:@"\n"]) {
         NSArray<NSString*>* const parts = [line componentsSeparatedByString:@"\t"];
         if (parts.count == 3 && [parts[0] isEqualToString:@"installed"]) {
             installation.version = parts[1];
@@ -64,6 +92,14 @@ Installation ReadInstallation() {
 }
 
 NSString* GetAppVersion() { return [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @""; }
+
+NSString* ReadAppVersion(NSURL* app) {
+    NSDictionary* const info = [NSDictionary dictionaryWithContentsOfURL:[app URLByAppendingPathComponent:@"Contents/Info.plist"] error:nil];
+    NSString* const version = info[@"CFBundleShortVersionString"];
+    return [version isKindOfClass:NSString.class] ? version : @"";
+}
+
+bool WasThisAppDeleted() { return ![NSFileManager.defaultManager fileExistsAtPath:GetScript()]; }
 
 int CompareVersions(NSString* first, NSString* second) {
     NSArray<NSString*>* const a = [first componentsSeparatedByString:@"."];

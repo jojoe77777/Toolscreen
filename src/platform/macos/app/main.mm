@@ -26,6 +26,10 @@ using namespace installer;
     [NSApp activateIgnoringOtherApps:YES];
 }
 
+- (NSApplicationTerminateReply)applicationShouldTerminate:(NSApplication*)application {
+    return _installer.isChanging ? NSTerminateCancel : NSTerminateNow;
+}
+
 - (BOOL)applicationSupportsSecureRestorableState:(NSApplication*)application { return YES; }
 
 @end

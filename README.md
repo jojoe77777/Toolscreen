@@ -153,6 +153,6 @@ Install Xcode 26 or newer and a JDK, run `brew install cmake ninja`, and then:
 
 Set `TOOLSCREEN_CODESIGN_IDENTITY` to sign the package with your own certificate. `scripts/macos/check_package.sh <package folder> <java home>` checks a package and loads it into Java. `scripts/macos/check_game.py` plays Minecraft 1.16.1 with it: it switches modes, opens the settings, creates a world and checks pictures of the window. `scripts/macos/check_app.py` presses the buttons of `Toolscreen.app`, updates included. GitHub runs all three for every build and keeps the pictures for 7 days.
 
-The app looks for updates in the latest release on GitHub. It needs a file there with `macos` in its name that ends in `.zip`: the zip file of the package. A release without one leaves the Macs on their version.
+The app looks for updates in the latest release on GitHub. It needs the zip file of the package there, with its name unchanged: `Toolscreen-<version>-macos.zip`. A release without one leaves the Macs on their version.
 
 The code for each system lives in `src/platform/windows` and `src/platform/macos`. Everything else in `src` is shared and names neither system; `scripts/check_shared_code.py` checks that.

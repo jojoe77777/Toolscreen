@@ -165,34 +165,33 @@ UpdateSearch FindUpdate(NSString* currentVersion, NSTimeInterval timeout) {
     NSDictionary* const json = data && data.length <= kMaxAnswerBytes ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
     if (![json isKindOfClass:NSDictionary.class]) { return { .error = @"GitHub gave an answer that Toolscreen cannot read." }; }
 
-    NSString* version = GetString(json, @"tag_name");
-    if ([version.lowercaseString hasPrefix:@"v"]) { version = [version substringFromIndex:1]; }
-    // Nothing else belongs into a version, which becomes part of texts and checks.
-    if (![version rangeOfString:@"^[0-9]+(\\.[0-9]+)*$" options:NSRegularExpressionSearch].length) {
-        return { .error = @"GitHub gave an answer that Toolscreen cannot read." };
-    }
-    if (CompareVersions(version, currentVersion) <= 0) { return {}; }
-
     NSArray* const assets = json[@"assets"];
-    if (![assets isKindOfClass:NSArray.class]) { return {}; }
+    if (![assets isKindOfClass:NSArray.class]) { return { .error = @"GitHub gave an answer that Toolscreen cannot read." }; }
+    // The version comes from the name of the package, because a tag can have another form.
+    NSRegularExpression* const names = [NSRegularExpression regularExpressionWithPattern:@"^Toolscreen-([0-9]+(?:\\.[0-9]+)*)-macos\\.zip$"
+                                                                                 options:NSRegularExpressionCaseInsensitive
+                                                                                   error:nil];
     for (NSDictionary* asset in assets) {
         if (![asset isKindOfClass:NSDictionary.class]) { continue; }
-        NSString* const name = GetString(asset, @"name").lowercaseString;
+        NSString* const name = GetString(asset, @"name");
         NSString* const digest = GetString(asset, @"digest").lowercaseString;
-        if (![name containsString:@"macos"] || ![name hasSuffix:@".zip"] || ![digest hasPrefix:@"sha256:"]) { continue; }
+        NSTextCheckingResult* const match = [names firstMatchInString:name options:0 range:NSMakeRange(0, name.length)];
+        if (!match || ![digest hasPrefix:@"sha256:"]) { continue; }
+        NSString* const version = [name substringWithRange:[match rangeAtIndex:1]];
+        if (CompareVersions(version, currentVersion) <= 0) { continue; }
         return { .found = true,
                  .release = { .version = version,
                               .url = [NSURL URLWithString:GetString(asset, @"browser_download_url")],
                               .sha256 = [digest substringFromIndex:7] } };
     }
-    return {}; // A release for Windows only
+    return {}; // Nothing newer, or a release for Windows only
 }
 
 NSString* InstallUpdate(const Release& release, void (^progress)(double)) {
     const TemporaryFolder folder;
     if (!folder.Exists()) { return @"There is no room for temporary files."; }
     NSURL* const package = folder.File(@"package.zip");
-    if (NSString* const problem = Download(release.url, package, 30 * 60, 30, progress)) { return problem; }
+    if (NSString* const problem = Download(release.url, package, 10 * 60, 30, progress)) { return problem; }
     if (![HashFile(package) isEqualToString:release.sha256]) { return @"The download is damaged."; }
 
     NSURL* const unpacked = folder.File(@"unpacked");
@@ -200,10 +199,12 @@ NSString* InstallUpdate(const Release& release, void (^progress)(double)) {
     if (!unpack.ok) { return unpack.error; }
     NSURL* const app = FindApp(unpacked);
     if (!app) { return @"The download has no Toolscreen.app in it."; }
-    NSDictionary* const info = [NSDictionary dictionaryWithContentsOfURL:[app URLByAppendingPathComponent:@"Contents/Info.plist"] error:nil];
-    if (![GetString(info, @"CFBundleShortVersionString") isEqualToString:release.version]) { return @"The download has another version in it."; }
+    if (![ReadAppVersion(app) isEqualToString:release.version]) { return @"The download has another version in it."; }
     if (!RunProgram(@"/usr/bin/codesign", @[ @"--verify", @"--strict", app.path ]).ok) { return @"The download is damaged."; }
 
+    const InstallLock lock;
+    // The start of another game can have done it meanwhile.
+    if (CompareVersions(ReadInstallation().version, release.version) >= 0) { return nil; }
     const Result install = RunProgram(@"/bin/bash", @[ [app URLByAppendingPathComponent:@"Contents/Resources/install.sh"].path, @"--update" ]);
     return install.ok ? nil : install.error;
 }

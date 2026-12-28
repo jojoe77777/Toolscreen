@@ -6,6 +6,8 @@
 
 // The window of the app: the instances, and the buttons for all the rest.
 @interface ToolscreenInstallerWindow : NSWindowController <NSTableViewDataSource, NSTableViewDelegate, NSWindowDelegate>
+// While the script changes instances. The app must not quit then.
+@property(readonly) BOOL isChanging;
 @end
 
 namespace installer {

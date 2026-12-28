@@ -3,6 +3,7 @@
 #include "install_script.h"
 
 #include <algorithm>
+#include <utility>
 #include <vector>
 
 using namespace installer;
@@ -30,6 +31,27 @@ NSStackView* MakeStack(NSUserInterfaceLayoutOrientation orientation, NSArray<NSV
     stack.spacing = 10.0;
     stack.alignment = orientation == NSUserInterfaceLayoutOrientationVertical ? NSLayoutAttributeLeading : NSLayoutAttributeCenterY;
     return stack;
+}
+
+// install.sh names the folder of an instance like this.
+NSString* NormalizeFolder(NSString* folder) {
+    NSString* const path = folder.stringByResolvingSymlinksInPath;
+    NSString* const last = path.lastPathComponent;
+    return [last isEqualToString:@"minecraft"] || [last isEqualToString:@".minecraft"] ? path.stringByDeletingLastPathComponent : path;
+}
+
+Row* FindRow(std::vector<Row>& rows, NSString* folder) {
+    NSString* const wanted = NormalizeFolder(folder);
+    const auto found = std::find_if(rows.begin(), rows.end(), [&](const Row& row) { return [NormalizeFolder(row.instance.folder) isEqualToString:wanted]; });
+    return found == rows.end() ? nullptr : &*found;
+}
+
+NSURL* GetInstalledApp(const Installation& installation) {
+    return [NSURL fileURLWithPath:[installation.folder stringByAppendingPathComponent:@"Toolscreen.app"]];
+}
+
+bool IsInstalledAppNewer(const Installation& installation) {
+    return installation.version.length > 0 && CompareVersions(ReadAppVersion(GetInstalledApp(installation)), GetAppVersion()) > 0;
 }
 
 NSString* GetNoUpdateCheckFile(const Installation& installation) {
@@ -119,7 +141,7 @@ NSString* InstallUpdateWithProgress(const Release& release) {
     [self addViews];
     [window center];
     [self setBusy:YES text:@"Looking for instances…"];
-    [self reloadThen:^{ [self searchForUpdate:NO]; }];
+    [self reloadKeepingChoices:NO then:^{ [self searchForUpdate:NO]; }];
     return self;
 }
 
@@ -221,59 +243,91 @@ NSString* InstallUpdateWithProgress(const Release& release) {
 }
 
 - (NSString*)describeState {
+    if (_installation.error.length > 0) { return [@"Could not look for instances: " stringByAppendingString:_installation.error]; }
     if (_installation.version.length == 0) { return @"Not installed. Choose the instances that should use it."; }
     const auto on = std::count_if(_rows.begin(), _rows.end(), [](const Row& row) { return row.instance.isOn; });
     if ([self isOutdated]) { return [NSString stringWithFormat:@"Version %@ is installed. Apply installs this one.", _installation.version]; }
     return [NSString stringWithFormat:@"Installed, and on for %ld %@.", static_cast<long>(on), on == 1 ? @"instance" : @"instances"];
 }
 
-- (void)reloadThen:(void (^)(void))then {
+- (void)reloadKeepingChoices:(BOOL)keepChoices then:(void (^)(void))then {
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         const Installation installation = ReadInstallation();
         dispatch_async(dispatch_get_main_queue(), ^{
+            std::vector<Row> old = std::move(self->_rows);
             self->_installation = installation;
             self->_rows.clear();
             for (const Instance& instance : installation.instances) { self->_rows.push_back({ instance, instance.isOn }); }
-            if ([self switchToNewerApp]) { return; }
-            [self setBusy:NO text:[self describeState]];
-            if (then) { then(); }
+            if (keepChoices) {
+                for (const Row& row : old) {
+                    if (Row* const known = FindRow(self->_rows, row.instance.folder)) {
+                        known->isChecked = row.isChecked;
+                    } else {
+                        self->_rows.push_back(row);
+                    }
+                }
+            }
+            void (^const finish)(void) = ^{
+                [self setBusy:NO text:[self describeState]];
+                if (then) { then(); }
+            };
+            // An update replaces the installed app and not the one in the player's downloads, which hands over to it.
+            if (IsInstalledAppNewer(installation)) {
+                [self openInstalledAppOr:finish];
+            } else {
+                finish();
+            }
         });
     });
 }
 
-// An update replaces the installed app and not the one in the player's downloads.
-- (BOOL)switchToNewerApp {
-    if (_installation.version.length == 0 || CompareVersions(_installation.version, GetAppVersion()) <= 0) { return NO; }
-    return [self openInstalledApp];
-}
-
-- (BOOL)openInstalledApp {
-    NSURL* const app = [NSURL fileURLWithPath:[_installation.folder stringByAppendingPathComponent:@"Toolscreen.app"]];
-    if (![NSFileManager.defaultManager fileExistsAtPath:app.path]) { return NO; }
+- (void)openInstalledAppOr:(void (^)(void))otherwise {
     NSWorkspaceOpenConfiguration* const configuration = [NSWorkspaceOpenConfiguration configuration];
     configuration.createsNewApplicationInstance = YES;
-    [NSWorkspace.sharedWorkspace openApplicationAtURL:app
+    [NSWorkspace.sharedWorkspace openApplicationAtURL:GetInstalledApp(_installation)
                                         configuration:configuration
-                                    completionHandler:^(NSRunningApplication*, NSError*) {
-                                        dispatch_async(dispatch_get_main_queue(), ^{ [NSApp terminate:nil]; });
+                                    completionHandler:^(NSRunningApplication* application, NSError* problem) {
+                                        dispatch_async(dispatch_get_main_queue(), ^{
+                                            if (application && !problem) {
+                                                [NSApp terminate:nil];
+                                            } else {
+                                                otherwise();
+                                            }
+                                        });
                                     }];
-    return YES;
 }
 
 // --- Buttons ---
 
 // Runs the calls of install.sh one after the other, up to the first that fails.
-- (void)runScript:(NSArray<NSArray<NSString*>*>*)calls text:(NSString*)text errorTitle:(NSString*)errorTitle {
+- (void)runScript:(NSArray<NSArray<NSString*>*>*)calls installs:(BOOL)installs text:(NSString*)text errorTitle:(NSString*)errorTitle {
+    _isChanging = YES;
     [self setBusy:YES text:text];
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         Result result{ .ok = true };
-        for (NSArray<NSString*>* call in calls) {
-            result = RunInstallScript(call);
-            if (!result.ok) { break; }
+        {
+            const InstallLock lock;
+            // The start of a game can have installed an update since this window opened.
+            if (installs && IsInstalledAppNewer(ReadInstallation())) {
+                result = { .error = @"A newer version of Toolscreen is installed. Open that one: ~/.config/toolscreen/macos/Toolscreen.app" };
+            }
+            for (NSArray<NSString*>* call in calls) {
+                if (!result.ok) { break; }
+                result = RunInstallScript(call);
+            }
         }
         const Result last = result;
         dispatch_async(dispatch_get_main_queue(), ^{
-            [self reloadThen:^{
+            self->_isChanging = NO;
+            if (last.ok && WasThisAppDeleted()) { // Uninstalled itself
+                NSAlert* const alert = [[NSAlert alloc] init];
+                alert.messageText = @"Toolscreen is removed";
+                alert.informativeText = @"Your settings are still there. To use Toolscreen again, download it again.";
+                [alert runModal];
+                [NSApp terminate:nil];
+                return;
+            }
+            [self reloadKeepingChoices:!last.ok then:^{
                 if (!last.ok) { ShowError(errorTitle, last.error); }
             }];
         });
@@ -294,7 +348,7 @@ NSString* InstallUpdateWithProgress(const Release& release) {
         [calls addObject:@[ @"--update" ]];
     }
     if (off.count > 1) { [calls addObject:off]; }
-    if (calls.count > 0) { [self runScript:calls text:@"Installing…" errorTitle:@"Toolscreen could not change everything"]; }
+    if (calls.count > 0) { [self runScript:calls installs:YES text:@"Installing…" errorTitle:@"Toolscreen could not change everything"]; }
 }
 
 - (void)uninstall:(id)sender {
@@ -304,7 +358,7 @@ NSString* InstallUpdateWithProgress(const Release& release) {
     [alert addButtonWithTitle:@"Uninstall"];
     [alert addButtonWithTitle:@"Cancel"];
     if ([alert runModal] != NSAlertFirstButtonReturn) { return; }
-    [self runScript:@[ @[ @"--uninstall" ] ] text:@"Uninstalling…" errorTitle:@"Toolscreen is not removed completely"];
+    [self runScript:@[ @[ @"--uninstall" ] ] installs:NO text:@"Uninstalling…" errorTitle:@"Toolscreen is not removed completely"];
 }
 
 - (void)addFolder:(id)sender {
@@ -317,11 +371,11 @@ NSString* InstallUpdateWithProgress(const Release& release) {
     panel.prompt = @"Add";
     if ([panel runModal] != NSModalResponseOK) { return; }
     for (NSURL* url in panel.URLs) {
-        const auto known = std::find_if(_rows.begin(), _rows.end(), [&](const Row& row) { return [row.instance.folder isEqualToString:url.path]; });
-        if (known != _rows.end()) {
+        if (Row* const known = FindRow(_rows, url.path)) {
             known->isChecked = true;
         } else {
-            _rows.push_back({ { .folder = url.path, .name = url.lastPathComponent, .launcher = @"Added" }, true });
+            NSString* const folder = NormalizeFolder(url.path);
+            _rows.push_back({ { .folder = folder, .name = folder.lastPathComponent, .launcher = @"Added" }, true });
         }
     }
     [self refresh];
@@ -348,7 +402,7 @@ NSString* InstallUpdateWithProgress(const Release& release) {
         return;
     }
     [self setBusy:YES text:@"Updated."];
-    [self reloadThen:nil]; // Goes on in the new app
+    [self reloadKeepingChoices:NO then:nil]; // Goes on in the new app
 }
 
 - (void)searchForUpdate:(BOOL)wasAsked {
@@ -397,6 +451,8 @@ NSString* InstallUpdateWithProgress(const Release& release) {
     _rows[index].isChecked = box.state == NSControlStateValueOn;
     _install.enabled = [self hasChanges];
 }
+
+- (BOOL)windowShouldClose:(NSWindow*)window { return !_isChanging; }
 
 - (void)windowWillClose:(NSNotification*)notification { [NSApp terminate:nil]; }
 

@@ -71,7 +71,7 @@ list_instances() {
   for root in "${data_roots[@]}"; do
     [[ -d "$root" ]] || continue
     for config in "$(instances_folder "$root")"/*/instance.cfg; do
-      if [[ -f "$config" ]]; then dirname "$config"; fi
+      if [[ -f "$config" ]]; then (cd "$(dirname "$config")" && pwd -P) || true; fi
     done
   done
 }
@@ -331,8 +331,17 @@ is_older() {   # <version> <minimum>
     awk '{ split($1, a, "."); split($2, b, "."); exit !(a[1] + 0 < b[1] + 0 || (a[1] + 0 == b[1] + 0 && a[2] + 0 < b[2] + 0)) }'
 }
 
+# In /Users/Shared somebody else could have made the folder.
+target_is_ours() { [[ -d "$target" && -O "$target" && ! -L "$target" ]]; }
+
+require_own_target() {
+  if [[ -e "$target" || -L "$target" ]]; then target_is_ours || fail "$target is a link or belongs to another user."; fi
+}
+
+# Copies everything next to the installed files, checks it there and then puts it in place by rename. Writing into a library that a
+# running game has loaded would end that game.
 install_files() {
-  local file temporary minimum current
+  local file app minimum current
   for file in Toolscreen.dylib liblogger.dylib toolscreen-wrapper min-macos VERSION; do
     [[ -f "$source_dir/files/$file" ]] || fail "files/$file is missing. Unpack the whole zip file and run install.sh from there."
   done
@@ -341,43 +350,40 @@ install_files() {
   if is_older "$current" "$minimum"; then fail "Toolscreen needs macOS $minimum or newer, and this is $current."; fi
 
   mkdir -p "$target"
-  # In /Users/Shared somebody else could have made the folder.
-  [[ -O "$target" && ! -L "$target" ]] || fail "$target is a link or belongs to another user."
+  require_own_target
   chmod 700 "$target"
-  for file in liblogger.dylib Toolscreen.dylib min-macos VERSION toolscreen-wrapper; do
-    # Replace by rename. Writing into a library that a running game has loaded would end that game.
-    temporary="$target/.$file.new"
-    cp "$source_dir/files/$file" "$temporary"
-    # You chose to run this script, so the files need no second question from macOS.
-    xattr -d com.apple.quarantine "$temporary" 2>/dev/null || true
-    case "$file" in
-      *.dylib) codesign --verify --strict "$temporary" || fail "$file is damaged. Download Toolscreen again." ;;
-      toolscreen-wrapper) chmod 755 "$temporary" ;;
-    esac
-    mv -f "$temporary" "$target/$file"
-  done
-}
-
-# The app that this script is in. The wrapper runs the installed copy before each start of the game, to look for updates.
-install_app() {
-  local app new="$target/.Toolscreen.app.new" old="$target/.Toolscreen.app.old"
+  staging="$(mktemp -d "$target/.new.XXXXXX")"
+  trap 'rm -rf "$staging"' EXIT
+  cp "$source_dir/files/"{Toolscreen.dylib,liblogger.dylib,toolscreen-wrapper,min-macos,VERSION} "$staging/"
+  # The app that this script is in. The wrapper runs the installed copy before each start of the game, to look for updates.
   app="$(cd "$source_dir/../.." && pwd -P)"
-  if [[ "$app" != *.app || "$app" == "$target/Toolscreen.app" ]]; then return 0; fi
-  rm -rf "$new" "$old"
-  ditto "$app" "$new"
-  xattr -dr com.apple.quarantine "$new" 2>/dev/null || true
-  codesign --verify --strict "$new" || fail "Toolscreen.app is damaged. Download Toolscreen again."
-  if [[ -e "$target/Toolscreen.app" ]]; then mv "$target/Toolscreen.app" "$old"; fi
-  mv "$new" "$target/Toolscreen.app"
-  rm -rf "$old"
+  if [[ "$app" == *.app && "$app" != "$target/Toolscreen.app" ]]; then ditto "$app" "$staging/Toolscreen.app"; fi
+
+  # You chose to run this script, so the files need no second question from macOS. codesign refuses files with Finder's marks.
+  xattr -cr "$staging" 2>/dev/null || true
+  chmod 755 "$staging/toolscreen-wrapper"
+  for file in Toolscreen.dylib liblogger.dylib Toolscreen.app; do
+    [[ -e "$staging/$file" ]] || continue
+    codesign --verify --strict "$staging/$file" || fail "$file is damaged. Download Toolscreen again."
+  done
+
+  for file in liblogger.dylib Toolscreen.dylib min-macos toolscreen-wrapper; do mv -f "$staging/$file" "$target/$file"; done
+  if [[ -e "$staging/Toolscreen.app" ]]; then
+    if [[ -e "$target/Toolscreen.app" ]]; then mv "$target/Toolscreen.app" "$staging/old.app"; fi
+    mv "$staging/Toolscreen.app" "$target/Toolscreen.app"
+  fi
+  # The last one, so that a stop in between leaves the old version, and with it the offer to update.
+  mv -f "$staging/VERSION" "$target/VERSION"
+  rm -rf "$staging"
 }
 
 # One line for the installation and one for each instance, with tabs in between:
 #   installed <version, or nothing> <install folder>
 #   instance <on|off> <launcher> <name> <folder>
 list_for_app() {
-  local instance config launcher name state
-  printf 'installed\t%s\t%s\n' "$(cat "$target/VERSION" 2>/dev/null || true)" "$target"
+  local instance config launcher name state version=""
+  if target_is_ours; then version="$(cat "$target/VERSION" 2>/dev/null || true)"; else registry=/dev/null; fi
+  printf 'installed\t%s\t%s\n' "$version" "$target"
   while IFS= read -r instance; do
     config="$instance/instance.cfg"
     name=""
@@ -413,14 +419,14 @@ uninstall() {
       fi
     fi
   done < <({ list_instances; if [[ -f "$registry" ]]; then cat "$registry"; fi; } | sort -u)
-  rm -f "$target/Toolscreen.dylib" "$target/liblogger.dylib" "$target/min-macos" "$target/VERSION" "$target/no-update-check"
+  # All files stay then, so that you can try again.
+  if [[ "$failed" != 0 ]]; then return 1; fi
+  rm -f "$target/Toolscreen.dylib" "$target/liblogger.dylib" "$target/min-macos" "$target/VERSION" "$target/no-update-check" "$registry"
   rm -rf "$target/Toolscreen.app"
-  if [[ "$failed" == 0 ]]; then rm -f "$registry"; fi
   printf 'Toolscreen is removed. Your settings in %s are still there.\n' "$HOME/.config/toolscreen"
   if [[ -f "$wrapper" ]]; then
     printf 'The small script %s stays: a copy of an instance that still names it would not start without it.\n' "$wrapper"
   fi
-  return "$failed"
 }
 
 choose_instances() {   # fills chosen
@@ -453,7 +459,6 @@ case "${1:-}" in
   --update)
     # The launchers can stay open, because this changes none of their files.
     install_files
-    install_app
     exit 0
     ;;
   -h | --help)
@@ -467,6 +472,7 @@ case "${1:-}" in
 esac
 
 require_closed_launchers
+require_own_target
 if [[ "$action" == uninstall ]]; then
   uninstall
   exit 0
@@ -474,9 +480,6 @@ fi
 
 chosen=()
 if [[ $# -gt 0 ]]; then chosen=("$@"); else choose_instances; fi
-if [[ "$action" == on ]]; then
-  install_files
-  install_app
-fi
+if [[ "$action" == on ]]; then install_files; fi
 for folder in "${chosen[@]}"; do change_instance "$folder" "$action"; done
 if [[ "$action" == on ]]; then printf 'Toolscreen %s is installed. Start the game from the launcher.\n' "$(cat "$target/VERSION")"; fi
