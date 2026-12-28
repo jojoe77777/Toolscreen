@@ -17,6 +17,12 @@ inline ScrollSource GetScrollSource(NSEvent* event) {
                                   : 0.0 };
 }
 
+// GLFW and SDL call the first repeat after a change of the focus a press.
+inline bool IsSystemRepeat() {
+    NSEvent* const event = NSApp.currentEvent;
+    return event.type == NSEventTypeKeyDown && event.isARepeat;
+}
+
 // In points from the top left corner of the game's view. inWindow is in the coordinates of its window. cursor.mm has it.
 bool GetPointInGame(platform::WindowHandle window, NSPoint inWindow, NSPoint& position, bool& isInside);
 

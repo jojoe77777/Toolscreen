@@ -9,7 +9,6 @@
 #include "platform/macos/input_callbacks.h"
 #include "platform/macos/input_dispatch.h"
 #include "platform/macos/input_state.h"
-#include "platform/macos/key_repeat.h"
 #include "platform/macos/keyboard_layout.h"
 #include "platform/macos/main_thread.h"
 #include "platform/macos/method_replacement.h"
@@ -22,7 +21,6 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
-#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <dlfcn.h>
@@ -392,26 +390,6 @@ void HandleEvent(Handler handler, NSEvent* event) {
     }
 }
 
-// Nothing pumps events here, so a timer has to send the key repeats of Toolscreen.
-void ScheduleRepeats() {
-    static std::uint64_t s_scheduled = 0;
-    const std::uint64_t next = key_repeat::GetNextRepeatNs();
-    if (next == s_scheduled) return;
-    s_scheduled = next;
-    if (next == 0) return;
-    const auto now = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
-    const std::int64_t wait = std::max<std::int64_t>(static_cast<std::int64_t>(next) - now, 0);
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, wait), dispatch_get_main_queue(), ^{
-        if (s_scheduled != next) return; // The key is up, or another one is down.
-        s_scheduled = 0;
-        RunNoThrowObjC("the key repeat", [] {
-            OnEventPumpStart();
-            OnEventPumpEnd();
-            ScheduleRepeats();
-        });
-    });
-}
-
 template <Handler kHandler> void EventReplacement(id self, SEL command, NSEvent* event) {
     bool isHandled = false;
     // LWJGL 2 calls mouseMoved: itself on the game's thread when it creates the mouse.
@@ -422,7 +400,6 @@ template <Handler kHandler> void EventReplacement(id self, SEL command, NSEvent*
                 isHandled = true;
                 HandleEvent(kHandler, event);
                 OnEventPumpEnd();
-                ScheduleRepeats();
             });
         }
     }
@@ -463,7 +440,6 @@ void WatchFocus() {
                                                             HandleFocusChange(focused);
                                                             s_modifiersDown.fill(false);
                                                             OnEventPumpEnd(); // Sends the releases
-                                                            ScheduleRepeats();
                                                         });
                                                     }];
     };

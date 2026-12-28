@@ -314,7 +314,7 @@ bool HandleKey(SDL_Event& event) {
     if (key.down && !key.repeat) RefreshKeyboardLayout();
     const KeyEntry* const entry = FindKeyBySdlScancode(key.scancode);
     if (key.down) {
-        HandleKeyPress(entry, key.repeat, native);
+        HandleKeyPress(entry, key.repeat || IsSystemRepeat(), native);
     } else {
         HandleKeyRelease(entry, native);
     }

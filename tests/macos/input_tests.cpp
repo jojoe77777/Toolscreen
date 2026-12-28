@@ -4,7 +4,6 @@
 #include "gui/gui.h"
 #include "gui/imgui_input_queue.h"
 #include "input/input_pipeline.h"
-#include "input/key_repeat_timing.h"
 #include "input/key_rules.h"
 #include "input/mouse_mapping.h"
 #include "input/rebinds.h"
@@ -51,6 +50,7 @@ TrackedWindow g_tracked;
 bool g_capsLock = false;
 bool g_binding = false;
 bool g_inputMethod = false;
+bool g_isRepeatCustom = false;
 std::shared_ptr<Config> g_snapshot = std::make_shared<Config>();
 
 // What the shared code does with an event. Returns whether it takes it.
@@ -178,11 +178,6 @@ const KeyRebind* FindRebindHidingModifierKey(const Config& config, KeyCode key) 
     }
     return nullptr;
 }
-bool GetEffectiveKeyRepeatTimings(int& startDelayMs, int& repeatDelayMs) {
-    startDelayMs = g_config.keyRepeatStartDelay;
-    repeatDelayMs = g_config.keyRepeatDelay;
-    return true;
-}
 // The game is 400 pixels wide and stands in the middle of the window.
 static bool g_isNarrow = false;
 bool MapWindowPointToGame(platform::WindowHandle, int& x, int&) {
@@ -199,6 +194,9 @@ namespace platform {
 void ApplyPointerSpeed() {}
 void RestorePointerSpeed() {}
 void macos::UpdatePointerSpeed() {}
+void ApplyKeyRepeat() {}
+void RestoreKeyRepeat() {}
+bool macos::key_repeat::IsCustom() { return g_isRepeatCustom; }
 bool ApplyCursorConfinement() { return false; }
 void ReleaseCursorConfinement() {}
 char32_t GetRebindText(const RebindTextRequest& request) {
@@ -674,47 +672,116 @@ void new_window_gets_nothing_old() {
     Check(!IsGameKeyDown(65) && !IsGameKeyDown(83) && !platform::IsKeyDown('A'), "nothing is held");
 }
 
-void own_key_repeats() {
+// Each repeat comes from the system, as GLFW reports it. Toolscreen may only take some away.
+void repeats_stay_within_windows() {
     StartGame();
-    g_config.keyRepeatStartDelay = 200;
-    g_config.keyRepeatDelay = 20;
-    platform::ApplyKeyRepeat();
+    g_isRepeatCustom = true;
     OnEventPumpStart();
     Down(kA);
     HandleText('a', Native(kA));
-    const std::uint64_t first = key_repeat::GetNextRepeatNs();
-    Check(first != 0, "the key waits");
     CheckEvents({ "down 65", "text 97" }, "the press");
-    OnEventPumpStart();
     Down(kA, true);
     HandleText('a', Native(kA));
-    CheckEvents({}, "the system's repeats are dropped, with their text");
-    key_repeat::Run(first - 1);
-    CheckEvents({}, "not yet");
-    key_repeat::Run(first);
-    CheckEvents({ "repeat 65", "text 97" }, "the first repeat");
-    Check(key_repeat::GetNextRepeatNs() == first + 20'000'000, "the next one");
-    key_repeat::Run(first + 60'000'000);
-    Check(g_events.size() == 6, "a slow frame catches up");
-    g_events.clear();
-    key_repeat::Run(first + 10'000'000'000);
-    Check(g_events.size() == 16, "but not without a limit");
-    g_events.clear();
-    Down(kLeftShift);
-    Check(key_repeat::GetNextRepeatNs() != 0, "a modifier does not end it");
-    Up(kLeftShift);
-    Down(kS);
-    Up(kA);
-    Check(key_repeat::GetNextRepeatNs() != 0, "the release of the older key does not end it");
-    Up(kS);
-    Check(key_repeat::GetNextRepeatNs() == 0, "its own release does");
-    Down(kA);
-    HandleFocusChange(false);
-    Check(key_repeat::GetNextRepeatNs() == 0 && !key_repeat::IsCustom(), "nothing repeats in the background");
+    CheckEvents({}, "Windows adds a repeat to a press that the game has not read yet");
+    OnEventPumpEnd();
+    CheckEvents({}, "Toolscreen makes no repeat");
 
-    g_config.keyRepeatStartDelay = g_config.keyRepeatDelay = -1;
-    HandleFocusChange(true);
-    Check(!key_repeat::IsCustom(), "both on Auto: the system's repeats");
+    OnEventPumpStart();
+    for (int i = 0; i < 5; ++i) {
+        Down(kA, true);
+        HandleText('a', Native(kA));
+    }
+    CheckEvents({ "repeat 65", "text 97" }, "the game was slow: one repeat, one letter");
+    OnEventPumpStart();
+    Down(kA, true);
+    CheckEvents({ "repeat 65" }, "the next one");
+
+    OnEventPumpStart();
+    Down(kLeftShift);
+    g_events.clear();
+    OnEventPumpStart();
+    Down(kA, true);
+    CheckEvents({}, "Shift ends the repeats");
+    Up(kLeftShift);
+    g_events.clear();
+    OnEventPumpStart();
+    Down(kA, true);
+    CheckEvents({}, "and its release does not bring them back");
+    OnEventPumpStart();
+    Up(kA);
+    Down(kA);
+    g_events.clear();
+    OnEventPumpStart();
+    Down(kA, true);
+    CheckEvents({ "repeat 65" }, "a new press does");
+}
+
+void repeats_after_a_lost_focus() {
+    StartGame();
+    g_isRepeatCustom = true;
+    const auto leaveAndReturn = [] {
+        HandleFocusChange(false);
+        Up(kA); // From the library, not from the player
+        HandleFocusChange(true);
+        g_events.clear();
+        OnEventPumpStart();
+    };
+    OnEventPumpStart();
+    Down(kA);
+    leaveAndReturn();
+    Down(kA, true);
+    CheckEvents({ "down 65" }, "a held key is down again");
+    OnEventPumpStart();
+    Down(kLeftShift);
+    Up(kLeftShift);
+    leaveAndReturn();
+    Down(kA, true);
+    CheckEvents({}, "Shift ended its repeats, and another window does not bring them back");
+    Down(kS, true);
+    CheckEvents({ "down 83" }, "a key that went down in another program");
+    OnEventPumpStart();
+    Down(kS, true);
+    CheckEvents({ "repeat 83" }, "and repeats");
+}
+
+void window_behind_others_has_no_focus() {
+    StartGame();
+    g_metrics.focused = false;
+    HandleFocusChange(false);
+    g_isGameFocused = g_gameWindowActive = true; // How the shared code starts
+    OnTrackedWindowChanged(g_tracked);
+    Check(!g_isGameFocused && !g_gameWindowActive, "the settings of the Mac stay as they are");
+}
+
+void repeats_wait_for_a_frame_of_lwjgl2() {
+    StartGame();
+    g_isRepeatCustom = true;
+    g_tracked.library = WindowLibrary::Lwjgl2;
+    const auto send = [](bool repeat) { // Each event has a pump of its own there.
+        OnEventPumpStart();
+        Down(kA, repeat);
+    };
+    { const PresentScope frame; }
+    send(false);
+    g_events.clear();
+    send(true);
+    CheckEvents({}, "no frame since the press");
+    { const PresentScope frame; }
+    send(true);
+    send(true);
+    CheckEvents({ "repeat 65" }, "one repeat in a frame");
+}
+
+void system_repeats_stay_without_a_timing() {
+    StartGame();
+    OnEventPumpStart();
+    Down(kA);
+    Down(kA, true);
+    Down(kLeftShift);
+    g_events.clear();
+    Down(kA, true);
+    Down(kA, true);
+    CheckEvents({ "repeat 65", "repeat 65" }, "both on Auto: Toolscreen changes nothing");
 }
 
 struct TestCase {
@@ -738,7 +805,11 @@ constexpr TestCase kCases[] = {
     TEST_CASE(mouse_positions_are_converted),
     TEST_CASE(lost_focus_releases_everything),
     TEST_CASE(new_window_gets_nothing_old),
-    TEST_CASE(own_key_repeats),
+    TEST_CASE(repeats_stay_within_windows),
+    TEST_CASE(repeats_after_a_lost_focus),
+    TEST_CASE(window_behind_others_has_no_focus),
+    TEST_CASE(repeats_wait_for_a_frame_of_lwjgl2),
+    TEST_CASE(system_repeats_stay_without_a_timing),
 #undef TEST_CASE
 };
 

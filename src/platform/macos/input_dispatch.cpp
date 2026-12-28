@@ -17,6 +17,7 @@
 #include "platform/macos/key_repeat.h"
 #include "platform/macos/keyboard_layout.h"
 #include "platform/macos/pointer_speed.h"
+#include "platform/macos/present_scope.h"
 #include "render/render.h"
 #include "runtime/app_state.h"
 
@@ -34,10 +35,15 @@ constexpr int kCapsLockKeyCode = 0x39;
 
 // The key each held position had at its press. The layout can change before the release.
 std::array<KeyCode, 160> g_pressedKeys{};
+std::array<bool, 160> g_knownPresses{}; // Of keys that the player has not let go of since, also while the focus was elsewhere
 
 KeyCode g_textSourceKey = Key::None;
 bool g_isTextRepeated = false;
-bool g_isTextDropped = false; // Toolscreen replaces the text of this press, or the whole press with a repeat of its own.
+bool g_isTextDropped = false; // Toolscreen replaces the text of this press, or takes a repeat away with its text.
+
+const KeyEntry* g_lastPress = nullptr;
+bool g_hadPress = false; // Since the game last looked, repeats included
+int g_lastFrame = 0;
 
 bool g_isFocused = false;
 bool g_isReleasePending = false;
@@ -49,6 +55,7 @@ std::uint64_t GetSteadyNs() {
 }
 
 KeyCode& PressedKey(const KeyEntry& entry) { return g_pressedKeys[&entry - GetKeyTable().data()]; }
+bool& IsPressKnown(const KeyEntry& entry) { return g_knownPresses[&entry - GetKeyTable().data()]; }
 
 // Windows sends a character for these keys too, and rebinds can turn it into another one. The game's library drops it.
 std::u32string_view GetControlText(KeyCode key) {
@@ -164,6 +171,15 @@ bool IsWheelRebound(KeyCode key) {
     return std::ranges::any_of(config->keyRebinds.rebinds, [&](const KeyRebind& rebind) { return rebind.enabled && rebind.fromKey == key; });
 }
 
+// macOS repeats more than Windows does. With a timing of Toolscreen the game gets no repeat that it would not get there: a press of any
+// other key ends them, modifiers included, and Windows makes one press out of all that the game was too slow for.
+bool IsRepeatBeyondWindows(const KeyEntry* entry) {
+    if (!key_repeat::IsCustom()) return false;
+    // A key that went down in another program is new to the game. Windows sends its repeats too.
+    const bool isNew = entry && !IsPressKnown(*entry);
+    return g_hadPress || (entry != g_lastPress && !isNew);
+}
+
 // GLFW drops the event that turns the light off when it was on before the window got the focus.
 void CatchMissedCapsLock() {
     const KeyEntry* const entry = FindKeyByMacKeyCode(kCapsLockKeyCode);
@@ -253,8 +269,10 @@ void DispatchKeyPress(InputEvent& event, const NativeInput& native, std::u32stri
 }
 
 void HandleKeyPress(const KeyEntry* entry, bool repeat, const NativeInput& native, std::u32string_view text) {
-    g_isTextDropped = repeat && key_repeat::IsCustom();
+    g_isTextDropped = repeat && IsRepeatBeyondWindows(entry);
     if (g_isTextDropped) return;
+    g_lastPress = entry;
+    g_hadPress = true;
     g_isTextRepeated = repeat;
     g_textSourceKey = Key::None;
     if (!entry) {
@@ -263,10 +281,12 @@ void HandleKeyPress(const KeyEntry* entry, bool repeat, const NativeInput& nativ
         return;
     }
 
+    IsPressKnown(*entry) = true;
     KeyCode& pressedKey = PressedKey(*entry);
-    if (!repeat || pressedKey == Key::None) pressedKey = GetKeyOf(*entry);
+    const bool isNewPress = !repeat || pressedKey == Key::None;
+    if (isNewPress) pressedKey = GetKeyOf(*entry);
     const KeyCode key = g_textSourceKey = pressedKey;
-    if (!repeat) {
+    if (isNewPress) {
         SetPlayerKey(key, true);
         RunNoThrow("the search for a rebind", [&] { HideReboundModifier(key); });
     }
@@ -284,7 +304,6 @@ void HandleKeyPress(const KeyEntry* entry, bool repeat, const NativeInput& nativ
     if (text.empty()) text = GetControlText(key);
     InputEvent event = MakeKeyEvent(InputEventType::KeyDown, *entry, key, native);
     event.repeat = repeat;
-    if (!repeat) RunNoThrow("the key repeat", [&] { key_repeat::OnKeyDown(event, native, text); });
     DispatchKeyPress(event, native, text, isRebound ? typedText : text);
 }
 
@@ -293,11 +312,12 @@ void HandleKeyRelease(const KeyEntry* entry, const NativeInput& native) {
         ForwardNoThrow(MakeInputEvent(InputEventType::KeyUp, native));
         return;
     }
+    // The libraries let go of all keys when the focus leaves. The player did not.
+    if (!g_isReleasePending) IsPressKnown(*entry) = false;
     const KeyCode pressedKey = std::exchange(PressedKey(*entry), Key::None);
     const KeyCode key = pressedKey != Key::None ? pressedKey : GetKeyOf(*entry);
     SetPlayerKey(key, false);
     ShowKey(key);
-    key_repeat::OnKeyUp(key);
     if (g_textSourceKey == key) g_textSourceKey = Key::None;
     InputEvent event = MakeKeyEvent(InputEventType::KeyUp, *entry, key, native);
     // The player did not let go when the focus left. No release hotkey may run.
@@ -315,7 +335,6 @@ void HandleCapsLock(bool on, const NativeInput& native) {
 
 void HandleText(char32_t text, const NativeInput& native) {
     if (g_isTextDropped) return;
-    if (g_textSourceKey != Key::None && !g_isTextRepeated) key_repeat::OnText(text);
     InputEvent event = MakeTextEvent(text, native);
     DispatchGameInput(event);
 }
@@ -360,7 +379,6 @@ void HandleFocusChange(bool focused) {
     if (focused == g_isFocused) return;
     g_isFocused = focused;
     const bool wasReleasePending = std::exchange(g_isReleasePending, !focused);
-    key_repeat::Stop();
     // Lost and back before the end of a pump, or outside of one: a file dialog opens while a frame is drawn.
     if (focused && wasReleasePending) ReleaseHeldInput();
     RunNoThrow("the change of the focus", [&] {
@@ -405,6 +423,9 @@ void OnTrackedWindowChanged(const TrackedWindow& window) {
     // The old window can be gone, so nothing may reach its game. The shared code still has to forget what it holds.
     SetGameOutput(nullptr);
     HandleFocusChange(false);
+    // They start as true, and a window can open behind the one of another program.
+    g_isGameFocused.store(false, std::memory_order_release);
+    g_gameWindowActive.store(false, std::memory_order_release);
     RunNoThrow("the change of the game window", [&] {
         ReleaseRebindOutputs(window.window);
         ForgetHeldRebinds();
@@ -412,7 +433,9 @@ void OnTrackedWindowChanged(const TrackedWindow& window) {
     });
     ResetInputState();
     g_pressedKeys.fill(Key::None);
+    g_knownPresses.fill(false);
     g_textSourceKey = Key::None;
+    g_lastPress = nullptr;
     g_scrollRest = 0.0;
     g_isReleasePending = false;
 
@@ -431,6 +454,10 @@ void OnEventPumpStart() {
     g_textSourceKey = Key::None;
     g_isTextRepeated = false;
     g_isTextDropped = false;
+    // LWJGL 2 hands over each event on its own, and its game looks once in a frame.
+    const int frame = PresentScope::GetFrameCount();
+    if (GetTrackedWindow().library != WindowLibrary::Lwjgl2 || frame != g_lastFrame) g_hadPress = false;
+    g_lastFrame = frame;
 }
 
 void OnEventPumpEnd() {
@@ -444,7 +471,6 @@ void OnEventPumpEnd() {
     HandleFocusChange(GetWindowMetrics().focused);
     releaseAll();
     if (library == WindowLibrary::Glfw && g_isFocused) CatchMissedCapsLock();
-    key_repeat::Run(GetSteadyNs());
     RefreshCursor();
     UpdatePointerSpeed();
 }

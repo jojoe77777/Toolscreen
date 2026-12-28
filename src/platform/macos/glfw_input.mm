@@ -154,7 +154,7 @@ void OnKey(GLFWwindow* window, int key, int macKeyCode, int action, int modifier
         if (action == GLFW_RELEASE) {
             HandleKeyRelease(entry, native);
         } else {
-            HandleKeyPress(entry, action == GLFW_REPEAT, native);
+            HandleKeyPress(entry, action == GLFW_REPEAT || IsSystemRepeat(), native);
         }
     });
 }

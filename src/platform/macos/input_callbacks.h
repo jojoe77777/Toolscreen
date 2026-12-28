@@ -12,7 +12,7 @@ void InstallInputCallbacks(const TrackedWindow& window);
 void OnTrackedWindowChanged(const TrackedWindow& window);
 
 // Around each real poll, pump or wait function that the game calls. The end comes after RefreshWindowMetrics and before
-// DrainMainThreadTasks. It makes the key repeats of Toolscreen's own.
+// DrainMainThreadTasks.
 void OnEventPumpStart();
 void OnEventPumpEnd();
 

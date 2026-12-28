@@ -4,7 +4,6 @@ toolscreen_add_macos_test(toolscreen_macos_input_tests
         src/platform/macos/game_input.cpp
         src/platform/macos/input_dispatch.cpp
         src/platform/macos/input_state.cpp
-        src/platform/macos/key_repeat.cpp
         src/platform/macos/key_table.cpp
     CASES
         key_table_is_consistent
@@ -22,7 +21,11 @@ toolscreen_add_macos_test(toolscreen_macos_input_tests
         mouse_positions_are_converted
         lost_focus_releases_everything
         new_window_gets_nothing_old
-        own_key_repeats
+        repeats_stay_within_windows
+        repeats_after_a_lost_focus
+        window_behind_others_has_no_focus
+        repeats_wait_for_a_frame_of_lwjgl2
+        system_repeats_stay_without_a_timing
 )
 target_include_directories(toolscreen_macos_input_tests PRIVATE
     ${TOOLSCREEN_GENERATED_DIR}

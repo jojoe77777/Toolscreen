@@ -18,13 +18,16 @@ class PresentScope {
 
     // Check g_isShuttingDown after this, not before. Otherwise WaitForOtherPresents can miss the thread.
     static void Enter() {
-        if (depth++ == 0) activeThreads.fetch_add(1);
+        if (depth++ > 0) return;
+        activeThreads.fetch_add(1);
+        frameCount.fetch_add(1, std::memory_order_relaxed);
     }
     static void Leave() {
         if (--depth == 0) activeThreads.fetch_sub(1);
     }
 
     bool IsOutermost() const { return depth == 1; }
+    static int GetFrameCount() { return frameCount.load(std::memory_order_relaxed); }
 
     // Set g_isShuttingDown first. False after the timeout. Does not wait for the calling thread's own present.
     static bool WaitForOtherPresents(std::chrono::milliseconds timeout) {
@@ -38,6 +41,7 @@ class PresentScope {
 
   private:
     inline static constinit std::atomic<int> activeThreads{ 0 };
+    inline static constinit std::atomic<int> frameCount{ 0 };
     inline static constinit thread_local int depth = 0;
 };
 

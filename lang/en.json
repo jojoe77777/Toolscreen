@@ -399,7 +399,7 @@
     "inputs.tooltip.enter_unicode_or_codepoint": "Enter a Unicode character or codepoint:",
     "inputs.tooltip.key_rebinding": "Intercept keyboard inputs and remap them before they reach the game.",
     "inputs.tooltip.key_repeat_delay": "Time between repeated key presses while held.\n-1 = Windows default, 1-300ms = custom delay in 1ms steps.\nOnly applied while the game window is focused.",
-    "inputs.tooltip.key_repeat_delay.macos": "Time between repeated key presses while held.\n-1 = macOS default, 1-300ms = custom delay in 1ms steps.\nOnly applied while the game window is focused.",
+    "inputs.tooltip.key_repeat_delay.macos": "Time between repeated key presses while held.\n-1 = macOS default, 1-300ms = custom delay in 1ms steps.\nmacOS repeats at most every 16ms, so lower values count as 16ms.\nOnly applied while the game window is focused.",
     "inputs.tooltip.key_repeat_start_delay": "Delay before a held key starts repeating.\n-1 = Windows default, 100-300ms = custom delay.\nOnly applied while the game window is focused.",
     "inputs.tooltip.key_repeat_start_delay.macos": "Delay before a held key starts repeating.\n-1 = macOS default, 100-300ms = custom delay.\nOnly applied while the game window is focused.",
     "inputs.tooltip.keyboard_layout_scale": "Visual scale for the keyboard layout preview only.",

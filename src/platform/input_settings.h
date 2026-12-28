@@ -3,7 +3,7 @@
 namespace platform {
 
 // These read the values from the published config. Windows changes settings of the whole desktop, so it takes them back when
-// the game loses the focus. macOS changes its speed only while the game shows a cursor, and repeats keys itself, inside the game only.
+// the game loses the focus. macOS does the same, but changes the pointer speed only while the game shows a cursor.
 void ApplyPointerSpeed();
 void RestorePointerSpeed();
 void ApplyKeyRepeat();
