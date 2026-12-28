@@ -18,7 +18,7 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-RETURN = "36"  # The number of the key
+RETURN, KEY_Q = "36", "12"  # The numbers of the keys
 INSTANCES = {
     "Speedrun": '[General]\nConfigVersion=1.2\nInstanceType=OneSix\nname="Speedrun 1.16.1"\nOverrideCommands=false\n',
     "Practice": "[General]\nConfigVersion=1.2\nInstanceType=OneSix\nname=Practice\nOverrideCommands=true\nWrapperCommand=/usr/bin/time\n",
@@ -68,8 +68,11 @@ class Server:
 class Check:
     def __init__(self, package, tests, output):
         self.driver, self.output = tests / "toolscreen_game_driver", output
-        self.app = package / "Toolscreen.app"
-        self.package = package
+        # A copy, because the test marks files in it
+        self.package = output / "package" / package.name
+        shutil.rmtree(self.package.parent, ignore_errors=True)
+        shutil.copytree(package, self.package, symlinks=True)
+        self.app = self.package / "Toolscreen.app"
         self.home = output / "home"
         self.target = self.home / ".config/toolscreen/macos"
         self.instances = self.home / "Library/Application Support/PrismLauncher/instances"
@@ -291,7 +294,7 @@ class Check:
         process = self.wait_for(find, 30)
         self.expect(process, "to the installed one")
         if process:
-            subprocess.run(["/bin/kill", process], check=False)
+            subprocess.run(["/bin/kill", "-9", process], check=False)
 
         # Started by the system, that one does not know the test's home folder. Started here, it does.
         window = self.start(self.target / "Toolscreen.app/Contents/MacOS/Toolscreen")
@@ -304,7 +307,7 @@ class Check:
         process = self.wait_for(find, 30)
         self.expect(process, "and the new app opens")
         if process:
-            subprocess.run(["/bin/kill", process], check=False)
+            subprocess.run(["/bin/kill", "-9", process], check=False)
 
     def uninstall(self):
         self.server.answers.clear()
@@ -334,7 +337,8 @@ class Check:
         self.need_text(window, "Not installed. Choose the instances that should use it.")
         texts = self.drive("texts", window.pid)
         self.expect("[ ] Speedrun 1.16.1" in texts and "[ ] Practice" in texts, "the downloaded app can install it again")
-        window.kill()
+        self.drive("key", KEY_Q, "command")
+        self.expect(self.wait_for(lambda: window.poll() is not None), "and Command-Q quits it")
 
     def run(self):
         try:
