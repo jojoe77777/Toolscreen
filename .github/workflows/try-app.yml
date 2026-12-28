@@ -1,0 +1,78 @@
+# Temporary: tests only Toolscreen.app, on each kind of Mac that has a free machine.
+name: Try the app
+
+on:
+  push:
+    branches: [mac]
+    paths: ['.github/workflows/try-app.yml', 'src/platform/macos/app/**', 'scripts/macos/**', 'tests/macos/game_driver.mm']
+
+permissions:
+  contents: read
+
+jobs:
+  app:
+    name: ${{ matrix.machine }}
+    strategy:
+      fail-fast: false
+      matrix:
+        machine: [macos-15, macos-26, macos-15-intel, macos-26-intel]
+    runs-on: ${{ matrix.machine }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Build
+        shell: bash
+        run: |
+          set -eo pipefail
+          mkdir -p out/ci
+          export DEVELOPER_DIR="$(ls -d /Applications/Xcode_26*.app | sort -V | tail -1)/Contents/Developer"
+          echo "$DEVELOPER_DIR"
+          command -v ninja >/dev/null || brew install ninja
+          bash ./build-macos.sh release --package 2>&1 | tee out/ci/build.log
+
+      - name: Use Toolscreen.app
+        id: app
+        shell: bash
+        run: |
+          set -o pipefail
+          python3 -u scripts/macos/check_app.py out/package-macos/Toolscreen-*-macos out/build-macos/bin/Release out/game/app 2>&1 | tee out/ci/app.log
+
+      - name: Show the output
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          log=out/ci/app.log; [[ -f $log ]] || log=out/ci/build.log
+          tail -c 11000 "$log" | tr -d '\r' | sed 's/%/%25/g' | awk 'BEGIN { ORS = "" } { line = $0 "%0A"; if (length(text line) > 3800) { print "::notice title=log " ++n "::" text "\n"; text = "" } text = text substr(line, 1, 3800) } END { print "::notice title=log " ++n "::" text "\n" }'
+
+      - name: Picture (update-dialog)
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          for picture in $(ls out/game/app/[0-9]*-update-dialog.png 2>/dev/null | tail -1); do
+            sips -Z 600 -s format jpeg -s formatOptions 35 "$picture" --out /tmp/small.jpg >/dev/null
+            base64 -i /tmp/small.jpg | tr -d '\n' | fold -w 3900 | awk '{ print "::notice title=arm64 update-dialog " NR "::" $0 }'
+          done
+
+      - name: Picture (installed)
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          for picture in $(ls out/game/app/[0-9]*[0-9]-installed.png 2>/dev/null | tail -1); do
+            sips -Z 600 -s format jpeg -s formatOptions 35 "$picture" --out /tmp/small.jpg >/dev/null
+            base64 -i /tmp/small.jpg | tr -d '\n' | fold -w 3900 | awk '{ print "::notice title=arm64 installed " NR "::" $0 }'
+          done
+
+      - name: Picture (end)
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          for picture in $(ls out/game/app/[0-9]*-removed.png out/game/app/screen.png 2>/dev/null | tail -1); do
+            sips -Z 600 -s format jpeg -s formatOptions 35 "$picture" --out /tmp/small.jpg >/dev/null
+            base64 -i /tmp/small.jpg | tr -d '\n' | fold -w 3900 | awk '{ print "::notice title=arm64 end " NR "::" $0 }'
+          done
