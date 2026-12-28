@@ -1,7 +1,7 @@
 # The macOS build. The root CMakeLists.txt includes it. ./build-macos.sh runs all of it, including the package.
 
-# std::format needs it: older systems lack the floating-point std::to_chars.
-set(TOOLSCREEN_MACOS_MINIMUM 13.4)
+# The oldest system with the C++ library functions behind std::jthread, and the first one for Apple Silicon.
+set(TOOLSCREEN_MACOS_MINIMUM 11.0)
 if(NOT CMAKE_OSX_DEPLOYMENT_TARGET OR CMAKE_OSX_DEPLOYMENT_TARGET VERSION_LESS TOOLSCREEN_MACOS_MINIMUM)
     message(FATAL_ERROR
         "Set CMAKE_OSX_DEPLOYMENT_TARGET to ${TOOLSCREEN_MACOS_MINIMUM} or newer. build-macos.sh and the macos-* presets do that.")
@@ -22,7 +22,7 @@ check_cxx_source_compiles("
 #include <thread>
 int main() {
     std::jthread thread([](std::stop_token) {});
-    return static_cast<int>(std::format(\"{:.3f}\", 1.5).size());
+    return static_cast<int>(sizeof(std::format_context));
 }" TOOLSCREEN_HAS_CXX20_LIBRARY)
 if(NOT TOOLSCREEN_HAS_CXX20_LIBRARY)
     message(FATAL_ERROR "This C++ library has no std::jthread or no std::format. Install Xcode 26 or newer.")
@@ -35,6 +35,9 @@ add_library(toolscreen_macos_options INTERFACE)
 target_compile_options(toolscreen_macos_options INTERFACE
     -Wall
     -Wno-unknown-pragmas
+    # A function that the oldest system lacks needs a check with @available.
+    -Werror=unguarded-availability
+    -Werror=unguarded-availability-new
     # ImGui takes translated texts as format strings.
     -Wno-format-security
     # The game's threads still run while the process ends.
@@ -51,6 +54,14 @@ target_compile_definitions(toolscreen_macos_options INTERFACE
     CMAKE_BUILD
     GL_SILENCE_DEPRECATION
 )
+
+# std::format for systems before macOS 13.3
+add_library(toolscreen_number_text STATIC src/platform/macos/compat/number_text.cpp)
+target_compile_options(toolscreen_macos_options INTERFACE
+    "$<$<COMPILE_LANGUAGE:CXX,OBJCXX>:SHELL:-include ${CMAKE_CURRENT_SOURCE_DIR}/src/platform/macos/compat/number_text.h>"
+)
+target_link_libraries(toolscreen_number_text PRIVATE toolscreen_macos_options)
+target_link_libraries(toolscreen_macos_options INTERFACE $<LINK_ONLY:toolscreen_number_text>)
 
 target_compile_definitions(toolscreen_glew PUBLIC GLEW_NO_GLU)
 target_compile_options(toolscreen_glew PRIVATE -Wno-deprecated-declarations)
@@ -125,7 +136,7 @@ target_link_libraries(toolscreen_objects PUBLIC
     "-framework Metal"
     "-framework OpenGL"
     "-framework QuartzCore"
-    "-framework ScreenCaptureKit"
+    "-weak_framework ScreenCaptureKit"
     "-framework UniformTypeIdentifiers"
     "-framework WebKit"
 )
@@ -158,6 +169,8 @@ set_target_properties(toolscreen_app PROPERTIES
 toolscreen_configure_target_outputs(toolscreen_app)
 
 enable_testing()
+# The tests that Windows has too
+link_libraries(toolscreen_macos_options)
 include(cmake/unit_tests.cmake)
 
 # toolscreen_add_macos_test(<target> SOURCES <files>... CASES <names>...)

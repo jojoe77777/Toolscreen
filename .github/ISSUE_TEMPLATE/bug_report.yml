@@ -19,7 +19,9 @@ body:
         - macOS 26
         - macOS 15
         - macOS 14
-        - macOS 13.4 or newer 13.x
+        - macOS 13
+        - macOS 12
+        - macOS 11
     validations:
       required: true
 

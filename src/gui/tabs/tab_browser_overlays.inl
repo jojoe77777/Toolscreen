@@ -159,12 +159,6 @@ if (BeginSelectableSettingsNestedTabItem(trc("tabs.browser_overlays"))) {
                     ImGui::TextWrapped("%s", statusText);
                     ImGui::PopStyleColor();
                 }
-                if (platform::BrowsersNeedCapturePermission()) {
-                    ImGui::TextWrapped("%s", trc("browser.needs_capture_permission"));
-                    if (ImGui::Button((tr("window.allow_capture") + "##browser_overlay_allow_" + std::to_string(i)).c_str())) {
-                        platform::RequestWindowCapturePermission();
-                    }
-                }
             }
 
             if (ImGui::Button((tr("browser.overlays_edit_custom_css") + "##browser_overlay_css_" + std::to_string(i)).c_str())) {

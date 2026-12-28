@@ -23,6 +23,8 @@
 #include <cstring>
 #include <mutex>
 #include <string>
+#include <utility>
+#include <vector>
 
 extern std::atomic<bool> g_isShuttingDown; // common/utils.h
 
@@ -34,6 +36,9 @@ constinit std::atomic<const void*> g_library{ nullptr };
 constinit std::mutex g_libraryMutex;
 constinit std::atomic<bool> g_otherLibraryLogged{ false };
 constinit std::atomic<int> g_loggedLookups{ 0 };
+// The images that looked something up, and whether they are a part of Vulkan
+constinit std::mutex g_callersMutex;
+constinit std::vector<std::pair<const void*, bool>> g_callers;
 
 constinit std::atomic<PFN_vkCreateMetalSurfaceEXT> g_realCreateMetalSurface{ nullptr };
 constinit std::atomic<PFN_vkCreateMacOSSurfaceMVK> g_realCreateMacOSSurface{ nullptr };
@@ -67,13 +72,21 @@ bool IsPartOfVulkan(const void* address) {
         StartsWith(GetLeafName(info.dli_fname), "libVkLayer")) {
         return true;
     }
+    {
+        const std::lock_guard<std::mutex> lock(g_callersMutex);
+        for (const auto& [image, isPart] : g_callers) {
+            if (image == info.dli_fbase) return isPart;
+        }
+    }
+    // Stays open. When several threads open and close one library, macOS 13 can miscount and unload it while it is in use.
     void* const handle = dlopen(info.dli_fname, RTLD_LAZY | RTLD_LOCAL | RTLD_NOLOAD);
     bool found = false;
     if (handle) {
         for (const char* name : { "vkGetInstanceProcAddr", "vk_icdGetInstanceProcAddr", "vkNegotiateLoaderLayerInterfaceVersion" }) {
             found = found || FindOwnFunction(handle, info.dli_fbase, name) != nullptr;
         }
-        dlclose(handle);
+        const std::lock_guard<std::mutex> lock(g_callersMutex);
+        g_callers.emplace_back(info.dli_fbase, found);
     }
     dlerror(); // The game's lookup worked, so it must not find an error of ours.
     return found;
@@ -88,10 +101,7 @@ bool IsFromGameLibrary(void* real) {
         void* const handle = dlopen(info.dli_fname, RTLD_LAZY | RTLD_LOCAL | RTLD_NOLOAD);
         void* const getInstanceProcAddr = handle ? FindOwnFunction(handle, info.dli_fbase, "vkGetInstanceProcAddr") : nullptr;
         dlerror();
-        if (!getInstanceProcAddr) {
-            if (handle) dlclose(handle);
-            return false;
-        }
+        if (!getInstanceProcAddr) return false; // The handle stays open, as in IsPartOfVulkan
         bool first = false;
         {
             const std::lock_guard<std::mutex> lock(g_libraryMutex);
@@ -105,11 +115,8 @@ bool IsFromGameLibrary(void* real) {
             }
         }
         if (first) {
-            // The handle stays open, so the library cannot go away.
             LogReboundImages();
             Log(std::string("[VULKAN] The game's Vulkan library is ") + GetLeafName(info.dli_fname) + ".");
-        } else {
-            dlclose(handle);
         }
     }
     if (library == info.dli_fbase) return true;

@@ -55,18 +55,15 @@ std::string GetLeafName(const char* path) {
     return slash ? slash + 1 : path;
 }
 
-// The library that real belongs to, or null when it is not a usable one. Never closed: the originals point into it.
+// The library that real belongs to, or null when it is not a usable one. Never closed: the originals point into it, and macOS 13 can
+// unload a library that is in use when several threads open and close it.
 void* OpenLibraryOf(HookLibrary library, const char* path) {
     if (library == HookLibrary::OpenGl) {
         if (!std::strstr(path, "/OpenGL.framework/")) return nullptr;
         path = "/System/Library/Frameworks/OpenGL.framework/Versions/Current/OpenGL";
     }
     void* const handle = dlopen(path, RTLD_LAZY | RTLD_LOCAL | RTLD_NOLOAD);
-    if (handle && !dlsym(handle, StateOf(library).requiredFunction)) {
-        dlclose(handle);
-        return nullptr;
-    }
-    return handle;
+    return handle && dlsym(handle, StateOf(library).requiredFunction) ? handle : nullptr;
 }
 
 bool FillOriginals(HookLibrary library, void* real) {

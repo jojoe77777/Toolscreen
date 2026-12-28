@@ -1,6 +1,6 @@
 Toolscreen for macOS
 
-This version is experimental. It is not cleared for speedrun.com or MCSR Ranked, so do not use it in runs.
+For macOS 11 or newer. This version is experimental. It is not cleared for speedrun.com or MCSR Ranked, so do not use it in runs.
 
 Install
 1. Quit your launcher.

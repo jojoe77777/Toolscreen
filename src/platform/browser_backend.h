@@ -27,8 +27,6 @@ namespace platform {
 void StartBrowserBackend();
 // Returns once no browser is left. macOS: only on the main thread. Another thread queues the work.
 void StopBrowserBackend();
-// Without the permission of RequestWindowCapturePermission, video and WebGL stay empty in the overlays. Cheap. Windows: false.
-bool BrowsersNeedCapturePermission();
 
 } // namespace platform
 

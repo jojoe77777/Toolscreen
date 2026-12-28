@@ -129,6 +129,7 @@ void Lwjgl2Window() {
     }
     NSWindow* const window = (__bridge NSWindow*)MakeNativeWindow(800, 600);
     MacOSXOpenGLView* const view = [[MacOSXOpenGLView alloc] initWithFrame:NSMakeRect(0, 0, 800, 600)];
+    view.wantsBestResolutionOpenGLSurface = NO; // As LWJGL 2 does, so that a Retina screen changes nothing
     window.contentView = view;
     [NSNotificationCenter.defaultCenter addObserver:view
                                            selector:@selector(windowResized:)

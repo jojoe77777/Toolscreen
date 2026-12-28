@@ -161,7 +161,6 @@ std::atomic<bool> g_hasOverlays{ false };
 std::atomic<bool> g_configPending{ true };
 std::atomic<std::uint64_t> g_tickConfigVersion{ 0 };
 std::atomic<Clock::rep> g_nextTick{ 0 };
-std::atomic<bool> g_permissionKnown{ false };
 
 bool IsRunning() { return g_run.load(std::memory_order_acquire) % 2 != 0; }
 
@@ -218,6 +217,15 @@ void ApplyStyles(Overlay& overlay) {
                                          injectionTime:WKUserScriptInjectionTimeAtDocumentStart
                                       forMainFrameOnly:NO
                                         inContentWorld:WKContentWorld.defaultClientWorld]];
+    }
+    if (@available(macOS 12.0, *)) {
+        // The delegate refuses the camera and the microphone.
+    } else {
+        [controller addUserScript:[[WKUserScript alloc]
+                                        initWithSource:@"Object.defineProperty(navigator, 'mediaDevices', { value: undefined });"
+                                         injectionTime:WKUserScriptInjectionTimeAtDocumentStart
+                                      forMainFrameOnly:NO
+                                        inContentWorld:WKContentWorld.pageWorld]];
     }
     if (overlay.sawContent) {
         [overlay.view evaluateJavaScript:script inFrame:nil inContentWorld:WKContentWorld.defaultClientWorld completionHandler:nil];
@@ -458,10 +466,6 @@ WindowStreamSettings GetStreamSettings(const BrowserOverlaySettings& settings) {
 bool UpdateStream(Overlay& overlay, Clock::time_point now) {
     if (overlay.streamDenied || now < overlay.streamRetry) return false;
     if (!overlay.stream) {
-        // Asking for windows without the permission would open macOS's question over the game.
-        if (!CanCaptureOwnWindows()) {
-            if (!g_permissionKnown.load() || !platform::HasWindowCapturePermission()) return false;
-        }
         const NSInteger number = overlay.window.windowNumber;
         if (number <= 0) return false;
         const std::uint64_t streamNumber = ++overlay.streamCount;
@@ -516,7 +520,7 @@ void TakeSnapshot(Overlay& overlay, Clock::time_point now) {
     if (now - overlay.lastSnapshot < std::chrono::milliseconds(1000 / std::max(1, overlay.settings.fps))) return;
     if (!std::exchange(overlay.snapshotNoteLogged, true)) {
         LogBrowser("'" + overlay.settings.name + "' uses page snapshots. Video and WebGL stay empty in them. "
-                   "They need macOS 14.4 or the Screen Recording permission.");
+                   "Toolscreen tries the real picture again later.");
     }
 
     const int width = overlay.settings.width;
@@ -741,7 +745,8 @@ void OnNothingToShow(Overlay& overlay, NSInteger code) {
                     decisionHandler:(void (^)(WKNavigationActionPolicy))decisionHandler {
     g_lastWebKitCallback = Clock::now();
     NSString* scheme = navigationAction.request.URL.scheme;
-    const bool allowed = (!scheme || [WKWebView handlesURLScheme:scheme]) && !navigationAction.shouldPerformDownload;
+    bool allowed = !scheme || [WKWebView handlesURLScheme:scheme];
+    if (@available(macOS 11.3, *)) allowed = allowed && !navigationAction.shouldPerformDownload;
     if (!allowed && _overlay && _overlay->loading && !_overlay->sawContent && navigationAction.targetFrame.isMainFrame) {
         RunNoThrow("browser overlay status", [&] { OnNothingToShow(*_overlay, NSURLErrorUnsupportedURL); });
     }
@@ -815,7 +820,7 @@ void OnNothingToShow(Overlay& overlay, NSInteger code) {
     requestMediaCapturePermissionForOrigin:(WKSecurityOrigin*)origin
                           initiatedByFrame:(WKFrameInfo*)frame
                                       type:(WKMediaCaptureType)type
-                           decisionHandler:(void (^)(WKPermissionDecision))decisionHandler {
+                           decisionHandler:(void (^)(WKPermissionDecision))decisionHandler API_AVAILABLE(macos(12.0)) {
     decisionHandler(WKPermissionDecisionDeny);
 }
 
@@ -827,13 +832,6 @@ void StartBrowserBackend() {
     std::uint64_t run = g_run.load();
     if (run % 2 != 0 || !g_run.compare_exchange_strong(run, run + 1)) return;
     g_configPending.store(true);
-    // Reads the answer in advance, for the check in UpdateStream
-    if (!CanCaptureOwnWindows()) {
-        dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
-            HasWindowCapturePermission();
-            g_permissionKnown.store(true);
-        });
-    }
     ScheduleCheck(run + 1);
 }
 
@@ -844,7 +842,5 @@ void StopBrowserBackend() {
     if (IsMainThread()) DestroyAll();
     else RunOnMainThread([] { if (!IsRunning()) DestroyAll(); });
 }
-
-bool BrowsersNeedCapturePermission() { return !CanCaptureOwnWindows() && !HasWindowCapturePermission(); }
 
 } // namespace platform

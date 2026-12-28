@@ -7,7 +7,7 @@ A screen mirroring and overlay tool for Minecraft Java Edition speedrunning. Res
 
 > **Windows 10/11** · Fully legal for [speedrun.com](https://www.speedrun.com/mc) and [MCSR Ranked](https://mcsrranked.com/)
 >
-> **macOS 13.4 or newer (experimental)** · So far only an automatic test has played with the macOS version, on a virtual Mac without a graphics card, so expect problems. It is not cleared for speedrun.com or MCSR Ranked. Do not use it in runs.
+> **macOS 11 or newer (experimental)** · So far only an automatic test has played with the macOS version, on a virtual Mac without a graphics card, so expect problems. It is not cleared for speedrun.com or MCSR Ranked. Do not use it in runs.
 
 <p align="center">
   <img src="docs/images/screenshot.png" alt="Toolscreen screenshot" width="800">
@@ -25,7 +25,7 @@ A screen mirroring and overlay tool for Minecraft Java Edition speedrunning. Res
 
 ## Requirements
 
-- **Windows 10 or 11** (x64 or ARM64), or **macOS 13.4 or newer** (Apple Silicon or Intel, experimental). Linux is not supported
+- **Windows 10 or 11** (x64 or ARM64), or **macOS 11 or newer** (Apple Silicon or Intel, experimental). Linux is not supported
 - **Java 17+** (Windows only, needed to run the installer)
 - **Minecraft Java Edition**
 - **Supported launchers:** Prism Launcher, MultiMC, MCSRLauncher

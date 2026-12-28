@@ -1,0 +1,11 @@
+toolscreen_add_macos_test(toolscreen_macos_number_text_tests
+    SOURCES
+        tests/macos/number_text_tests.cpp
+    CASES
+        shortest
+        precise
+        no_room
+        reads_back
+        same_as_the_system
+        own_function
+)

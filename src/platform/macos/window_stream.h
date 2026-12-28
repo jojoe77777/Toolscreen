@@ -6,8 +6,8 @@
 #include <functional>
 #include <memory>
 
-// Live picture of one window through ScreenCaptureKit, for window overlays and for the hidden windows of browser overlays.
-// For Objective-C++ files only.
+// Live picture of one window, for window overlays and for the hidden windows of browser overlays.
+// For Objective-C++ files only. Windows of this process need no permission.
 namespace platform::macos {
 
 // 100 MiB, the limit of the shared frame buffers
@@ -44,9 +44,6 @@ struct WindowStreamSettings {
     int height = 0;
     bool operator==(const WindowStreamSettings&) const = default;
 };
-
-// Windows of this process need no permission since macOS 14.4.
-bool CanCaptureOwnWindows();
 
 // Any thread. Nothing here waits. A stream that ended (TooLarge, Denied, Failed) stays ended: make a new one.
 class WindowStream {
