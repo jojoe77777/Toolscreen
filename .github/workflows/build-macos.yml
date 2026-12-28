@@ -186,6 +186,51 @@ jobs:
             out/game/*/*.png
             out/game/*/*.log
 
+      - name: Temporary picture (not-installed)
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          for picture in $(ls out/game/app/[0-9]*-not-installed.png 2>/dev/null); do
+            sips -Z 600 -s format jpeg -s formatOptions 35 "$picture" --out /tmp/small.jpg >/dev/null
+            base64 -i /tmp/small.jpg | tr -d '\n' | fold -w 3900 | awk '{ print "::notice title=arm64 not-installed " NR "::" $0 }'
+          done
+
+      - name: Temporary picture (installed)
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          for picture in $(ls out/game/app/[0-9]*-installed.png 2>/dev/null); do
+            sips -Z 600 -s format jpeg -s formatOptions 35 "$picture" --out /tmp/small.jpg >/dev/null
+            base64 -i /tmp/small.jpg | tr -d '\n' | fold -w 3900 | awk '{ print "::notice title=arm64 installed " NR "::" $0 }'
+          done
+
+      - name: Temporary picture (update-dialog)
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          for picture in $(ls out/game/app/[0-9]*-update-dialog.png 2>/dev/null); do
+            sips -Z 600 -s format jpeg -s formatOptions 35 "$picture" --out /tmp/small.jpg >/dev/null
+            base64 -i /tmp/small.jpg | tr -d '\n' | fold -w 3900 | awk '{ print "::notice title=arm64 update-dialog " NR "::" $0 }'
+          done
+
+      - name: Temporary picture (update-in-window)
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          for picture in $(ls out/game/app/[0-9]*-update-in-window.png 2>/dev/null); do
+            sips -Z 600 -s format jpeg -s formatOptions 35 "$picture" --out /tmp/small.jpg >/dev/null
+            base64 -i /tmp/small.jpg | tr -d '\n' | fold -w 3900 | awk '{ print "::notice title=arm64 update-in-window " NR "::" $0 }'
+          done
+
+      - name: Temporary picture (removed)
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          for picture in $(ls out/game/app/[0-9]*-removed.png 2>/dev/null); do
+            sips -Z 600 -s format jpeg -s formatOptions 35 "$picture" --out /tmp/small.jpg >/dev/null
+            base64 -i /tmp/small.jpg | tr -d '\n' | fold -w 3900 | awk '{ print "::notice title=arm64 removed " NR "::" $0 }'
+          done
+
       - name: Show what failed (build)
         if: ${{ !cancelled() && steps.build.outcome == 'failure' }}
         run: python3 scripts/ci_report_failures.py out/ci/build.log

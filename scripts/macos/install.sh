@@ -314,7 +314,9 @@ remember_instance() {   # <instance> <on|off>
 change_instance() {   # <folder> <on|off>
   local instance
   instance="$(cd "$1" 2>/dev/null && pwd -P)" || fail "No such folder: $1"
-  case "${instance##*/}" in minecraft | .minecraft) instance="$(dirname "$instance")" ;; esac
+  if [[ ! -f "$instance/instance.cfg" && ! -f "$instance/instance.json" ]]; then
+    case "${instance##*/}" in minecraft | .minecraft) instance="$(dirname "$instance")" ;; esac
+  fi
   if [[ -f "$instance/instance.cfg" ]]; then
     change_cfg "$instance" "$2"
   elif [[ -f "$instance/instance.json" ]]; then
@@ -352,6 +354,8 @@ install_files() {
   mkdir -p "$target"
   require_own_target
   chmod 700 "$target"
+  # What a power cut left. A newer one can belong to an installation that runs now.
+  find "$target" -maxdepth 1 -name '.new.*' -mmin +60 -exec rm -rf {} + || true
   staging="$(mktemp -d "$target/.new.XXXXXX")"
   trap 'rm -rf "$staging"' EXIT
   cp "$source_dir/files/"{Toolscreen.dylib,liblogger.dylib,toolscreen-wrapper,min-macos,VERSION} "$staging/"
@@ -422,7 +426,7 @@ uninstall() {
   # All files stay then, so that you can try again.
   if [[ "$failed" != 0 ]]; then return 1; fi
   rm -f "$target/Toolscreen.dylib" "$target/liblogger.dylib" "$target/min-macos" "$target/VERSION" "$target/no-update-check" "$registry"
-  rm -rf "$target/Toolscreen.app"
+  rm -rf "$target/Toolscreen.app" "$target"/.new.*
   printf 'Toolscreen is removed. Your settings in %s are still there.\n' "$HOME/.config/toolscreen"
   if [[ -f "$wrapper" ]]; then
     printf 'The small script %s stays: a copy of an instance that still names it would not start without it.\n' "$wrapper"

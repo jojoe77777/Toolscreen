@@ -94,14 +94,22 @@ class Check:
         result = subprocess.run([self.driver, *map(str, arguments)], capture_output=True, text=True, timeout=40)
         return result.stdout if result.returncode == 0 else None
 
+    def describe(self, process):
+        """In one line, which the summary of the run shows"""
+        ended = process.poll() if process in self.processes else None
+        logs = " | ".join(log.read_text(errors="replace")[-600:] for log in sorted(self.output.glob("program-*.log"))[-1:])
+        reports = Path.home().glob("Library/Logs/DiagnosticReports/Toolscreen*")
+        text = f"It shows: {self.drive('texts', process.pid)}; exit code: {ended}; output: {logs}; crash reports: {[report.name for report in reports]}"
+        return " / ".join(text.splitlines())
+
     def need_text(self, process, text, seconds=20):
         if not self.wait_for(lambda: text in (self.drive("texts", process.pid) or ""), seconds):
-            raise Stop(f"The window does not show: {text}. It shows:\n{self.drive('texts', process.pid)}")
+            raise Stop(f"The window does not show: {text}. {self.describe(process)}")
         self.expect(True, f"the window shows: {text}")
 
     def press(self, process, title):
         if not self.wait_for(lambda: self.drive("press", process.pid, title) is not None, 10):
-            raise Stop(f"There is no button {title}. The window shows:\n{self.drive('texts', process.pid)}")
+            raise Stop(f"There is no button {title}. {self.describe(process)}")
 
     def capture(self, process, name):
         window = (self.drive("window", process.pid) or "").split()
@@ -166,7 +174,15 @@ class Check:
         self.capture(window, "not-installed")
         self.press(window, "Speedrun 1.16.1")
         self.press(window, "Practice")
+        (self.instances / "Speedrun").chmod(0o555)  # The change of this one fails
         self.press(window, "Install")
+        self.need_text(window, "Toolscreen could not change everything", 60)
+        self.capture(window, "install-failed")
+        self.press(window, "OK")
+        self.need_text(window, "Installed, and on for 1 instance.")
+        self.expect("[x] Speedrun 1.16.1" in self.drive("texts", window.pid), "a failed instance keeps its check mark")
+        (self.instances / "Speedrun").chmod(0o755)
+        self.press(window, "Apply")
         self.need_text(window, "Installed, and on for 2 instances.", 60)
         self.capture(window, "installed")
         self.expect(self.installed_version() == self.version, "the files are in place")

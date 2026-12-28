@@ -36,6 +36,9 @@ NSStackView* MakeStack(NSUserInterfaceLayoutOrientation orientation, NSArray<NSV
 // install.sh names the folder of an instance like this.
 NSString* NormalizeFolder(NSString* folder) {
     NSString* const path = folder.stringByResolvingSymlinksInPath;
+    for (NSString* file in @[ @"instance.cfg", @"instance.json" ]) {
+        if ([NSFileManager.defaultManager fileExistsAtPath:[path stringByAppendingPathComponent:file]]) { return path; }
+    }
     NSString* const last = path.lastPathComponent;
     return [last isEqualToString:@"minecraft"] || [last isEqualToString:@".minecraft"] ? path.stringByDeletingLastPathComponent : path;
 }
@@ -52,6 +55,13 @@ NSURL* GetInstalledApp(const Installation& installation) {
 
 bool IsInstalledAppNewer(const Installation& installation) {
     return installation.version.length > 0 && CompareVersions(ReadAppVersion(GetInstalledApp(installation)), GetAppVersion()) > 0;
+}
+
+// Unlike a block on the main queue, this one can open a dialog. The main queue stands still until its block returns, and the dialog
+// needs it.
+void RunOnMainThread(void (^block)(void)) {
+    CFRunLoopPerformBlock(CFRunLoopGetMain(), kCFRunLoopCommonModes, block);
+    CFRunLoopWakeUp(CFRunLoopGetMain());
 }
 
 NSString* GetNoUpdateCheckFile(const Installation& installation) {
@@ -253,7 +263,7 @@ NSString* InstallUpdateWithProgress(const Release& release) {
 - (void)reloadKeepingChoices:(BOOL)keepChoices then:(void (^)(void))then {
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         const Installation installation = ReadInstallation();
-        dispatch_async(dispatch_get_main_queue(), ^{
+        RunOnMainThread(^{
             std::vector<Row> old = std::move(self->_rows);
             self->_installation = installation;
             self->_rows.clear();
@@ -287,7 +297,7 @@ NSString* InstallUpdateWithProgress(const Release& release) {
     [NSWorkspace.sharedWorkspace openApplicationAtURL:GetInstalledApp(_installation)
                                         configuration:configuration
                                     completionHandler:^(NSRunningApplication* application, NSError* problem) {
-                                        dispatch_async(dispatch_get_main_queue(), ^{
+                                        RunOnMainThread(^{
                                             if (application && !problem) {
                                                 [NSApp terminate:nil];
                                             } else {
@@ -317,7 +327,7 @@ NSString* InstallUpdateWithProgress(const Release& release) {
             }
         }
         const Result last = result;
-        dispatch_async(dispatch_get_main_queue(), ^{
+        RunOnMainThread(^{
             self->_isChanging = NO;
             if (last.ok && WasThisAppDeleted()) { // Uninstalled itself
                 NSAlert* const alert = [[NSAlert alloc] init];
@@ -327,7 +337,7 @@ NSString* InstallUpdateWithProgress(const Release& release) {
                 [NSApp terminate:nil];
                 return;
             }
-            [self reloadKeepingChoices:!last.ok then:^{
+            [self reloadKeepingChoices:installs && !last.ok then:^{
                 if (!last.ok) { ShowError(errorTitle, last.error); }
             }];
         });
@@ -409,7 +419,7 @@ NSString* InstallUpdateWithProgress(const Release& release) {
     if (wasAsked) { [self setBusy:YES text:@"Looking for updates…"]; }
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         const UpdateSearch search = FindUpdate(GetAppVersion(), 15.0);
-        dispatch_async(dispatch_get_main_queue(), ^{
+        RunOnMainThread(^{
             self->_update = search;
             if (!wasAsked && self->_busy) { // Another button is at work, and its end shows the state again
                 return;

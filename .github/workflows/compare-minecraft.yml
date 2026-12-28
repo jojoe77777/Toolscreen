@@ -1,4 +1,4 @@
-# Temporary: why does the game sometimes start with the wrong size? Builds Toolscreen with more log lines.
+# Temporary: why does the game sometimes start with the wrong size? Builds Toolscreen with more log lines (2).
 name: Compare Minecraft
 
 on:
