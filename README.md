@@ -26,17 +26,16 @@ A screen mirroring and overlay tool for Minecraft Java Edition speedrunning. Res
 ## Requirements
 
 - **Windows 10 or 11** (x64 or ARM64), or **macOS 11 or newer** (Apple Silicon or Intel, experimental). Linux is not supported
-- **Java 17+** (Windows only, needed to run the installer)
+- **Java 17+** (only to run the `.jar` installer)
 - **Minecraft Java Edition**
-- **Supported launchers:** Prism Launcher, MultiMC, MCSRLauncher
+- **Supported launchers:** Prism Launcher, MultiMC, Modrinth App, ATLauncher, MCSRLauncher
 
 ## Download
 
 **[Download the latest release](https://github.com/jojoe77777/Toolscreen/releases/latest)**
 
-You can download either the `.exe` or the `.jar` installer — both do the same thing.
-
-These files are for Windows. The macOS version has its own zip file, see [Installing on macOS](#installing-on-macos).
+- **Windows:** the `.exe` or the `.jar` installer — both do the same thing
+- **macOS:** `Toolscreen.app` in the `macos.zip` file, or the `.jar` installer — both do the same thing. The app needs no Java
 
 ## Installing on Windows
 
@@ -55,17 +54,22 @@ These files are for Windows. The macOS version has its own zip file, see [Instal
 
 ## Installing on macOS
 
-1. Get `Toolscreen-<version>-macos.zip`. If the [latest release](https://github.com/jojoe77777/Toolscreen/releases/latest) has none, [build it yourself](#macos)
-2. Unpack it, quit your launcher and double-click `Toolscreen.app`
-3. macOS blocks the app the first time, because Apple has not notarized it. Close the message, open **System Settings > Privacy & Security**, scroll down and click **Open Anyway**
-4. Choose your instances in the list and click **Install**. MCSRLauncher instances are not in it: click **Add Instance Folder…** and choose the folder yourself
-5. Start the game from the launcher and look for the Toolscreen popup in the top-left corner
+1. Download the [latest release](https://github.com/jojoe77777/Toolscreen/releases/latest): `Toolscreen-<version>-macos.zip`, or the `.jar` if you have Java. If it has no macOS version yet, [build it yourself](#macos)
+2. Locate your instance folder:
+   - **Prism Launcher**: right-click instance → "Folder"
+   - **MultiMC**: right-click instance → "Instance Folder"
+   - **Modrinth App**: ⋮ button on the instance → "Open folder"
+   - **ATLauncher**: right-click instance → "Open Folder"
+3. Move `Toolscreen.app` (or the `.jar`) into the instance folder and double-click it
+4. macOS blocks it the first time, because Apple has not notarized it. Close the message, open **System Settings > Privacy & Security**, scroll down and click **Open Anyway**
+5. When it says "Installed Successfully!", click **OK**. Prism Launcher and MultiMC are closed for the change and open again after that
+6. Launch Minecraft and look for the Toolscreen popup in the top-left corner
 
-Before each start of the game, Toolscreen looks for a newer version on GitHub and asks whether you want it. You can turn that off in the app.
+Before each start of the game, Toolscreen looks for a newer version on GitHub and asks whether you want it. To turn that off, set the environment variable `TOOLSCREEN_NO_UPDATE=1` in the instance settings.
 
-The app copies Toolscreen to `~/.config/toolscreen/macos` and adds a wrapper command to each instance you choose. The old instance file stays next to the new one, with the ending `.before-toolscreen`. Open the app again to change your choice.
+The installer copies Toolscreen to `~/.config/toolscreen/macos` and adds a wrapper command to the instance. Your own commands stay. The old instance file stays next to the new one, with the ending `.before-toolscreen`.
 
-- **Without the app:** the app runs a script, and you can run it yourself in Terminal: `bash Toolscreen.app/Contents/Resources/install.sh`
+- **MCSRLauncher:** its own Toolscreen option is for Windows. On macOS, use the installer in the instance folder
 - **Another launcher:** install Toolscreen for any instance first, then add `-agentpath:/Users/<your name>/.config/toolscreen/macos/Toolscreen.dylib` to the Java arguments. Remove the argument before you uninstall Toolscreen, or the game does not start.
 - **One start without Toolscreen:** set the environment variable `TOOLSCREEN_DISABLE=1` in the instance settings.
 - **The popup does not appear:** look for lines with `[Toolscreen]` in the launcher's log. They say why the game started without it.
@@ -90,9 +94,9 @@ Hover over the `(?)` icons for tooltips explaining each setting.
 
 ## Uninstalling
 
-**Windows:** double-click the Toolscreen installer (`.jar` or `.exe`) and select **Uninstall**.
+Double-click the Toolscreen installer in the instance folder (`.jar`, `.exe` or `Toolscreen.app`) and select **Uninstall**.
 
-**macOS:** quit your launcher, open `Toolscreen.app` and click **Uninstall…**. To turn Toolscreen off for one instance only, remove its check mark and click **Apply**.
+**macOS:** this turns Toolscreen off for the instance. To turn it off everywhere and delete the program, quit your launchers and run this in Terminal: `bash ~/.config/toolscreen/macos/Toolscreen.app/Contents/Resources/install.sh --uninstall`
 
 ## Sponsors
 

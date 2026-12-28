@@ -47,6 +47,15 @@ InstallLock::~InstallLock() {
     if (m_file >= 0) { close(m_file); }
 }
 
+bool WaitUntil(bool (^condition)(void), NSTimeInterval seconds) {
+    NSDate* const end = [NSDate dateWithTimeIntervalSinceNow:seconds];
+    while (!condition()) {
+        if (end.timeIntervalSinceNow <= 0) { return false; }
+        CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.05, false);
+    }
+    return true;
+}
+
 Result RunProgram(NSString* path, NSArray<NSString*>* arguments) {
     NSTask* const task = [[NSTask alloc] init];
     const OutputFile output;
@@ -59,9 +68,13 @@ Result RunProgram(NSString* path, NSArray<NSString*>* arguments) {
     NSError* problem = nil;
     if (![task launchAndReturnError:&problem]) { return { .error = problem.localizedDescription ?: @"" }; }
 
-    [task waitUntilExit];
+    if (NSThread.isMainThread) {
+        while (!WaitUntil(^bool { return !task.running; }, 60.0)) {}
+    } else {
+        [task waitUntilExit];
+    }
 
-    Result result{ .ok = task.terminationStatus == 0, .output = output.Read(), .error = Trim(errors.Read()) };
+    Result result{ .ok = task.terminationStatus == 0, .status = task.terminationStatus, .output = output.Read(), .error = Trim(errors.Read()) };
     if ([result.error hasPrefix:@"Error: "]) { result.error = [result.error substringFromIndex:7]; } // As install.sh writes it
     if (!result.ok && result.error.length == 0) {
         result.error = [NSString stringWithFormat:@"%@ ended with %d.", path.lastPathComponent, task.terminationStatus];
@@ -70,36 +83,23 @@ Result RunProgram(NSString* path, NSArray<NSString*>* arguments) {
 }
 
 Result RunInstallScript(NSArray<NSString*>* arguments) {
-    if (WasThisAppDeleted()) { return { .error = @"This copy of Toolscreen.app is incomplete. Download Toolscreen again." }; }
+    if (![NSFileManager.defaultManager fileExistsAtPath:GetScript()]) {
+        return { .error = @"This copy of Toolscreen.app is incomplete. Download Toolscreen again." };
+    }
     return RunProgram(@"/bin/bash", [@[ GetScript() ] arrayByAddingObjectsFromArray:arguments]);
 }
 
-Installation ReadInstallation() {
-    Installation installation;
-    const Result list = RunInstallScript(@[ @"--list" ]);
-    if (!list.ok) { installation.error = list.error; }
-    for (NSString* line in [list.output componentsSeparatedByString:@"\n"]) {
-        NSArray<NSString*>* const parts = [line componentsSeparatedByString:@"\t"];
-        if (parts.count == 3 && [parts[0] isEqualToString:@"installed"]) {
-            installation.version = parts[1];
-            installation.folder = parts[2];
-        } else if (parts.count == 5 && [parts[0] isEqualToString:@"instance"]) {
-            installation.instances.push_back(
-                { .folder = parts[4], .name = parts[3], .launcher = parts[2], .isOn = [parts[1] isEqualToString:@"on"] == YES });
-        }
-    }
-    return installation;
-}
+NSString* ReadInstalledVersion() { return Trim(RunInstallScript(@[ @"--installed" ]).output); }
 
 NSString* GetAppVersion() { return [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @""; }
+
+NSString* MakeTitle(NSString* what) { return [NSString stringWithFormat:@"Toolscreen v%@ — %@", GetAppVersion(), what]; }
 
 NSString* ReadAppVersion(NSURL* app) {
     NSDictionary* const info = [NSDictionary dictionaryWithContentsOfURL:[app URLByAppendingPathComponent:@"Contents/Info.plist"] error:nil];
     NSString* const version = info[@"CFBundleShortVersionString"];
     return [version isKindOfClass:NSString.class] ? version : @"";
 }
-
-bool WasThisAppDeleted() { return ![NSFileManager.defaultManager fileExistsAtPath:GetScript()]; }
 
 int CompareVersions(NSString* first, NSString* second) {
     NSArray<NSString*>* const a = [first componentsSeparatedByString:@"."];

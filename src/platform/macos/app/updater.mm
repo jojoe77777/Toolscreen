@@ -204,7 +204,7 @@ NSString* InstallUpdate(const Release& release, void (^progress)(double)) {
 
     const InstallLock lock;
     // The start of another game can have done it meanwhile.
-    if (CompareVersions(ReadInstallation().version, release.version) >= 0) { return nil; }
+    if (CompareVersions(ReadInstalledVersion(), release.version) >= 0) { return nil; }
     const Result install = RunProgram(@"/bin/bash", @[ [app URLByAppendingPathComponent:@"Contents/Resources/install.sh"].path, @"--update" ]);
     return install.ok ? nil : install.error;
 }

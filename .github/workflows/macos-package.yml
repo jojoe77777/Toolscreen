@@ -1,0 +1,63 @@
+name: macOS package
+
+# The part of the JAR installer for macOS. build-macos.yml tests the macOS version.
+on:
+  workflow_call:
+    inputs:
+      artifact:
+        description: Name of the artifact with Toolscreen-<version>-macos-not-legal-for-speedruns.zip
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    name: Build the macOS package
+    runs-on: macos-26
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Restore CMake dependency cache
+        uses: actions/cache@v4
+        with:
+          path: out/build-macos/_deps
+          key: macos-build-deps-v1-${{ hashFiles('CMakeLists.txt', 'cmake/**', 'CMakePresets.json') }}
+          restore-keys: |
+            macos-build-deps-v1-
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+          architecture: arm64
+
+      - name: Build and package
+        shell: bash
+        run: bash ./build-macos.sh release --package
+
+      - name: Check the package
+        shell: bash
+        run: bash scripts/macos/check_package.sh out/package-macos/Toolscreen-*-macos "$JAVA_HOME"
+
+      - name: Prepare the upload
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p out/upload
+          for package in out/package-macos/*.zip; do
+            cp "$package" "out/upload/$(basename "$package" .zip)-not-legal-for-speedruns.zip"
+          done
+
+      - name: Upload the package
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ inputs.artifact }}
+          if-no-files-found: error
+          retention-days: 2
+          path: out/upload/

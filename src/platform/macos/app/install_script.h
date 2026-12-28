@@ -2,27 +2,12 @@
 
 #import <Foundation/Foundation.h>
 
-#include <vector>
-
 // Everything that changes the installation goes through install.sh, which is inside the app.
 namespace installer {
 
-struct Instance {
-    NSString* folder = nil;
-    NSString* name = nil;
-    NSString* launcher = nil;
-    bool isOn = false;
-};
-
-struct Installation {
-    NSString* version = @""; // Empty when Toolscreen is not installed
-    NSString* folder = @"";
-    std::vector<Instance> instances;
-    NSString* error = @""; // Why the rest is not known
-};
-
 struct Result {
     bool ok = false;
+    int status = -1;
     NSString* output = @"";
     NSString* error = @""; // For the player
 };
@@ -39,14 +24,17 @@ class InstallLock {
     int m_file = -1;
 };
 
+// Lets the windows of the app work meanwhile. Returns whether the condition came true in time. Main thread.
+bool WaitUntil(bool (^condition)(void), NSTimeInterval seconds);
+
 // These wait for the program to end. It goes on to its end when this app quits.
 Result RunProgram(NSString* path, NSArray<NSString*>* arguments);
 Result RunInstallScript(NSArray<NSString*>* arguments);
-Installation ReadInstallation();
+NSString* ReadInstalledVersion(); // Empty when Toolscreen is not installed
 
 NSString* GetAppVersion();
+NSString* MakeTitle(NSString* what); // For a window
 NSString* ReadAppVersion(NSURL* app); // From the disk. Empty when there is no such app.
-bool WasThisAppDeleted();
 // Below zero when the first one is older. "1.10" is newer than "1.9".
 int CompareVersions(NSString* first, NSString* second);
 

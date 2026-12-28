@@ -1,16 +1,18 @@
 #!/usr/bin/env python3
-"""Tests Toolscreen.app with real button presses: installing, turning off, updating and uninstalling.
+"""Tests Toolscreen.app with real button presses: installing into instances of each launcher, updating and uninstalling.
 
-check_app.py <unpacked package folder> <folder of the test programs> <output folder>
+check_app.py <unpacked package folder> <folder of the test programs> <output folder> [<Prism Launcher.app>]
 
-It works in a home folder of its own, with a made-up Prism Launcher, and a server on this Mac stands in for GitHub. The program
-that runs this needs the Accessibility and Screen Recording permissions.
+It works in a home folder of its own, with made-up instances, and a server on this Mac stands in for GitHub. With Prism Launcher it
+also checks that the installer closes and reopens it. It closes any Prism Launcher and MultiMC of this user. The program that runs
+this needs the Accessibility and Screen Recording permissions.
 """
 import hashlib
 import json
 import os
 import plistlib
 import shutil
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -18,11 +20,14 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-RETURN, KEY_Q = "36", "12"  # The numbers of the keys
-INSTANCES = {
-    "Speedrun": '[General]\nConfigVersion=1.2\nInstanceType=OneSix\nname="Speedrun 1.16.1"\nOverrideCommands=false\n',
-    "Practice": "[General]\nConfigVersion=1.2\nInstanceType=OneSix\nname=Practice\nOverrideCommands=true\nWrapperCommand=/usr/bin/time\n",
+GENERAL = "[General]\nConfigVersion=1.2\nInstanceType=OneSix\n"
+PRISM = {
+    "Speedrun": GENERAL + 'name="Speedrun 1.16.1"\nOverrideCommands=false\n',
+    "Practice": GENERAL + "name=Practice\nOverrideCommands=true\nWrapperCommand=/usr/bin/time\n",
 }
+AT_LAUNCHER = {"id": "1.16.1", "launcher": {"name": "Runs", "enableCommands": False, "preLaunchCommand": "own.sh", "maximumMemory": 4096}}
+MCSR = {"displayName": "Ranked", "minecraftVersion": "1.16.1", "lwjglVersion": {"type": "lwjgl3"}, "options": {"maxMemory": 4096}}
+MODRINTH = {"extra_launch_args": ["-Dtest=1"], "hooks": {"pre_launch": "echo hi"}}
 
 
 class Stop(Exception):
@@ -66,8 +71,8 @@ class Server:
 
 
 class Check:
-    def __init__(self, package, tests, output):
-        self.driver, self.output = tests / "toolscreen_game_driver", output
+    def __init__(self, package, tests, output, prism):
+        self.driver, self.output, self.prism = tests / "toolscreen_game_driver", output, prism
         # A copy, because the test marks files in it
         self.package = output / "package" / package.name
         shutil.rmtree(self.package.parent, ignore_errors=True)
@@ -75,7 +80,12 @@ class Check:
         self.app = self.package / "Toolscreen.app"
         self.home = output / "home"
         self.target = self.home / ".config/toolscreen/macos"
-        self.instances = self.home / "Library/Application Support/PrismLauncher/instances"
+        self.wrapper = f"{self.target}/toolscreen-wrapper"
+        self.prism_data = self.home / "Library/Application Support/PrismLauncher"
+        self.instances = self.prism_data / "instances"
+        self.at_launcher = self.home / "ATLauncher/instances/Runs"
+        self.mcsr = self.home / "mcsr/launcher/instances/Ranked"
+        self.modrinth = self.home / "Library/Application Support/ModrinthApp/profiles/Caf\u00e9"
         self.version = (self.app / "Contents/Resources/files/VERSION").read_text().strip()
         self.server = Server()
         self.environment = {**os.environ, "HOME": str(self.home), "TOOLSCREEN_UPDATE_URL": f"{self.server.address}/latest"}
@@ -162,10 +172,20 @@ class Check:
 
     def prepare(self):
         shutil.rmtree(self.home, ignore_errors=True)
-        for name, text in INSTANCES.items():
-            (self.instances / name).mkdir(parents=True)
+        for name, text in PRISM.items():
+            (self.instances / name / "minecraft").mkdir(parents=True)
             (self.instances / name / "instance.cfg").write_text(text)
-        (self.instances.parent / "prismlauncher.cfg").write_text("[General]\nInstanceDir=instances\n")
+        (self.prism_data / "prismlauncher.cfg").write_text("[General]\nConfigVersion=1.3\nInstanceDir=instances\nLanguage=en_US\n")
+        for folder, content in ((self.at_launcher, AT_LAUNCHER), (self.mcsr, MCSR)):
+            folder.mkdir(parents=True)
+            (folder / "instance.json").write_text(json.dumps(content))
+        self.modrinth.mkdir(parents=True)
+        with sqlite3.connect(self.modrinth.parent.parent / "app.db") as database:
+            database.executescript("CREATE TABLE instances (id TEXT PRIMARY KEY, path TEXT); CREATE TABLE settings (hook_wrapper TEXT);"
+                                   "CREATE TABLE instance_launch_overrides (instance_id TEXT PRIMARY KEY, overrides BLOB);"
+                                   "INSERT INTO instances VALUES ('one', 'Caf\u00e9'); INSERT INTO settings VALUES (NULL)")
+            database.execute("INSERT INTO instance_launch_overrides VALUES ('one', ?)", (json.dumps(MODRINTH),))
+        database.close()
         java = self.home / "java"  # Writes down how it was called
         java.write_text(f'#!/bin/sh\nprintf "%s\\n" "$@" >"{self.home}/java-arguments"\n')
         java.chmod(0o755)
@@ -174,44 +194,156 @@ class Check:
             subprocess.run(["/usr/bin/xattr", "-w", "com.apple.quarantine", "0083;00000000;Safari;", library], check=True)
         self.server.offer(self.version, b"")
 
-    def install(self):
-        window = self.start(self.app / "Contents/MacOS/Toolscreen")
-        self.need_text(window, "Not installed. Choose the instances that should use it.")
-        texts = self.drive("texts", window.pid)
-        self.expect("[ ] Speedrun 1.16.1" in texts and "[ ] Practice" in texts, "both instances are in the list, and off")
-        self.expect("<Install> -" in texts, "there is nothing to install yet")
-        self.capture(window, "not-installed")
-        self.press(window, "Speedrun 1.16.1")
-        self.press(window, "Practice")
-        (self.instances / "Speedrun").chmod(0o555)  # The change of this one fails
-        self.press(window, "Install")
-        self.need_text(window, "Toolscreen could not change everything", 60)
-        self.capture(window, "install-failed")
+    def open_in(self, folder):
+        """The player puts the app into a folder and double-clicks it"""
+        shutil.rmtree(folder / "Toolscreen.app", ignore_errors=True)
+        shutil.copytree(self.app, folder / "Toolscreen.app", symlinks=True)
+        return self.start(folder / "Toolscreen.app/Contents/MacOS/Toolscreen")
+
+    def expect_end(self, window, code):
+        self.expect(self.wait_for(lambda: window.poll() is not None) and window.returncode == code, f"the installer ends with {code}")
+
+    def uninstall_from(self, window):
+        self.press(window, "Uninstall")
+        self.need_text(window, "Are you sure you want to undo the installation?")
+        self.press(window, "No")
+        self.press(window, "Uninstall")
+        self.press(window, "Yes")
+
+    def close(self, window):
+        self.need_text(window, "Uninstalled!")
         self.press(window, "OK")
-        self.need_text(window, "Installed, and on for 1 instance.")
-        self.expect("[x] Speedrun 1.16.1" in self.drive("texts", window.pid), "a failed instance keeps its check mark")
-        (self.instances / "Speedrun").chmod(0o755)
-        self.press(window, "Apply")
-        self.need_text(window, "Installed, and on for 2 instances.", 60)
+        self.expect_end(window, 0)
+
+    def install(self):
+        window = self.open_in(self.home)
+        self.need_text(window, "Setup Required")
+        self.need_text(window, "Double-click the app in that folder to install.")
+        self.capture(window, "setup-required")
+        self.press(window, "OK")
+        self.expect_end(window, 1)
+        self.expect(not self.target.exists(), "outside an instance nothing is installed")
+
+        window = self.open_in(self.instances / "Speedrun")
+        self.need_text(window, "Installed Successfully!", 60)
+        self.need_text(window, "Instance: Speedrun")
         self.capture(window, "installed")
         self.expect(self.installed_version() == self.version, "the files are in place")
         self.expect((self.target / "Toolscreen.app/Contents/MacOS/Toolscreen").is_file(), "with the app for updates")
-        wrapper = f"{self.target}/toolscreen-wrapper"
-        self.expect(f"\nWrapperCommand={wrapper}\n" in self.config("Speedrun") and "OverrideCommands=true" in self.config("Speedrun"),
-                    "Speedrun has the wrapper command")
-        self.expect(f"\nWrapperCommand=/usr/bin/time {wrapper}\n" in self.config("Practice"), "Practice keeps its own command as well")
+        self.expect(f"\nWrapperCommand={self.wrapper}\n" in self.config("Speedrun") and "OverrideCommands=true" in self.config("Speedrun"),
+                    "the instance has the wrapper command")
+        self.expect(self.config("Practice") == PRISM["Practice"], "the other instance is as before")
         marked = subprocess.run(["/usr/bin/xattr", "-r", "-p", "com.apple.quarantine", self.target], capture_output=True, text=True).stdout
         self.expect(not marked, "nothing is in quarantine")
+        self.press(window, "OK")
+        self.expect_end(window, 0)
 
-        self.press(window, "Practice")
-        self.press(window, "Apply")
-        self.need_text(window, "Installed, and on for 1 instance.", 60)
-        self.expect(self.config("Practice") == INSTANCES["Practice"], "Practice is as before")
-        self.press(window, "Look for updates before each start of the game")
-        self.expect(self.wait_for((self.target / "no-update-check").exists, 5), "the search for updates can be turned off")
-        self.press(window, "Look for updates before each start of the game")
-        self.expect(self.wait_for(lambda: not (self.target / "no-update-check").exists(), 5), "and on")
-        window.kill()
+        window = self.open_in(self.instances / "Practice/minecraft")
+        self.need_text(window, "Instance: Practice", 60)
+        self.expect(f"\nWrapperCommand=/usr/bin/time {self.wrapper}\n" in self.config("Practice"), "its own command stays, also from the game folder")
+        self.uninstall_from(window)
+        self.close(window)
+        self.expect(self.config("Practice") == PRISM["Practice"], "Uninstall brings the old settings back")
+        self.expect(self.wrapper in self.config("Speedrun"), "and leaves the other instance alone")
+
+        (self.instances / "Practice").chmod(0o555)
+        window = self.start(self.instances / "Practice/minecraft/Toolscreen.app/Contents/MacOS/Toolscreen")
+        self.need_text(window, "Installation Failed", 60)
+        self.capture(window, "failed")
+        self.press(window, "OK")
+        self.expect_end(window, 1)
+        (self.instances / "Practice").chmod(0o755)
+
+        config = self.instances / "Practice/instance.cfg"
+        config.chmod(0o444)
+        window = self.start(self.instances / "Practice/minecraft/Toolscreen.app/Contents/MacOS/Toolscreen")
+        self.need_text(window, "instance.cfg is locked. Unlock it, and try again.", 60)
+        self.press(window, "OK")
+        self.expect_end(window, 1)
+        config.chmod(0o644)
+        window = self.start(self.instances / "Practice/minecraft/Toolscreen.app/Contents/MacOS/Toolscreen")
+        self.need_text(window, "Installed Successfully!", 60)
+        self.uninstall_from(window)
+        self.close(window)
+
+        # An instance somewhere else, whose launcher settings are not known
+        other = self.home / "Other disk/Linked"
+        other.mkdir(parents=True)
+        (other / "instance.cfg").write_text(PRISM["Speedrun"])
+        window = self.open_in(other)
+        self.need_text(window, "Note: commands from the launcher settings no longer apply to this instance.", 60)
+        self.uninstall_from(window)
+        self.close(window)
+        self.expect((other / "instance.cfg").read_text() == PRISM["Speedrun"], "Uninstall works without the settings of the launcher")
+
+    def install_json(self, folder, original, launcher, program, read, name):
+        """ATLauncher and MCSR Launcher: the player closes the launcher"""
+        config = folder / "instance.json"
+        running = subprocess.Popen(["/bin/sh", "-c", "sleep 300; :", program])
+        window = self.open_in(folder)
+        self.need_text(window, f"{launcher} Is Running")
+        self.capture(window, f"{name}-running")
+        self.press(window, "Install")
+        time.sleep(1)
+        self.need_text(window, f"{launcher} Is Running")
+        self.expect(json.loads(config.read_text()) == original, "nothing changes while it runs")
+        subprocess.run(["/usr/bin/pkill", "-P", str(running.pid)], check=False)
+        running.kill()
+        running.wait()
+        self.press(window, "Install")
+        self.need_text(window, "Installed Successfully!", 60)
+        self.expect(read(json.loads(config.read_text())) == self.wrapper, f"{launcher}: the instance has the wrapper command")
+        self.uninstall_from(window)
+        self.close(window)
+        self.expect(json.loads(config.read_text()) == original, f"{launcher}: Uninstall brings the old settings back")
+
+    def read_modrinth(self):
+        database = sqlite3.connect(self.modrinth.parent.parent / "app.db")
+        kind, data = database.execute("SELECT typeof(overrides), CAST(overrides AS BLOB) FROM instance_launch_overrides").fetchone()
+        database.close()
+        return kind, data
+
+    def install_modrinth(self):
+        window = self.open_in(self.modrinth)
+        self.need_text(window, "Installed Successfully!", 60)
+        kind, data = self.read_modrinth()
+        # Its binary JSON has the texts as they are.
+        self.expect(kind == "blob" and self.wrapper.encode() in data, "Modrinth App: the instance has the wrapper command")
+        self.expect(b"-Dtest=1" in data and b"echo hi" in data, "and keeps its other settings")
+        self.uninstall_from(window)
+        self.close(window)
+        data = self.read_modrinth()[1]
+        self.expect(b"wrapper" not in data and b"-Dtest=1" in data and b"echo hi" in data, "Modrinth App: Uninstall removes only that")
+
+    def use_prism(self):
+        """The real launcher: closed for the change, and opened again with the same data folder"""
+        def find():
+            found = subprocess.run(["/usr/bin/pgrep", "-fl", "/prismlauncher --dir"], capture_output=True, text=True).stdout.split(maxsplit=1)
+            return found if len(found) == 2 else None
+
+        subprocess.run(["/usr/bin/open", "-n", self.prism, "--args", "--dir", self.prism_data], check=True)
+        first = self.wait_for(find)
+        time.sleep(4)
+        window = self.open_in(self.instances / "Practice")
+        self.need_text(window, "Installed Successfully!", 60)
+        self.expect(first and not find(), "Prism Launcher is closed")
+        self.expect(self.wrapper in self.config("Practice"), "and did not overwrite the change")
+        self.press(window, "OK")
+        self.expect_end(window, 0)
+        second = self.wait_for(find)
+        self.expect(second and second[0] != first[0] and second[1].strip().endswith(f"--dir {self.prism_data}"), f"it opens again: {second}")
+        time.sleep(4)
+        self.expect(self.wrapper in self.config("Practice"), "and keeps the wrapper command")
+        window = self.open_in(self.instances / "Practice")
+        self.need_text(window, "Installed Successfully!", 60)
+        self.uninstall_from(window)
+        self.need_text(window, "Uninstalled!")
+        self.press(window, "OK")
+        self.expect_end(window, 0)
+        last = self.wait_for(find)
+        self.expect(last and self.wrapper not in self.config("Practice"), "Uninstall opens it again as well")
+        if last:
+            subprocess.run(["/bin/kill", "-9", last[0]], check=False)
 
     def launch(self, update_url=None):
         """Starts the game as a launcher does"""
@@ -245,15 +377,15 @@ class Check:
         self.server.offer("99.0.0", newer)
         launcher, arguments = self.launch()
         dialog = self.find_dialog(launcher)
-        self.need_text(dialog, "Toolscreen 99.0.0 is available")
+        self.need_text(dialog, "Latest: v99.0.0")
         self.capture(dialog, "update-dialog")
         self.expect(not arguments.exists(), "the game waits for the answer")
-        self.press(dialog, "Not Now")
-        self.expect_game(launcher, arguments, self.version, "Not Now starts the game with the old version")
+        self.press(dialog, "Not now")
+        self.expect_game(launcher, arguments, self.version, "Not now starts the game with the old version")
 
         self.server.offer("99.0.0", newer, "0" * 64)
         launcher, arguments = self.launch()
-        self.press(self.find_dialog(launcher), "Update Now")
+        self.press(self.find_dialog(launcher), "Update")
         dialog = self.find_dialog(launcher)
         self.need_text(dialog, "The update did not work")
         self.capture(dialog, "update-damaged")
@@ -263,15 +395,21 @@ class Check:
         self.server.offer("99.0.0", newer)
         launchers = [self.launch() for _ in range(2)]
         for dialog in [self.find_dialog(launcher) for launcher, _ in launchers]:
-            self.press(dialog, "Update Now")
+            self.press(dialog, "Update")
         for launcher, arguments in launchers:
-            self.expect_game(launcher, arguments, "99.0.0", "Update Now installs the new version and starts the game, also twice at once", 90)
+            self.expect_game(launcher, arguments, "99.0.0", "Update installs the new version and starts the game, also twice at once", 90)
         self.expect(self.app_version() == "99.0.0", "the installed app is the new one")
         self.expect(not list(self.target.glob(".new.*")), "no temporary files are left")
         launcher, arguments = self.launch()
         self.expect_game(launcher, arguments, "99.0.0", "the next start has no question", 8)
 
         self.server.answers.clear()
+        window = self.open_in(self.instances / "Practice")
+        self.need_text(window, "Installed Successfully!", 60)
+        self.expect(self.installed_version() == "99.0.0" and self.app_version() == "99.0.0", "an older app leaves the newer files alone")
+        self.expect(self.wrapper in self.config("Practice"), "and turns the instance on")
+        self.uninstall_from(window)
+        self.close(window)
         launcher, arguments = self.launch()
         self.expect_game(launcher, arguments, "99.0.0", "the game starts when GitHub has no release", 8)
         launcher, arguments = self.launch("http://127.0.0.1:9/latest")
@@ -281,71 +419,32 @@ class Check:
         self.expect_game(launcher, arguments, "99.0.0", "the game starts when GitHub does not answer", 9)
         self.server.silent = False
 
-    def open_old_app(self):
-        """The downloaded app is older than the installed one now, and hands over to it."""
-        self.server.offer("100.0.0", self.make_package("100.0.0"))
-        old = self.start(self.app / "Contents/MacOS/Toolscreen")
-        self.expect(self.wait_for(lambda: old.poll() is not None, 30), "the older app hands over")
-
-        def find():
-            found = subprocess.run(["/usr/bin/pgrep", "-f", f"^{self.target}/Toolscreen.app/Contents/MacOS/Toolscreen"], capture_output=True, text=True)
-            return next(iter(found.stdout.split()), None)
-
-        process = self.wait_for(find, 30)
-        self.expect(process, "to the installed one")
-        if process:
-            subprocess.run(["/bin/kill", "-9", process], check=False)
-
-        # Started by the system, that one does not know the test's home folder. Started here, it does.
-        window = self.start(self.target / "Toolscreen.app/Contents/MacOS/Toolscreen")
-        self.need_text(window, "Version 100.0.0 is available.")
-        self.capture(window, "update-in-window")
-        self.press(window, "Update to 100.0.0")
-        self.expect(self.wait_for(lambda: self.installed_version() == "100.0.0", 90), "the window installs an update too")
-        self.expect(self.wait_for(lambda: window.poll() is not None, 30), "the old window closes")
-        self.expect(self.app_version() == "100.0.0", "the installed app is the new one")
-        process = self.wait_for(find, 30)
-        self.expect(process, "and the new app opens")
-        if process:
-            subprocess.run(["/bin/kill", "-9", process], check=False)
-
     def uninstall(self):
-        self.server.answers.clear()
-        # As after an update that stopped half way. The app must not open itself again and again.
-        (self.target / "VERSION").write_text("200.0.0\n")
-        window = self.start(self.target / "Toolscreen.app/Contents/MacOS/Toolscreen")
-        self.need_text(window, "Installed, and on for 1 instance.")
-        self.press(window, "Uninstall…")
-        self.need_text(window, "Uninstall Toolscreen?")
-        self.capture(window, "uninstall")
-        self.press(window, "Uninstall")
-        self.expect(self.wait_for(lambda: not (self.target / "Toolscreen.app").exists(), 60), "the installed app is gone")
-        # macOS refuses to read or press anything in a program without files, so this uses the keyboard.
-        time.sleep(2)
-        self.expect(window.poll() is None, "the program still runs and shows a message")
-        self.capture(window, "removed")
-        self.drive("key", RETURN)
-        self.expect(self.wait_for(lambda: window.poll() is not None), "Return closes it")
+        """Everything, with the script"""
+        script = self.target / "Toolscreen.app/Contents/Resources/install.sh"
+        with (self.target / "instances.txt").open("a") as registry:
+            registry.write(f"{self.home / 'ATLauncher'}\n")  # No instance any more
+        result = subprocess.run(["/bin/bash", script, "--uninstall"], env=self.environment, capture_output=True, text=True)
+        self.expect(result.returncode == 0, f"install.sh --uninstall works: {result.stderr.strip()}")
         left = sorted(path.name for path in self.target.iterdir())
         self.expect(left == ["toolscreen-wrapper"], f"only the wrapper is left: {left}")
-        self.expect(all(self.config(name) == text for name, text in INSTANCES.items()), "the instances are as before")
+        # Prism Launcher sorts the file and adds to it.
+        text = self.config("Speedrun")
+        self.expect("WrapperCommand" not in text and "OverrideCommands=false" in text, "the instance is as before")
         launcher, arguments = self.launch()
         self.wait_for(lambda: launcher.poll() is not None)
         self.expect(arguments.is_file() and arguments.read_text() == "-version\n", "a leftover wrapper command starts the game without Toolscreen")
-
-        window = self.start(self.app / "Contents/MacOS/Toolscreen")
-        self.need_text(window, "Not installed. Choose the instances that should use it.")
-        texts = self.drive("texts", window.pid)
-        self.expect("[ ] Speedrun 1.16.1" in texts and "[ ] Practice" in texts, "the downloaded app can install it again")
-        self.drive("key", KEY_Q, "command")
-        self.expect(self.wait_for(lambda: window.poll() is not None), "and Command-Q quits it")
 
     def run(self):
         try:
             self.prepare()
             self.install()
+            self.install_json(self.at_launcher, AT_LAUNCHER, "ATLauncher", "ATLauncher.jar", lambda config: config["launcher"]["wrapperCommand"], "atlauncher")
+            self.install_json(self.mcsr, MCSR, "MCSR Launcher", "MCSRLauncher.jar", lambda config: config["options"]["wrapperCommand"], "mcsr")
+            self.install_modrinth()
+            if self.prism:
+                self.use_prism()
             self.update()
-            self.open_old_app()
             self.uninstall()
         except Stop as problem:
             self.expect(False, str(problem))
@@ -358,11 +457,11 @@ class Check:
 
 
 def main():
-    if len(sys.argv) != 4:
+    if len(sys.argv) not in (4, 5):
         sys.exit(__doc__)
-    package, tests, output = (Path(argument).resolve() for argument in sys.argv[1:])
+    package, tests, output, prism = [Path(argument).resolve() for argument in sys.argv[1:]] + [None] * (5 - len(sys.argv))
     output.mkdir(parents=True, exist_ok=True)
-    if Check(package, tests, output).run():
+    if Check(package, tests, output, prism).run():
         sys.exit(1)
     print("Toolscreen.app works.")
 

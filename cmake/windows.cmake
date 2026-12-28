@@ -11,6 +11,7 @@ set(TOOLSCREEN_PACKAGING_X64_DLL_PATH "" CACHE FILEPATH "x64 Toolscreen DLL to e
 set(TOOLSCREEN_PACKAGING_ARM64_DLL_PATH "" CACHE FILEPATH "ARM64 Toolscreen DLL to embed in universal installers")
 set(TOOLSCREEN_PACKAGING_X64_LIBLOGGER_PATH "" CACHE FILEPATH "x64 liblogger DLL to embed in universal installers")
 set(TOOLSCREEN_PACKAGING_ARM64_LIBLOGGER_PATH "" CACHE FILEPATH "ARM64 liblogger DLL to embed in universal installers")
+set(TOOLSCREEN_PACKAGING_MACOS_ZIP_PATH "" CACHE FILEPATH "macOS package to embed in the JAR installer. Without it the JAR is for Windows only")
 set(TOOLSCREEN_PREBUILT_LIBLOGGER_DLL_PATH "" CACHE FILEPATH "Path to the signed prebuilt liblogger DLL to stage into build outputs")
 set(TOOLSCREEN_PREBUILT_LIBLOGGER_PDB_PATH "" CACHE FILEPATH "Path to the matching prebuilt liblogger PDB to stage into build outputs")
 option(TOOLSCREEN_BUILD_LIBLOGGER_FROM_SOURCE "Build liblogger locally instead of using a prebuilt signed artifact" OFF)
@@ -555,6 +556,11 @@ if(TOOLSCREEN_ENABLE_JAR_PACKAGING OR TOOLSCREEN_ENABLE_EXE_PACKAGING)
         endif()
     endif()
 
+    # The JAR also installs on macOS. Its part for that comes from build-macos.sh --package, on a Mac.
+    if(NOT TOOLSCREEN_PACKAGING_MACOS_ZIP_PATH)
+        set(TOOLSCREEN_PACKAGING_MACOS_ZIP_PATH "${CMAKE_CURRENT_SOURCE_DIR}/out/package-macos/Toolscreen-${PROJECT_VERSION}-macos.zip")
+    endif()
+
     set(TOOLSCREEN_PACKAGING_DEPENDENCIES)
     if(NOT TOOLSCREEN_PACKAGING_DLL_PATH)
         list(APPEND TOOLSCREEN_PACKAGING_DEPENDENCIES ${PROJECT_NAME})
@@ -576,6 +582,8 @@ if(TOOLSCREEN_ENABLE_JAR_PACKAGING OR TOOLSCREEN_ENABLE_EXE_PACKAGING)
             COMMAND ${CMAKE_COMMAND} -E copy_if_different "${TOOLSCREEN_PACKAGING_X64_LIBLOGGER_PATH}" "${easyinjectbundled_SOURCE_DIR}/src/main/resources/dlls/liblogger_x64.dll"
             COMMAND ${CMAKE_COMMAND} -E copy_if_different "${TOOLSCREEN_PACKAGING_ARM64_LIBLOGGER_PATH}" "${easyinjectbundled_SOURCE_DIR}/src/main/resources/dlls/liblogger_arm64.dll"
             COMMAND ${CMAKE_COMMAND} -E rm -f "${easyinjectbundled_SOURCE_DIR}/custom-dlls/WebView2Loader.dll"
+            COMMAND ${CMAKE_COMMAND} "-DSOURCE=${TOOLSCREEN_PACKAGING_MACOS_ZIP_PATH}" "-DDESTINATION=${easyinjectbundled_SOURCE_DIR}/custom-macos/Toolscreen-macos.zip"
+                    -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/stage_macos_package.cmake"
             COMMAND ${TOOLSCREEN_MAVEN_EXECUTABLE} -f "${easyinjectbundled_SOURCE_DIR}/pom.xml" -q --batch-mode --no-transfer-progress clean package
                     -Dbrand.name=Toolscreen
             COMMAND ${CMAKE_COMMAND} -E copy_if_different "${easyinjectbundled_SOURCE_DIR}/target/${JAR_NAME}" "${JAR_OUTPUT}"
@@ -841,6 +849,9 @@ END
                 "  message(FATAL_ERROR \"Vulkan layer must be integrated into Toolscreen.dll, not packaged as ToolscreenVulkanLayer.dll\")\n"
                 "endif()\n"
                 "set(TOOLSCREEN_LAYER_MANIFEST \"\${TOOLSCREEN_JAR_CHECK_DIR}/dlls/VK_LAYER_TOOLSCREEN_obs_redirect.json\")\n"
+                "if(EXISTS \"${TOOLSCREEN_PACKAGING_MACOS_ZIP_PATH}\" AND NOT EXISTS \"\${TOOLSCREEN_JAR_CHECK_DIR}/macos/Toolscreen-macos.zip\")\n"
+                "  message(FATAL_ERROR \"Toolscreen jar does not contain the macOS package. Does GIT_TAG of easyinjectbundled name a version that installs on macOS?\")\n"
+                "endif()\n"
                 "if(NOT EXISTS \"\${TOOLSCREEN_LAYER_MANIFEST}\")\n"
                 "  message(FATAL_ERROR \"Toolscreen jar does not contain the Vulkan layer manifest\")\n"
                 "endif()\n"

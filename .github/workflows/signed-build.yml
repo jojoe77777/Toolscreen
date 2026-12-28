@@ -8,10 +8,11 @@ permissions:
   contents: read
 
 # The run publishes one artifact, Toolscreen-<version>-signed:
-#   Toolscreen-<version>-double-click-me-not-legal-for-speedruns.jar  signed universal JAR installer
+#   Toolscreen-<version>-double-click-me-not-legal-for-speedruns.jar  signed universal JAR installer, also for macOS
 #   Toolscreen-<version>-double-click-me-not-legal-for-speedruns.exe  signed universal EXE installer
 #   toolscreen-downloader-not-legal-for-speedruns.jar                 downloader JAR
 #   toolscreen-downloader-not-legal-for-speedruns.exe                 signed downloader EXE
+#   Toolscreen-<version>-macos-not-legal-for-speedruns.zip            Toolscreen.app, not signed by SignPath
 #   x64/ and arm64/                                                    signed Toolscreen DLL, liblogger DLL, PDBs
 #   SHA512SUMS.txt
 # The jobs below upload signed-part-* artifacts with original file names; the last job renames and checksums them
@@ -213,9 +214,15 @@ jobs:
         shell: pwsh
         run: sccache --show-stats
 
+  macos_package:
+    name: macOS package
+    uses: ./.github/workflows/macos-package.yml
+    with:
+      artifact: signed-part-macos
+
   package_signed_release:
     name: Package and sign ${{ matrix.arch }} release
-    needs: build_signed_native
+    needs: [build_signed_native, macos_package]
     runs-on: windows-latest
     strategy:
       fail-fast: false
@@ -329,6 +336,12 @@ jobs:
               name: signed-part-native-arm64
               path: out/signed-native
 
+          - name: Download the macOS package
+            uses: actions/download-artifact@v4
+            with:
+              name: signed-part-macos
+              path: out/package-macos
+
       - name: Validate signed native payloads
         shell: pwsh
         run: |
@@ -358,8 +371,9 @@ jobs:
           $arm64LoggerDllPath = (Resolve-Path 'out/signed-native/arm64/liblogger_arm64.dll').Path
 
           $x64LoggerPdbPath = (Resolve-Path 'out/signed-native/x64/liblogger_x64.pdb').Path
+          $macosPath = (Resolve-Path 'out/package-macos/*.zip').Path
 
-          cmake --preset ${{ matrix.packaging_preset }} -DTOOLSCREEN_ENABLE_JAR_PACKAGING=ON -DTOOLSCREEN_ENABLE_EXE_PACKAGING=ON -DTOOLSCREEN_BUILD_DOWNLOADER_ARTIFACTS=ON -DTOOLSCREEN_PACKAGING_DLL_PATH="$x64DllPath" -DTOOLSCREEN_PACKAGING_LIBLOGGER_PATH="$x64LoggerDllPath" -DTOOLSCREEN_PACKAGING_X64_DLL_PATH="$x64DllPath" -DTOOLSCREEN_PACKAGING_ARM64_DLL_PATH="$arm64DllPath" -DTOOLSCREEN_PACKAGING_X64_LIBLOGGER_PATH="$x64LoggerDllPath" -DTOOLSCREEN_PACKAGING_ARM64_LIBLOGGER_PATH="$arm64LoggerDllPath" -DTOOLSCREEN_PREBUILT_LIBLOGGER_DLL_PATH="$x64LoggerDllPath" -DTOOLSCREEN_PREBUILT_LIBLOGGER_PDB_PATH="$x64LoggerPdbPath"
+          cmake --preset ${{ matrix.packaging_preset }} -DTOOLSCREEN_ENABLE_JAR_PACKAGING=ON -DTOOLSCREEN_ENABLE_EXE_PACKAGING=ON -DTOOLSCREEN_BUILD_DOWNLOADER_ARTIFACTS=ON -DTOOLSCREEN_PACKAGING_DLL_PATH="$x64DllPath" -DTOOLSCREEN_PACKAGING_LIBLOGGER_PATH="$x64LoggerDllPath" -DTOOLSCREEN_PACKAGING_X64_DLL_PATH="$x64DllPath" -DTOOLSCREEN_PACKAGING_ARM64_DLL_PATH="$arm64DllPath" -DTOOLSCREEN_PACKAGING_X64_LIBLOGGER_PATH="$x64LoggerDllPath" -DTOOLSCREEN_PACKAGING_ARM64_LIBLOGGER_PATH="$arm64LoggerDllPath" -DTOOLSCREEN_PREBUILT_LIBLOGGER_DLL_PATH="$x64LoggerDllPath" -DTOOLSCREEN_PREBUILT_LIBLOGGER_PDB_PATH="$x64LoggerPdbPath" -DTOOLSCREEN_PACKAGING_MACOS_ZIP_PATH="$macosPath"
 
       - name: Remove stale packaged artifacts
         shell: pwsh
@@ -586,7 +600,7 @@ jobs:
 
   bundle_signed_release:
     name: Bundle signed release artifact
-    needs: [build_signed_native, package_signed_release]
+    needs: [build_signed_native, macos_package, package_signed_release]
     runs-on: ubuntu-latest
     permissions:
       # Deletes the run's intermediate artifacts once the release artifact is uploaded.
@@ -629,6 +643,7 @@ jobs:
           if (-not $version) { throw "Could not read the version from $($jar.Name)" }
           Copy-Renamed $jar $releaseDir
           Copy-Renamed (Get-SingleFile $partsDir 'toolscreen-downloader.jar') $releaseDir
+          Copy-Item -LiteralPath (Get-SingleFile $partsDir 'Toolscreen-*-macos-not-legal-for-speedruns.zip').FullName -Destination $releaseDir
 
           Copy-Renamed (Get-SingleFile $partsDir 'Toolscreen-*-double-click-me.exe') $releaseDir
           Copy-Renamed (Get-SingleFile $partsDir 'toolscreen-downloader.exe') $releaseDir

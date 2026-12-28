@@ -23,8 +23,9 @@ concurrency:
   cancel-in-progress: true
 
 # Every run publishes one artifact, Toolscreen-<version>-<commit>-unsigned:
-#   Toolscreen-<version>-double-click-me-not-legal-for-speedruns.jar  universal JAR installer
+#   Toolscreen-<version>-double-click-me-not-legal-for-speedruns.jar  universal JAR installer, also for macOS
 #   Toolscreen-<version>-double-click-me-not-legal-for-speedruns.exe  universal EXE installer
+#   Toolscreen-<version>-macos-not-legal-for-speedruns.zip            Toolscreen.app
 #   x64/ and arm64/                                                    Toolscreen and liblogger DLLs and PDBs
 # The jobs below each upload their share of that layout, and the last job merges the shares into the single artifact.
 
@@ -214,9 +215,17 @@ jobs:
         shell: pwsh
         run: sccache --show-stats
 
+  macos:
+    name: macOS part of the JAR
+    uses: ./.github/workflows/macos-package.yml
+    with:
+      artifact: bundle-part-macos
+
   installers:
     name: Build installers
-    needs: native
+    needs: [native, macos]
+    # A problem on macOS must not hold the Windows builds back. The JAR is for Windows only then.
+    if: ${{ !cancelled() && needs.native.result == 'success' }}
     runs-on: windows-latest
     env:
       TOOLSCREEN_PACKAGING_BUILD_DIR: out/build-ci-package
@@ -245,6 +254,13 @@ jobs:
             with:
               name: bundle-part-native-arm64
               path: out/native
+
+          - name: Download the macOS package
+            if: ${{ needs.macos.result == 'success' }}
+            uses: actions/download-artifact@v4
+            with:
+              name: bundle-part-macos
+              path: out/package-macos
 
           - name: Set up MSVC developer command prompt
             uses: ilammy/msvc-dev-cmd@v1
@@ -293,8 +309,9 @@ jobs:
           $arm64DllPath = (Resolve-Path 'out/native/arm64/Toolscreen-not-legal-for-speedruns.dll').Path
           $x64LoggerPath = (Resolve-Path 'out/native/x64/liblogger_x64-not-legal-for-speedruns.dll').Path
           $arm64LoggerPath = (Resolve-Path 'out/native/arm64/liblogger_arm64-not-legal-for-speedruns.dll').Path
+          $macosPath = (Get-ChildItem 'out/package-macos/*.zip' -ErrorAction SilentlyContinue).FullName
 
-          cmake --preset ci-ninja-x64-packaging -DTOOLSCREEN_ENABLE_JAR_PACKAGING=ON -DTOOLSCREEN_ENABLE_EXE_PACKAGING=ON -DTOOLSCREEN_BUILD_DOWNLOADER_ARTIFACTS=OFF -DTOOLSCREEN_STAGE_LIBLOGGER_PDB=OFF -DTOOLSCREEN_PACKAGING_DLL_PATH="$x64DllPath" -DTOOLSCREEN_PACKAGING_LIBLOGGER_PATH="$x64LoggerPath" -DTOOLSCREEN_PACKAGING_X64_DLL_PATH="$x64DllPath" -DTOOLSCREEN_PACKAGING_ARM64_DLL_PATH="$arm64DllPath" -DTOOLSCREEN_PACKAGING_X64_LIBLOGGER_PATH="$x64LoggerPath" -DTOOLSCREEN_PACKAGING_ARM64_LIBLOGGER_PATH="$arm64LoggerPath"
+          cmake --preset ci-ninja-x64-packaging -DTOOLSCREEN_ENABLE_JAR_PACKAGING=ON -DTOOLSCREEN_ENABLE_EXE_PACKAGING=ON -DTOOLSCREEN_BUILD_DOWNLOADER_ARTIFACTS=OFF -DTOOLSCREEN_STAGE_LIBLOGGER_PDB=OFF -DTOOLSCREEN_PACKAGING_DLL_PATH="$x64DllPath" -DTOOLSCREEN_PACKAGING_LIBLOGGER_PATH="$x64LoggerPath" -DTOOLSCREEN_PACKAGING_X64_DLL_PATH="$x64DllPath" -DTOOLSCREEN_PACKAGING_ARM64_DLL_PATH="$arm64DllPath" -DTOOLSCREEN_PACKAGING_X64_LIBLOGGER_PATH="$x64LoggerPath" -DTOOLSCREEN_PACKAGING_ARM64_LIBLOGGER_PATH="$arm64LoggerPath" -DTOOLSCREEN_PACKAGING_MACOS_ZIP_PATH="$macosPath"
 
       - name: Build installers
         shell: pwsh
@@ -339,6 +356,7 @@ jobs:
   bundle:
     name: Bundle build artifact
     needs: [native, installers]
+    if: ${{ !cancelled() && needs.native.result == 'success' && needs.installers.result == 'success' }}
     runs-on: ubuntu-latest
     steps:
       - name: Check out version file
@@ -361,7 +379,7 @@ jobs:
           }
           "artifact=Toolscreen-$($parts -join '.')-$($env:COMMIT_SHA.Substring(0, 7))-unsigned" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
 
-      # Combines the three parts into one artifact and deletes the parts, so the run shows a single download.
+      # Combines the parts into one artifact and deletes the parts, so the run shows a single download.
       - name: Merge build artifact
         uses: actions/upload-artifact/merge@v4
         with:

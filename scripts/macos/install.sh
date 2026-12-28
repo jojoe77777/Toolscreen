@@ -1,5 +1,5 @@
 #!/bin/bash
-# Installs Toolscreen on macOS and turns it on for instances of Prism Launcher, MultiMC and MCSR Launcher.
+# Installs Toolscreen on macOS and turns it on for instances of Prism Launcher, MultiMC, Modrinth App, ATLauncher and MCSR Launcher.
 #
 #   bash install.sh                                 list the Prism and MultiMC instances and ask
 #   bash install.sh <instance folder>...            install, and turn on for these instances
@@ -7,14 +7,20 @@
 #   bash install.sh --uninstall                     turn off everywhere, and delete the program files
 #   bash install.sh --update                        replace the program files, and leave the instances alone
 #
-# Toolscreen.app runs this script for everything that it does. --list is for the app.
-# It edits instance.cfg or instance.json and keeps the file from before as *.before-toolscreen.
+# Toolscreen.app runs this script for everything that it does. --kind and --installed are for the app.
+# It edits instance.cfg or instance.json and keeps the file from before as *.before-toolscreen. Modrinth App has a database instead.
 # Written for bash 3.2, which macOS ships.
 set -euo pipefail
 
 fail() {
   printf 'Error: %s\n' "$1" >&2
   exit 1
+}
+
+# The app asks the player then, and runs this script again.
+fail_open() {   # <launcher>
+  printf 'Error: Quit %s first. It would overwrite the change.\n' "$1" >&2
+  exit 75
 }
 
 usage() { sed -n '4,8s/^# *//p' "${BASH_SOURCE[0]}"; }
@@ -24,7 +30,9 @@ target="$HOME/.config/toolscreen/macos"
 # MCSR Launcher splits its wrapper command at each space, and "=" ends a path in -agentpath.
 if printf '%s' "$target" | LC_ALL=C grep -q '[^A-Za-z0-9/._-]'; then target="/Users/Shared/Toolscreen-$(id -u)"; fi
 wrapper="$target/toolscreen-wrapper"
-# The instances that use Toolscreen, one folder on each line. --uninstall needs it for MCSR Launcher, which can be anywhere.
+# For the database of Modrinth App
+helper="$source_dir/../MacOS/Toolscreen"
+# The instances that use Toolscreen, one folder on each line. --uninstall needs it for launchers whose folder can be anywhere.
 registry="$target/instances.txt"
 backup_suffix=".before-toolscreen"
 
@@ -38,10 +46,25 @@ data_roots=(
   "$HOME/Applications/MultiMC.app/Data"
 )
 
-require_closed_launchers() {
-  if pgrep -ix prismlauncher >/dev/null; then fail "Quit Prism Launcher first. It would overwrite the change."; fi
-  if pgrep -ix multimc >/dev/null; then fail "Quit MultiMC first. It would overwrite the change."; fi
-  if pgrep -if 'mcsr-?launcher[^/]*\.jar' >/dev/null; then fail "Quit MCSR Launcher first. It would overwrite the change."; fi
+is_running() { pgrep -U "$(id -u)" "$@" >/dev/null; }
+
+require_closed_launcher() {   # <kind> <instance, or nothing>
+  local port=""
+  case "$1" in
+    cfg)
+      if is_running -ix prismlauncher; then fail_open "Prism Launcher"; fi
+      if is_running -ix multimc; then fail_open "MultiMC"; fi
+      ;;
+    atlauncher)
+      if is_running -if 'atlauncher(\.app/contents/macos/|[^/ ]*\.jar)|com\.atlauncher\.app'; then fail_open "ATLauncher"; fi
+      ;;
+    mcsr)
+      if is_running -if 'mcsr-?launcher[^/]*\.jar'; then fail_open "MCSR Launcher"; fi
+      # The launcher holds this port while it runs.
+      if [[ -n "$2" ]]; then port="$(cat "$2/../../_app.port" 2>/dev/null || true)"; fi
+      if [[ "$port" =~ ^[0-9]+$ ]] && nc -z -w 1 127.0.0.1 "$port" >/dev/null 2>&1; then fail_open "MCSR Launcher"; fi
+      ;;
+  esac
 }
 
 launcher_settings_file() {   # <data folder>
@@ -82,7 +105,7 @@ global_settings_for() {   # <instance>
   for root in "${data_roots[@]}"; do
     [[ -d "$root" ]] || continue
     folder="$(cd "$(instances_folder "$root")" 2>/dev/null && pwd -P)" || continue
-    if [[ "$folder" == "$(dirname "$1")" ]]; then
+    if [[ "$folder" -ef "$(dirname "$1")" ]]; then
       launcher_settings_file "$root"
       return 0
     fi
@@ -179,7 +202,9 @@ change_cfg() {   # <instance> <on|off>
     value="$(without_wrapper "$(printf '%s\n' "$text" | cfg_get WrapperCommand)")"
     if printf '%s\n' "$text" | cfg_has WrapperCommand; then text="$(printf '%s\n' "$text" | cfg_set WrapperCommand "$value")"; fi
     # Go back to the launcher-wide commands when they applied before and nobody changed the copies.
-    if [[ -n "$global" && -f "$config$backup_suffix" ]] && ! overrides_commands <"$config$backup_suffix"; then
+    if [[ -f "$config$backup_suffix" ]] && ! overrides_commands <"$config$backup_suffix"; then
+      # Where the settings of the launcher were not found, nothing was copied.
+      if [[ -z "$global" ]]; then global="$config$backup_suffix"; fi
       same=true
       for key in $command_keys; do
         if [[ "$(printf '%s\n' "$text" | cfg_get "$key")" != "$(cfg_get "$key" <"$global")" ]]; then same=false; fi
@@ -195,8 +220,18 @@ change_cfg() {   # <instance> <on|off>
   fi
 
   if [[ "$text" == "$old" ]]; then return 0; fi
+  clear_new_file "$config"
   { cp -p "$config" "$config.new" && printf '%s\n' "$text" >"$config.new"; } || fail "Could not write $config.new."
   replace_file "$config" "$2"
+}
+
+# A locked file would leave a locked copy behind, which would be in the way next time.
+clear_new_file() {   # <file>
+  if [[ ! -w "$1" ]]; then fail "$1 is locked. Unlock it, and try again."; fi
+  if [[ -e "$1.new" ]]; then
+    chflags nouchg "$1.new" 2>/dev/null || true
+    rm -f "$1.new"
+  fi
 }
 
 # Puts <file>.new in place of <file>. Before Toolscreen is turned on, the old file becomes the backup.
@@ -205,10 +240,10 @@ replace_file() {   # <file> <on|off>
   mv -f "$1.new" "$1" || fail "Could not write $1."
 }
 
-# ---- instance.json of MCSR Launcher ----
+# ---- instance.json of MCSR Launcher and ATLauncher ----
 
 # A function, because bash 3.2 cannot read such a text inside $(...).
-mcsr_script() {
+json_script() {
   cat <<'JXA'
 ObjC.import('Foundation');
 
@@ -221,8 +256,25 @@ function read(path) {
   return text === undefined || text === null ? null : JSON.parse(text);
 }
 
+const isObject = value => typeof value === 'object' && value !== null && !Array.isArray(value);
+
+function getKind(instance) {
+  if (!isObject(instance)) return 'other';
+  if (isObject(instance.lwjglVersion) && instance.minecraftVersion) return 'mcsr';
+  if (isObject(instance.game_configuration)) return 'other'; // GDLauncher, which has no wrapper command
+  return 'launcher' in instance && !isObject(instance.launcher) ? 'other' : 'atlauncher';
+}
+
 function withoutWrapper(command) {
   return (command || '').split(/\s+/).filter(part => part && !part.endsWith('/toolscreen-wrapper')).join(' ');
+}
+
+// ATLauncher puts java and its arguments in place of %command%, or at the end.
+function withWrapper(command, wrapper) {
+  const parts = withoutWrapper(command).split(' ').filter(part => part);
+  const place = parts.indexOf('%command%');
+  parts.splice(place < 0 ? parts.length : place, 0, wrapper);
+  return parts.join(' ');
 }
 
 function sameValue(a, b) {
@@ -232,22 +284,66 @@ function sameValue(a, b) {
   return (empty(a) && empty(b)) || JSON.stringify(a) === JSON.stringify(b);
 }
 
+// It takes a command from its own settings while the instance has none.
+function changeAtLauncher(instance, shared, backupPath, wrapper, mode) {
+  const launcher = instance.launcher = instance.launcher || {};
+  const general = (shared && shared.enableCommands && shared.wrapperCommand) || '';
+  const getWrapper = from => from.enableCommands === false ? '' : typeof from.wrapperCommand === 'string' ? from.wrapperCommand : general;
+  if (mode === 'on') {
+    const own = getWrapper(launcher);
+    if (own.includes('%"command"%')) return 'shell-command';
+    launcher.wrapperCommand = withWrapper(own, wrapper);
+    launcher.enableCommands = true;
+    return '';
+  }
+  if (!(launcher.wrapperCommand || '').includes('/toolscreen-wrapper')) return '';
+  launcher.wrapperCommand = withoutWrapper(launcher.wrapperCommand);
+  const backup = read(backupPath);
+  const old = backup ? backup.launcher || {} : null;
+  if (old && launcher.wrapperCommand === withoutWrapper(getWrapper(old)) &&
+      ['preLaunchCommand', 'postExitCommand'].every(key => sameValue(launcher[key], old[key]))) {
+    // Nobody changed the commands since.
+    for (const key of ['wrapperCommand', 'enableCommands']) {
+      delete launcher[key];
+      if (key in old) launcher[key] = old[key];
+    }
+    if (!backup.launcher && Object.keys(launcher).length === 0) delete instance.launcher;
+    return '';
+  }
+  if (!launcher.wrapperCommand || launcher.wrapperCommand === withoutWrapper(general)) delete launcher.wrapperCommand;
+  // Without commands, this would hide those in the settings of the launcher.
+  if (!['preLaunchCommand', 'wrapperCommand', 'postExitCommand'].some(key => launcher[key])) delete launcher.enableCommands;
+  return '';
+}
+
 function run([path, sharedPath, backupPath, newPath, wrapper, mode]) {
-  const instance = read(path);
-  if (!instance || !instance.minecraftVersion || !instance.lwjglVersion) return 'not-mcsr';
+  let instance = null;
+  try { instance = read(path); } catch (error) { }
+  const kind = getKind(instance);
+  if (!sharedPath) return kind;
   const before = JSON.stringify(instance);
   const shared = read(sharedPath);
+  const problem = kind === 'mcsr' ? changeMcsr(instance, shared, backupPath, wrapper, mode) : changeAtLauncher(instance, shared, backupPath, wrapper, mode);
+  if (problem) return problem;
+  if (JSON.stringify(instance) === before) return 'unchanged';
+  // Not atomically: that would lose the permissions of the prepared file.
+  const written = $(JSON.stringify(instance, null, kind === 'mcsr' ? 4 : 2)).writeToFileAtomicallyEncodingError(newPath, false, $.NSUTF8StringEncoding, null);
+  return written ? 'changed' : 'not-written';
+}
+
+function changeMcsr(instance, shared, backupPath, wrapper, mode) {
   const options = instance.options = instance.options || {};
   const own = options.useLauncherWorkarounds === false;
+  shared = shared || {};
 
-  const current = (own ? options : shared || {}).wrapperCommand || '';
+  const current = (own ? options : shared).wrapperCommand || '';
   if (current.includes('GAME_SCRIPT') && (mode === 'on' || current.includes('/toolscreen-wrapper'))) return 'shell-command';
 
   if (mode === 'on') {
     if (!own) {
       for (const key of SHARED) {
         delete options[key];
-        if (shared && key in shared) options[key] = shared[key];
+        if (key in shared) options[key] = shared[key];
       }
       options.useLauncherWorkarounds = false;
     }
@@ -256,7 +352,7 @@ function run([path, sharedPath, backupPath, newPath, wrapper, mode]) {
     if (options.wrapperCommand) options.wrapperCommand = withoutWrapper(options.wrapperCommand);
     const backup = read(backupPath);
     const backupOptions = backup ? backup.options || {} : null;
-    if (own && shared && backupOptions && backupOptions.useLauncherWorkarounds !== false &&
+    if (own && backupOptions && backupOptions.useLauncherWorkarounds !== false &&
         SHARED.every(key => sameValue(options[key], shared[key]))) {
       for (const key of SHARED) {
         delete options[key];
@@ -266,23 +362,17 @@ function run([path, sharedPath, backupPath, newPath, wrapper, mode]) {
     }
   }
 
-  if (JSON.stringify(instance) === before) return 'unchanged';
-  // Not atomically: that would lose the permissions of the prepared file.
-  const written = $(JSON.stringify(instance, null, 4)).writeToFileAtomicallyEncodingError(newPath, false, $.NSUTF8StringEncoding, null);
-  return written ? 'changed' : 'not-written';
+  return '';
 }
 JXA
 }
 
-change_mcsr() {   # <instance> <on|off>
-  local config="$1/instance.json" port result
-  # The launcher holds this port while it runs.
-  port="$(cat "$1/../../_app.port" 2>/dev/null || true)"
-  if [[ "$port" =~ ^[0-9]+$ ]] && nc -z -w 1 127.0.0.1 "$port" >/dev/null 2>&1; then
-    fail "Quit MCSR Launcher first. It would overwrite the change."
-  fi
+change_json() {   # <instance> <on|off> <mcsr|atlauncher>
+  local config="$1/instance.json" shared="$1/../../options.json" result
+  if [[ "$3" == atlauncher ]]; then shared="$1/../../configs/ATLauncher.json"; fi
+  clear_new_file "$config"
   cp -p "$config" "$config.new" || fail "Could not write $config.new."
-  if ! result="$(mcsr_script | osascript -l JavaScript - "$config" "$1/../../options.json" "$config$backup_suffix" "$config.new" "$wrapper" "$2")"; then
+  if ! result="$(json_script | osascript -l JavaScript - "$config" "$shared" "$config$backup_suffix" "$config.new" "$wrapper" "$2")"; then
     rm -f "$config.new"
     fail "Could not change $config."
   fi
@@ -293,10 +383,9 @@ change_mcsr() {   # <instance> <on|off>
   rm -f "$config.new"
   case "$result" in
     unchanged) ;;
-    not-mcsr) fail "$1 is not an instance of MCSR Launcher." ;;
     shell-command)
-      if [[ "$2" == off ]]; then fail "The wrapper command of $1 uses GAME_SCRIPT. Remove $wrapper from it yourself."; fi
-      fail "The wrapper command of $1 uses GAME_SCRIPT. Add this to its Java arguments instead: -agentpath:$target/Toolscreen.dylib"
+      if [[ "$2" == off ]]; then fail "The wrapper command of $1 is a script. Remove $wrapper from it yourself."; fi
+      fail "The wrapper command of $1 is a script. Add this to its Java arguments instead: -agentpath:$target/Toolscreen.dylib"
       ;;
     *) fail "Could not write $config.new." ;;
   esac
@@ -311,26 +400,52 @@ remember_instance() {   # <instance> <on|off>
   if [[ -n "$list" ]]; then printf '%s\n' "$list" >"$registry"; else rm -f "$registry"; fi
 }
 
+# The folder of the instance that a folder belongs to: Toolscreen.app can also be in its game folder.
+instance_root() {   # <folder>
+  local folder parent
+  folder="$(cd "$1" 2>/dev/null && pwd -P)" || fail "No such folder: $1"
+  if [[ ! -f "$folder/instance.cfg" && ! -f "$folder/instance.json" ]]; then
+    parent="${folder%/*}"
+    # An instance of Modrinth App can have that name too.
+    if [[ "${parent##*/}" != profiles || -f "$parent/instance.cfg" || -f "$parent/instance.json" ]]; then
+      case "${folder##*/}" in [Mm]inecraft | .[Mm]inecraft) folder="$parent" ;; esac
+    fi
+  fi
+  printf '%s' "$folder"
+}
+
+# cfg, mcsr, atlauncher, modrinth, or nothing when it is none of them
+instance_kind() {   # <instance>
+  local kind="" parent="${1%/*}"
+  if [[ -f "$1/instance.cfg" ]]; then
+    kind=cfg
+  elif [[ -f "$1/instance.json" ]]; then
+    kind="$(json_script | osascript -l JavaScript - "$1/instance.json" "")" || fail "Could not read $1/instance.json."
+    if [[ "$kind" == other ]]; then kind=""; fi
+  elif [[ "${parent##*/}" == profiles && -x "$helper" ]]; then
+    kind="$("$helper" --modrinth find "$1")" || exit 1
+  fi
+  printf '%s' "$kind"
+}
+
 change_instance() {   # <folder> <on|off>
-  local instance
-  instance="$(cd "$1" 2>/dev/null && pwd -P)" || fail "No such folder: $1"
-  if [[ ! -f "$instance/instance.cfg" && ! -f "$instance/instance.json" ]]; then
-    case "${instance##*/}" in minecraft | .minecraft) instance="$(dirname "$instance")" ;; esac
-  fi
-  if [[ -f "$instance/instance.cfg" ]]; then
-    change_cfg "$instance" "$2"
-  elif [[ -f "$instance/instance.json" ]]; then
-    change_mcsr "$instance" "$2"
-  else
-    fail "$instance is not an instance of Prism Launcher, MultiMC or MCSR Launcher."
-  fi
+  local instance kind
+  instance="$(instance_root "$1")" || exit 1
+  kind="$(instance_kind "$instance")" || exit 1
+  if [[ -z "$kind" ]]; then fail "$instance is not an instance of a launcher that Toolscreen supports."; fi
+  require_closed_launcher "$kind" "$instance"
+  case "$kind" in
+    cfg) change_cfg "$instance" "$2" ;;
+    modrinth) "$helper" --modrinth "$2" "$instance" "$wrapper" || exit 1 ;;
+    *) change_json "$instance" "$2" "$kind" ;;
+  esac
   if [[ -d "$target" ]]; then remember_instance "$instance" "$2"; fi
   printf 'Toolscreen is %s for: %s\n' "$2" "$instance"
 }
 
 is_older() {   # <version> <minimum>
   printf '%s %s\n' "$1" "$2" |
-    awk '{ split($1, a, "."); split($2, b, "."); exit !(a[1] + 0 < b[1] + 0 || (a[1] + 0 == b[1] + 0 && a[2] + 0 < b[2] + 0)) }'
+    awk '{ split($1, a, "."); split($2, b, "."); for (i = 1; i < 3 && a[i] + 0 == b[i] + 0; i++); exit !(a[i] + 0 < b[i] + 0) }'
 }
 
 # In /Users/Shared somebody else could have made the folder.
@@ -338,6 +453,12 @@ target_is_ours() { [[ -d "$target" && -O "$target" && ! -L "$target" ]]; }
 
 require_own_target() {
   if [[ -e "$target" || -L "$target" ]]; then target_is_ours || fail "$target is a link or belongs to another user."; fi
+}
+
+# After an update, the app in the folder of an instance is older than the installed files, which all instances share.
+is_newer_installed() {
+  target_is_ours && [[ -f "$target/VERSION" && -f "$target/Toolscreen.dylib" && -f "$target/liblogger.dylib" && -x "$wrapper" ]] &&
+    is_older "$(cat "$source_dir/files/VERSION")" "$(cat "$target/VERSION")"
 }
 
 # Copies everything next to the installed files, checks it there and then puts it in place by rename. Writing into a library that a
@@ -381,36 +502,16 @@ install_files() {
   rm -rf "$staging"
 }
 
-# One line for the installation and one for each instance, with tabs in between:
-#   installed <version, or nothing> <install folder>
-#   instance <on|off> <launcher> <name> <folder>
-list_for_app() {
-  local instance config launcher name state version=""
-  if target_is_ours; then version="$(cat "$target/VERSION" 2>/dev/null || true)"; else registry=/dev/null; fi
-  printf 'installed\t%s\t%s\n' "$version" "$target"
-  while IFS= read -r instance; do
-    config="$instance/instance.cfg"
-    name=""
-    if [[ -f "$config" ]]; then
-      name="$(cfg_get name <"$config" | sed -E 's/^"(.*)"$/\1/; s/\\(["\\])/\1/g' | tr -d '\t')"
-      case "$instance" in *MultiMC*) launcher=MultiMC ;; *) launcher="Prism Launcher" ;; esac
-    elif [[ -f "$instance/instance.json" ]]; then
-      config="$instance/instance.json"
-      launcher="MCSR Launcher"
-    else
-      continue
-    fi
-    if grep -q '/toolscreen-wrapper' "$config"; then state=on; else state=off; fi
-    printf 'instance\t%s\t%s\t%s\t%s\n' "$state" "$launcher" "${name:-${instance##*/}}" "$instance"
-  done < <({ list_instances; if [[ -f "$registry" ]]; then cat "$registry"; fi; } | awk '!seen[$0]++')
-}
-
 uninstall() {
-  local instance config result failed=0
+  local instance config kind result failed=0
   while IFS= read -r instance; do
     config="$instance/instance.cfg"
     [[ -f "$config" ]] || config="$instance/instance.json"
-    if [[ -f "$config" ]] && grep -q '/toolscreen-wrapper' "$config"; then
+    # An instance of Modrinth App has neither file.
+    if [[ -f "$config" ]] && ! grep -q '/toolscreen-wrapper' "$config"; then continue; fi
+    # The launcher has deleted it.
+    if [[ ! -f "$config" && -x "$helper" ]] && kind="$(instance_kind "$instance")" && [[ -z "$kind" ]]; then continue; fi
+    if [[ -d "$instance" ]]; then
       # A problem with one instance must not keep the others. No "|| true": bash ignores set -e in front of it, and a failed
       # step could then empty the file.
       set +e
@@ -439,7 +540,7 @@ choose_instances() {   # fills chosen
   [[ ${#instances[@]} -gt 0 ]] ||
     fail "Found no instance of Prism Launcher or MultiMC. Name the folder: bash install.sh <instance folder>"
   for index in "${!instances[@]}"; do printf '%3d) %s\n' "$((index + 1))" "$(basename "${instances[$index]}")"; done
-  printf 'For MCSR Launcher, run: bash install.sh <instance folder>\n'
+  printf 'For another launcher, run: bash install.sh <instance folder>\n'
   read -r -p "Numbers of the instances that should use Toolscreen, with spaces between them: " choices || true
   for choice in $(printf '%s' "$choices" | tr -c '0-9A-Za-z' ' '); do
     if ! [[ "$choice" =~ ^[0-9]{1,6}$ ]] || ((10#$choice < 1 || 10#$choice > ${#instances[@]})); then fail "Not in the list: $choice"; fi
@@ -456,8 +557,14 @@ case "${1:-}" in
     [[ $# -gt 0 ]] || fail "Name an instance folder."
     ;;
   --uninstall) action=uninstall ;;
-  --list)
-    list_for_app
+  --kind)   # The launcher and the folder of the instance, with a tab in between. Nothing when there is no instance.
+    instance="$(instance_root "${2:-}")" || exit 1
+    kind="$(instance_kind "$instance")" || exit 1
+    if [[ -n "$kind" ]]; then printf '%s\t%s\n' "$kind" "$instance"; fi
+    exit 0
+    ;;
+  --installed)
+    if target_is_ours; then cat "$target/VERSION" 2>/dev/null || true; fi
     exit 0
     ;;
   --update)
@@ -475,15 +582,24 @@ case "${1:-}" in
     ;;
 esac
 
-require_closed_launchers
 require_own_target
 if [[ "$action" == uninstall ]]; then
+  for kind in cfg atlauncher mcsr; do require_closed_launcher "$kind" ""; done
   uninstall
   exit 0
 fi
 
 chosen=()
 if [[ $# -gt 0 ]]; then chosen=("$@"); else choose_instances; fi
-if [[ "$action" == on ]]; then install_files; fi
+if [[ "$action" == on ]]; then
+  # Before anything changes
+  for folder in "${chosen[@]}"; do
+    instance="$(instance_root "$folder")" || exit 1
+    kind="$(instance_kind "$instance")" || exit 1
+    if [[ -z "$kind" ]]; then fail "$instance is not an instance of a launcher that Toolscreen supports."; fi
+    require_closed_launcher "$kind" "$instance"
+  done
+  if ! is_newer_installed; then install_files; fi
+fi
 for folder in "${chosen[@]}"; do change_instance "$folder" "$action"; done
 if [[ "$action" == on ]]; then printf 'Toolscreen %s is installed. Start the game from the launcher.\n' "$(cat "$target/VERSION")"; fi
