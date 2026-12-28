@@ -227,17 +227,17 @@ bool DrawOpenGlFrame(OpenGlFrame& frame, platform::WindowHandle window) {
         g_isTransitioningMode = true;
         Log("Mode transition detected (no animation): " + lastFrameModeIdCopy + " -> " + desiredModeId);
 
-        int modeWidth = 0, modeHeight = 0;
-        bool modeValid = false;
-        {
-            const ModeConfig* newMode = GetModeFromSnapshotOrFallback(frameCfg, desiredModeId);
-            if (newMode) {
-                modeWidth = newMode->width;
-                modeHeight = newMode->height;
-                modeValid = true;
-            }
+        // The logic thread can publish another size for the mode during this frame, and then asks for it itself. Looking again after
+        // each request makes the newest size the last one that the game gets.
+        int requestedWidth = 0, requestedHeight = 0;
+        for (;;) {
+            const auto newestCfg = GetConfigSnapshot();
+            const ModeConfig* newMode = newestCfg ? GetModeFromSnapshotOrFallback(*newestCfg, desiredModeId) : nullptr;
+            if (!newMode || (newMode->width == requestedWidth && newMode->height == requestedHeight)) { break; }
+            requestedWidth = newMode->width;
+            requestedHeight = newMode->height;
+            platform::RequestGameResize(window, requestedWidth, requestedHeight, "swapbuffers:mode_transition_complete");
         }
-        if (modeValid) { platform::RequestGameResize(window, modeWidth, modeHeight, "swapbuffers:mode_transition_complete"); }
     }
 
     // Note: Video player update is now done in render_thread

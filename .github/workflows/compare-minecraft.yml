@@ -18,7 +18,7 @@ jobs:
       matrix:
         machine: [macos-15, macos-26]
     runs-on: ${{ matrix.machine }}
-    timeout-minutes: 45
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
 
@@ -54,7 +54,7 @@ jobs:
         run: |
           set -o pipefail
           python3 -u scripts/macos/compare_game.py out/package/Toolscreen-*-macos "${{ steps.java.outputs.path }}" \
-            out/build-macos/bin/Release out/game 13 2>&1 | tee out/compare.log
+            out/build-macos/bin/Release out/game 24 2>&1 | tee out/compare.log
 
       - name: Show the output
         if: ${{ !cancelled() }}
