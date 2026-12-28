@@ -146,6 +146,73 @@ jobs:
           retention-days: 7
           path: out/upload/
 
+      # After the upload, so that a problem with the game or the screen of the machine does not hold the package back.
+      - name: Play Minecraft (Intel)
+        id: game_x64
+        if: ${{ !cancelled() && steps.package.outcome == 'success' }}
+        timeout-minutes: 20
+        shell: bash
+        run: |
+          set -o pipefail
+          python3 -u scripts/macos/check_game.py x64 out/package-macos/Toolscreen-*-macos "${{ steps.java_x64.outputs.path }}" \
+            out/build-macos/bin/Release/toolscreen_game_driver out/game/x64 2>&1 | tee out/ci/game-x64.log
+
+      - name: Play Minecraft (Apple Silicon)
+        id: game_arm64
+        if: ${{ !cancelled() && steps.package.outcome == 'success' }}
+        timeout-minutes: 20
+        shell: bash
+        run: |
+          set -o pipefail
+          python3 -u scripts/macos/check_game.py arm64 out/package-macos/Toolscreen-*-macos "${{ steps.java_arm64.outputs.path }}" \
+            out/build-macos/bin/Release/toolscreen_game_driver out/game/arm64 2>&1 | tee out/ci/game-arm64.log
+
+      - name: Upload the pictures
+        if: ${{ !cancelled() && steps.package.outcome == 'success' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: Minecraft-pictures-${{ github.sha }}
+          retention-days: 7
+          path: |
+            out/game/*/*.png
+            out/game/*/*.log
+
+      - name: Small pictures (x64, 1)
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          for picture in $(ls out/game/x64/[0-9]*.png out/game/x64/screen.png 2>/dev/null | head -5); do
+            sips -Z 340 -s format jpeg -s formatOptions 30 "$picture" --out /tmp/small.jpg >/dev/null
+            base64 -i /tmp/small.jpg | tr -d '\n' | fold -w 3900 | awk -v name="$(basename "$picture" .png)" '{ print "::notice title=x64 " name " " NR "::" $0 }'
+          done
+
+      - name: Small pictures (x64, 2)
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          for picture in $(ls out/game/x64/[0-9]*.png out/game/x64/screen.png 2>/dev/null | tail -n +6); do
+            sips -Z 340 -s format jpeg -s formatOptions 30 "$picture" --out /tmp/small.jpg >/dev/null
+            base64 -i /tmp/small.jpg | tr -d '\n' | fold -w 3900 | awk -v name="$(basename "$picture" .png)" '{ print "::notice title=x64 " name " " NR "::" $0 }'
+          done
+
+      - name: Small pictures (arm64, 1)
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          for picture in $(ls out/game/arm64/[0-9]*.png out/game/arm64/screen.png 2>/dev/null | head -5); do
+            sips -Z 340 -s format jpeg -s formatOptions 30 "$picture" --out /tmp/small.jpg >/dev/null
+            base64 -i /tmp/small.jpg | tr -d '\n' | fold -w 3900 | awk -v name="$(basename "$picture" .png)" '{ print "::notice title=arm64 " name " " NR "::" $0 }'
+          done
+
+      - name: Small pictures (arm64, 2)
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          for picture in $(ls out/game/arm64/[0-9]*.png out/game/arm64/screen.png 2>/dev/null | tail -n +6); do
+            sips -Z 340 -s format jpeg -s formatOptions 30 "$picture" --out /tmp/small.jpg >/dev/null
+            base64 -i /tmp/small.jpg | tr -d '\n' | fold -w 3900 | awk -v name="$(basename "$picture" .png)" '{ print "::notice title=arm64 " name " " NR "::" $0 }'
+          done
+
       - name: Show what failed (build)
         if: ${{ !cancelled() && steps.build.outcome == 'failure' }}
         run: python3 scripts/ci_report_failures.py out/ci/build.log
@@ -165,3 +232,11 @@ jobs:
       - name: Show what failed (Java)
         if: ${{ !cancelled() && steps.java.outcome == 'failure' }}
         run: python3 scripts/ci_report_failures.py out/ci/java.log
+
+      - name: Show what failed (Minecraft, Intel)
+        if: ${{ !cancelled() && steps.game_x64.outcome == 'failure' }}
+        run: python3 scripts/ci_report_failures.py out/ci/game-x64.log out/game/x64/toolscreen.log out/game/x64/minecraft.log out/game/x64/console.log
+
+      - name: Show what failed (Minecraft, Apple Silicon)
+        if: ${{ !cancelled() && steps.game_arm64.outcome == 'failure' }}
+        run: python3 scripts/ci_report_failures.py out/ci/game-arm64.log out/game/arm64/toolscreen.log out/game/arm64/minecraft.log out/game/arm64/console.log
