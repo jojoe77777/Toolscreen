@@ -17,6 +17,7 @@ const UiFeatures& GetUiFeatures() {
         .systemWindowSwitch = true,
         .systemQuitShortcut = true,
         .capsLockSuppression = true,
+        .windowOverlays = true,
         .windowCaptureMethods = true,
         .windowForceUpdate = true,
         .windowInteraction = true,

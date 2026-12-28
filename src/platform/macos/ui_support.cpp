@@ -3,10 +3,12 @@
 namespace platform {
 
 const UiFeatures& GetUiFeatures() {
-    static constexpr UiFeatures kFeatures{
-        .superInHotkeys = true,
-    };
-    return kFeatures;
+    static const UiFeatures features = [] {
+        UiFeatures result{ .superInHotkeys = true };
+        if (__builtin_available(macOS 12.3, *)) result.windowOverlays = true; // The first with ScreenCaptureKit
+        return result;
+    }();
+    return features;
 }
 
 std::span<const TextOverride> GetTextOverrides() {

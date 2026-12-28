@@ -1166,6 +1166,7 @@
     "window.status_permission_denied": "macOS does not allow the capture. Allow your launcher under Privacy & Security > Screen Recording, then restart it and the game. If you stopped the capture yourself, hide the window overlays and show them again.",
     "window.status_searching": "Window not found, searching...",
     "window.status_too_large": "The window is too large to capture.",
+    "browser.needs_capture_permission": "Video and WebGL stay empty. Allow your launcher under Privacy & Security > Screen Recording, then restart it and the game.",
     "browser.overlays_add_new_browser_overlay": "Add New Browser Overlay",
     "browser.overlays_allow_system_media_keys": "Allow System Media Keys",
     "browser.overlays_background": "Background",

@@ -233,12 +233,24 @@ void RunSettingsHideUnsupportedOptionsTest(TestRunMode runMode = TestRunMode::Au
     setOptions(false);
     check("all features", [](const Option&) { return true; });
 
-    const platform::UiFeatures noFeatures;
+    const platform::UiFeatures noFeatures{ .windowOverlays = true }; // Keeps the tab, for the options in it
     SetUiFeaturesForTest(&noFeatures);
     check("no features", [](const Option&) { return false; });
     Expect(GetTextOfSettings(window, logPath, tr("label.overlays"), tr("tabs.window_overlays")).find(tr("window.overlays_interaction")) ==
                std::string::npos,
            "Expected an empty section to go away with its options.");
+    const std::string windowTab = tr("tabs.window_overlays");
+    const auto showsWindowTab = [&] {
+        return GetTextOfSettings(window, logPath, tr("label.overlays"), tr("tabs.images")).find(windowTab) != std::string::npos;
+    };
+    const auto findsWindowTab = [&] {
+        return GetTextOfSettings(window, logPath, std::string(), std::string(), windowTab).find(noResults) == std::string::npos;
+    };
+    Expect(showsWindowTab() && findsWindowTab(), "Expected the tab of the window overlays.");
+    const platform::UiFeatures noWindowOverlays;
+    SetUiFeaturesForTest(&noWindowOverlays);
+    Expect(!showsWindowTab() && !findsWindowTab(), "Expected no tab for window overlays on a system without them.");
+    SetUiFeaturesForTest(&noFeatures);
     const auto basicShowsDisplaySettings = [&] {
         g_config.basicModeEnabled = true;
         return GetTextOfSettings(window, logPath, tr("tabs.other"), std::string()).find(tr("label.display_settings")) != std::string::npos;

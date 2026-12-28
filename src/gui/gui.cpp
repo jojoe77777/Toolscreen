@@ -597,7 +597,7 @@ void SetNextSettingsModalCentered(ImGuiCond condition = ImGuiCond_Always) {
                 "duplicate"
             });
         case ConfigNestedTabId::WindowOverlays:
-            return MatchesSearchTerms(query, {
+            return ui.windowOverlays && MatchesSearchTerms(query, {
                 trc("tabs.window_overlays"),
                 trc("window.overlays_rendering"),
                 trc("window.overlays_cropping"),
@@ -1484,6 +1484,7 @@ void SetNextSettingsModalCentered(ImGuiCond condition = ImGuiCond_Always) {
     }
 
     bool ShouldRenderConfigNestedTab(ConfigNestedTabId nestedTab) {
+        if (nestedTab == ConfigNestedTabId::WindowOverlays && !platform::GetUiFeatures().windowOverlays) { return false; }
         if (!IsConfigGuiSearchActive()) {
             return true;
         }

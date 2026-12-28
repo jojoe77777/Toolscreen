@@ -161,6 +161,7 @@ std::atomic<bool> g_hasOverlays{ false };
 std::atomic<bool> g_configPending{ true };
 std::atomic<std::uint64_t> g_tickConfigVersion{ 0 };
 std::atomic<Clock::rep> g_nextTick{ 0 };
+std::atomic<bool> g_permissionKnown{ false };
 
 bool IsRunning() { return g_run.load(std::memory_order_acquire) % 2 != 0; }
 
@@ -466,6 +467,11 @@ WindowStreamSettings GetStreamSettings(const BrowserOverlaySettings& settings) {
 bool UpdateStream(Overlay& overlay, Clock::time_point now) {
     if (overlay.streamDenied || now < overlay.streamRetry) return false;
     if (!overlay.stream) {
+        if (!IsWindowCaptureAvailable()) return false;
+        // Asking for windows without the permission would open macOS's question over the game.
+        if (!CanCaptureOwnWindows()) {
+            if (!g_permissionKnown.load() || !platform::HasWindowCapturePermission()) return false;
+        }
         const NSInteger number = overlay.window.windowNumber;
         if (number <= 0) return false;
         const std::uint64_t streamNumber = ++overlay.streamCount;
@@ -520,7 +526,7 @@ void TakeSnapshot(Overlay& overlay, Clock::time_point now) {
     if (now - overlay.lastSnapshot < std::chrono::milliseconds(1000 / std::max(1, overlay.settings.fps))) return;
     if (!std::exchange(overlay.snapshotNoteLogged, true)) {
         LogBrowser("'" + overlay.settings.name + "' uses page snapshots. Video and WebGL stay empty in them. "
-                   "Toolscreen tries the real picture again later.");
+                   "They need macOS 14.4, or macOS 12.3 and the Screen Recording permission.");
     }
 
     const int width = overlay.settings.width;
@@ -832,6 +838,13 @@ void StartBrowserBackend() {
     std::uint64_t run = g_run.load();
     if (run % 2 != 0 || !g_run.compare_exchange_strong(run, run + 1)) return;
     g_configPending.store(true);
+    // Reads the answer in advance, for the check in UpdateStream
+    if (!CanCaptureOwnWindows()) {
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+            HasWindowCapturePermission();
+            g_permissionKnown.store(true);
+        });
+    }
     ScheduleCheck(run + 1);
 }
 
@@ -841,6 +854,10 @@ void StopBrowserBackend() {
     if (run % 2 == 0 || !g_run.compare_exchange_strong(run, run + 1)) return;
     if (IsMainThread()) DestroyAll();
     else RunOnMainThread([] { if (!IsRunning()) DestroyAll(); });
+}
+
+bool BrowsersNeedCapturePermission() {
+    return IsWindowCaptureAvailable() && !CanCaptureOwnWindows() && !HasWindowCapturePermission();
 }
 
 } // namespace platform

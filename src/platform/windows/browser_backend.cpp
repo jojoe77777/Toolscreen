@@ -1247,6 +1247,8 @@ void StartBrowserBackend() {
     }
 }
 
+bool BrowsersNeedCapturePermission() { return false; }
+
 void StopBrowserBackend() {
     if (g_browserOverlayThread.joinable()) {
         g_stopBrowserOverlayThread.store(true, std::memory_order_release);

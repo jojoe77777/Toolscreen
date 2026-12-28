@@ -494,7 +494,7 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.modes"))) {
                     ImGui::SeparatorText(trc("modes.images"));
                     for (const auto& imgConf : g_config.images) { renderSourceOption(ModeSourceType::Image, imgConf.name); }
                 }
-                if (!g_config.windowOverlays.empty()) {
+                if (platform::GetUiFeatures().windowOverlays && !g_config.windowOverlays.empty()) {
                     ImGui::SeparatorText(trc("modes.window_overlays"));
                     for (const auto& overlayConf : g_config.windowOverlays) {
                         renderSourceOption(ModeSourceType::WindowOverlay, overlayConf.name);

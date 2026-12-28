@@ -14,6 +14,7 @@ struct UiFeatures {
     bool systemWindowSwitch = false; // Allow System Alt+Tab
     bool systemQuitShortcut = false; // Allow System Alt+F4
     bool capsLockSuppression = false;
+    bool windowOverlays = false; // Off: without their tab
     bool windowCaptureMethods = false;
     bool windowForceUpdate = false;
     bool windowInteraction = false;

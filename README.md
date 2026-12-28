@@ -69,7 +69,8 @@ The app copies Toolscreen to `~/.config/toolscreen/macos` and adds a wrapper com
 - **Another launcher:** install Toolscreen for any instance first, then add `-agentpath:/Users/<your name>/.config/toolscreen/macos/Toolscreen.dylib` to the Java arguments. Remove the argument before you uninstall Toolscreen, or the game does not start.
 - **One start without Toolscreen:** set the environment variable `TOOLSCREEN_DISABLE=1` in the instance settings.
 - **The popup does not appear:** look for lines with `[Toolscreen]` in the launcher's log. They say why the game started without it.
-- **Window overlays** need the Screen Recording permission in System Settings under Privacy & Security. macOS asks for it in the name of your launcher.
+- **Window overlays** need macOS 12.3 or newer and the Screen Recording permission in System Settings under Privacy & Security. macOS asks for it in the name of your launcher.
+- **Browser overlays** show video and WebGL without a permission on macOS 14.4 or newer. From macOS 12.3 they need the Screen Recording permission for that. On older systems, video stays empty.
 
 Not supported on macOS:
 

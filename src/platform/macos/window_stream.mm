@@ -5,7 +5,6 @@
 #import <ScreenCaptureKit/ScreenCaptureKit.h>
 
 #include "platform/macos/guard.h"
-#include "platform/macos/window_polling.h"
 #include "platform/macos/window_stream.h"
 
 #include <algorithm>
@@ -52,6 +51,16 @@ void LogCaptureError(const char* what, NSError* error) {
 }
 
 } // namespace
+
+// The class itself has no name on systems without ScreenCaptureKit. Every method except the last two runs on the stream queue.
+@protocol ToolscreenWindowSource <NSObject>
+- (void)start;
+- (void)stop;
+- (void)applySettings:(const WindowStreamSettings&)settings;
+- (void)endWithState:(WindowStreamState)state;
+- (WindowStreamState)currentState;
+- (std::uint64_t)currentWindowSize; // Width in the upper half
+@end
 
 API_AVAILABLE(macos(12.3))
 @interface ToolscreenWindowStream : NSObject <ToolscreenWindowSource, SCStreamOutput, SCStreamDelegate> {
@@ -361,26 +370,25 @@ void CopyStraightAlpha(const WindowStreamFrame& frame, PixelOrder sourceOrder, P
     }
 }
 
-// ScreenCaptureKit needs no permission for them then.
-static bool IsOwnContentShareable() {
+bool IsWindowCaptureAvailable() {
+    if (@available(macOS 12.3, *)) return true;
+    return false;
+}
+
+bool CanCaptureOwnWindows() {
     if (@available(macOS 14.4, *)) return true;
     return false;
 }
 
 struct WindowStream::Impl {
-    id<ToolscreenWindowSource> source = nil;
+    id<ToolscreenWindowSource> source = nil; // Stays nil without ScreenCaptureKit
 };
 
 WindowStream::WindowStream(CGWindowID window, bool ownWindow, const WindowStreamSettings& settings, FrameHandler handler)
     : m_impl(std::make_unique<Impl>()) {
     id<ToolscreenWindowSource> source = nil;
     if (@available(macOS 12.3, *)) {
-        if (!ownWindow || IsOwnContentShareable()) {
-            source = [[ToolscreenWindowStream alloc] initWithWindow:window ownWindow:ownWindow settings:settings handler:std::move(handler)];
-        }
-    }
-    if (!source) {
-        source = [[ToolscreenWindowPolling alloc] initWithWindow:window settings:settings handler:std::move(handler) queue:GetStreamQueue()];
+        source = [[ToolscreenWindowStream alloc] initWithWindow:window ownWindow:ownWindow settings:settings handler:std::move(handler)];
     }
     m_impl->source = source;
     dispatch_async(GetStreamQueue(), ^{
@@ -399,7 +407,9 @@ void WindowStream::SetSettings(const WindowStreamSettings& settings) {
     dispatch_async(GetStreamQueue(), ^{ RunNoThrowObjC("window capture settings", [&] { [source applySettings:copy]; }); });
 }
 
-WindowStreamState WindowStream::GetState() const { return [m_impl->source currentState]; }
+WindowStreamState WindowStream::GetState() const {
+    return m_impl->source ? [m_impl->source currentState] : WindowStreamState::Failed;
+}
 
 void WindowStream::GetWindowSize(int& width, int& height) const {
     const std::uint64_t size = [m_impl->source currentWindowSize];
