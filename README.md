@@ -56,14 +56,17 @@ These files are for Windows. The macOS version has its own zip file, see [Instal
 ## Installing on macOS
 
 1. Get `Toolscreen-<version>-macos.zip`. If the [latest release](https://github.com/jojoe77777/Toolscreen/releases/latest) has none, [build it yourself](#macos)
-2. Unpack it and quit your launcher
-3. Open Terminal, type `bash ` with a space at the end, drag `install.sh` from the unpacked folder into the window and press Return
-4. Choose your instances from the list. MCSRLauncher instances are not in it: name the folder yourself with `bash install.sh <instance folder>`
+2. Unpack it, quit your launcher and double-click `Toolscreen.app`
+3. macOS blocks the app the first time, because Apple has not notarized it. Close the message, open **System Settings > Privacy & Security**, scroll down and click **Open Anyway**
+4. Choose your instances in the list and click **Install**. MCSRLauncher instances are not in it: click **Add Instance Folder…** and choose the folder yourself
 5. Start the game from the launcher and look for the Toolscreen popup in the top-left corner
 
-Apple has not notarized Toolscreen, so macOS puts the downloaded files in quarantine. `install.sh` removes that mark from Toolscreen's own files. It copies them to `~/.config/toolscreen/macos` and adds a wrapper command to each instance you choose. The old instance file stays next to the new one, with the ending `.before-toolscreen`.
+Before each start of the game, Toolscreen looks for a newer version on GitHub and asks whether you want it. You can turn that off in the app.
 
-- **Another launcher:** run `install.sh` for any instance first, then add `-agentpath:/Users/<your name>/.config/toolscreen/macos/Toolscreen.dylib` to the Java arguments. Remove the argument before you uninstall Toolscreen, or the game does not start.
+The app copies Toolscreen to `~/.config/toolscreen/macos` and adds a wrapper command to each instance you choose. The old instance file stays next to the new one, with the ending `.before-toolscreen`. Open the app again to change your choice.
+
+- **Without the app:** the app runs a script, and you can run it yourself in Terminal: `bash Toolscreen.app/Contents/Resources/install.sh`
+- **Another launcher:** install Toolscreen for any instance first, then add `-agentpath:/Users/<your name>/.config/toolscreen/macos/Toolscreen.dylib` to the Java arguments. Remove the argument before you uninstall Toolscreen, or the game does not start.
 - **One start without Toolscreen:** set the environment variable `TOOLSCREEN_DISABLE=1` in the instance settings.
 - **The popup does not appear:** look for lines with `[Toolscreen]` in the launcher's log. They say why the game started without it.
 - **Window overlays** need the Screen Recording permission in System Settings under Privacy & Security. Clicking and typing in an overlay also needs the Accessibility permission. macOS asks for both in the name of your launcher.
@@ -87,7 +90,7 @@ Hover over the `(?)` icons for tooltips explaining each setting.
 
 **Windows:** double-click the Toolscreen installer (`.jar` or `.exe`) and select **Uninstall**.
 
-**macOS:** quit your launcher and run `bash install.sh --uninstall`. To turn Toolscreen off for one instance only, run `bash install.sh --remove <instance folder>`.
+**macOS:** quit your launcher, open `Toolscreen.app` and click **Uninstall…**. To turn Toolscreen off for one instance only, remove its check mark and click **Apply**.
 
 ## Sponsors
 
@@ -148,6 +151,8 @@ Install Xcode 26 or newer and a JDK, run `brew install cmake ninja`, and then:
 - `./build-macos.sh debug` builds for this Mac's processor only
 - `./build-macos.sh --test --package` also runs the tests and writes the zip file to `out/package-macos/`
 
-Set `TOOLSCREEN_CODESIGN_IDENTITY` to sign the package with your own certificate. `scripts/macos/check_package.sh <package folder> <java home>` checks a package and loads it into Java. `scripts/macos/check_game.py` plays Minecraft 1.16.1 with it: it switches modes, opens the settings, creates a world and checks pictures of the window. GitHub runs both for every build and keeps the pictures for 7 days.
+Set `TOOLSCREEN_CODESIGN_IDENTITY` to sign the package with your own certificate. `scripts/macos/check_package.sh <package folder> <java home>` checks a package and loads it into Java. `scripts/macos/check_game.py` plays Minecraft 1.16.1 with it: it switches modes, opens the settings, creates a world and checks pictures of the window. `scripts/macos/check_app.py` presses the buttons of `Toolscreen.app`, updates included. GitHub runs all three for every build and keeps the pictures for 7 days.
+
+The app looks for updates in the latest release on GitHub. It needs a file there with `macos` in its name that ends in `.zip`: the zip file of the package. A release without one leaves the Macs on their version.
 
 The code for each system lives in `src/platform/windows` and `src/platform/macos`. Everything else in `src` is shared and names neither system; `scripts/check_shared_code.py` checks that.

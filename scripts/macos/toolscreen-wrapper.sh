@@ -6,7 +6,7 @@
 say() { printf '[Toolscreen] %s\n' "$1" >&2; }
 
 if [ "$#" -eq 0 ]; then
-  say "Launchers use this file as a wrapper command. Run install.sh to set it up."
+  say "Launchers use this file as a wrapper command. Toolscreen.app sets it up."
   exit 64
 fi
 
@@ -21,7 +21,14 @@ library="$directory/Toolscreen.dylib"
 
 [ "${TOOLSCREEN_DISABLE:-0}" = 1 ] && start_without "TOOLSCREEN_DISABLE is set." "$@"
 [ "${1##*/}" = java ] || start_without "The command after the wrapper is not java." "$@"
-[ -r "$library" ] || start_without "$library is missing. Run install.sh again." "$@"
+[ -r "$library" ] || start_without "$library is missing. Install Toolscreen again." "$@"
+
+# Asks the player when there is a newer version, and then replaces the files that are used below. Without a connection it gives up
+# after a few seconds.
+updater="$directory/Toolscreen.app/Contents/MacOS/Toolscreen"
+if [ -x "$updater" ] && [ "${TOOLSCREEN_NO_UPDATE:-0}" != 1 ] && [ ! -e "$directory/no-update-check" ]; then
+  "$updater" --before-launch </dev/null >&2 || say "The search for updates did not work."
+fi
 
 # "=" would end the path in -agentpath.
 case "$library" in *=*) start_without "The install folder has a = in its name." "$@" ;; esac
@@ -44,7 +51,7 @@ fi
 
 for file in "$library" "$directory/liblogger.dylib"; do
   if /usr/bin/xattr -p com.apple.quarantine "$file" </dev/null >/dev/null 2>&1; then
-    start_without "macOS has ${file##*/} in quarantine. Run install.sh again." "$@"
+    start_without "macOS has ${file##*/} in quarantine. Install Toolscreen again." "$@"
   fi
 done
 

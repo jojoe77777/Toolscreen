@@ -167,6 +167,15 @@ jobs:
           python3 -u scripts/macos/check_game.py arm64 out/package-macos/Toolscreen-*-macos "${{ steps.java_arm64.outputs.path }}" \
             out/build-macos/bin/Release out/game/arm64 2>&1 | tee out/ci/game-arm64.log
 
+      - name: Use Toolscreen.app
+        id: app
+        if: ${{ !cancelled() && steps.package.outcome == 'success' }}
+        timeout-minutes: 15
+        shell: bash
+        run: |
+          set -o pipefail
+          python3 -u scripts/macos/check_app.py out/package-macos/Toolscreen-*-macos out/build-macos/bin/Release out/game/app 2>&1 | tee out/ci/app.log
+
       - name: Upload the pictures
         if: ${{ !cancelled() && steps.package.outcome == 'success' }}
         uses: actions/upload-artifact@v4
@@ -196,6 +205,10 @@ jobs:
       - name: Show what failed (Java)
         if: ${{ !cancelled() && steps.java.outcome == 'failure' }}
         run: python3 scripts/ci_report_failures.py out/ci/java.log
+
+      - name: Show what failed (app)
+        if: ${{ !cancelled() && steps.app.outcome == 'failure' }}
+        run: python3 scripts/ci_report_failures.py out/ci/app.log
 
       - name: Show what failed (Minecraft, Intel)
         if: ${{ !cancelled() && steps.game_x64.outcome == 'failure' }}

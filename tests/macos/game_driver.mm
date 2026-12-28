@@ -1,4 +1,5 @@
-// Sends real key presses and mouse events for scripts/macos/check_game.py, and finds the window of a game.
+// Sends real key presses and mouse events for scripts/macos/check_game.py, and finds the window of a game. For check_app.py it reads
+// the texts of a program and presses its buttons by name.
 // The program that runs it needs the Accessibility permission.
 #import <AppKit/AppKit.h>
 #import <ApplicationServices/ApplicationServices.h>
@@ -6,6 +7,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <string>
 #include <unistd.h>
 #include <vector>
@@ -94,7 +96,9 @@ int PrintWindow(pid_t process) {
     CGRect largest = CGRectZero;
     int number = 0;
     for (NSDictionary* window in windows) {
-        if ([window[(__bridge NSString*)kCGWindowOwnerPID] intValue] != process || [window[(__bridge NSString*)kCGWindowLayer] intValue] != 0) continue;
+        // Normal windows, and dialogs that stay in front
+        const int layer = [window[(__bridge NSString*)kCGWindowLayer] intValue];
+        if ([window[(__bridge NSString*)kCGWindowOwnerPID] intValue] != process || layer < 0 || layer > kCGModalPanelWindowLevel) continue;
         CGRect bounds;
         if (!CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)window[(__bridge NSString*)kCGWindowBounds], &bounds)) continue;
         if (bounds.size.width * bounds.size.height <= largest.size.width * largest.size.height) continue;
@@ -114,6 +118,70 @@ int PrintStatus() {
     return 0;
 }
 
+// --- Other programs through their accessibility information ---
+
+NSString* GetText(AXUIElementRef element, CFStringRef attribute) {
+    CFTypeRef value = nullptr;
+    if (AXUIElementCopyAttributeValue(element, attribute, &value) != kAXErrorSuccess || !value) return @"";
+    const id object = CFBridgingRelease(value);
+    return [object isKindOfClass:NSString.class] ? object : @"";
+}
+
+NSArray* GetElements(AXUIElementRef element, CFStringRef attribute) {
+    CFTypeRef value = nullptr;
+    if (AXUIElementCopyAttributeValue(element, attribute, &value) != kAXErrorSuccess || !value) return @[];
+    const id object = CFBridgingRelease(value);
+    return [object isKindOfClass:NSArray.class] ? object : @[];
+}
+
+// Calls visit for each element, until it returns true.
+bool VisitElements(AXUIElementRef element, int depth, const std::function<bool(AXUIElementRef)>& visit) {
+    if (visit(element)) return true;
+    if (depth == 0) return false;
+    for (id child in GetElements(element, kAXChildrenAttribute)) {
+        if (VisitElements((__bridge AXUIElementRef)child, depth - 1, visit)) return true;
+    }
+    return false;
+}
+
+bool VisitWindows(pid_t process, const std::function<bool(AXUIElementRef)>& visit) {
+    const AXUIElementRef application = AXUIElementCreateApplication(process);
+    bool found = false;
+    for (id window in GetElements(application, kAXWindowsAttribute)) { found = found || VisitElements((__bridge AXUIElementRef)window, 12, visit); }
+    CFRelease(application);
+    return found;
+}
+
+// One line for each text, button and checkbox. "[x]" is a checkbox that is on, and "-" a button that is off.
+int PrintTexts(pid_t process) {
+    VisitWindows(process, [](AXUIElementRef element) {
+        NSString* const role = GetText(element, kAXRoleAttribute);
+        CFTypeRef value = nullptr;
+        AXUIElementCopyAttributeValue(element, kAXValueAttribute, &value);
+        const id state = CFBridgingRelease(value);
+        CFTypeRef enabledValue = nullptr;
+        AXUIElementCopyAttributeValue(element, kAXEnabledAttribute, &enabledValue);
+        const char* const enabled = [CFBridgingRelease(enabledValue) boolValue] ? "" : " -";
+        if ([role isEqualToString:(__bridge NSString*)kAXStaticTextRole] && [state isKindOfClass:NSString.class]) {
+            std::printf("%s\n", [state UTF8String]);
+        } else if ([role isEqualToString:(__bridge NSString*)kAXButtonRole]) {
+            std::printf("<%s>%s\n", GetText(element, kAXTitleAttribute).UTF8String, enabled);
+        } else if ([role isEqualToString:(__bridge NSString*)kAXCheckBoxRole]) {
+            std::printf("[%s] %s%s\n", [state isKindOfClass:NSNumber.class] && [state intValue] ? "x" : " ", GetText(element, kAXTitleAttribute).UTF8String, enabled);
+        }
+        return false;
+    });
+    return 0;
+}
+
+int PressButton(pid_t process, NSString* title) {
+    return VisitWindows(process, [&](AXUIElementRef element) {
+        if (![GetText(element, kAXTitleAttribute) isEqualToString:title]) return false;
+        const AXError result = AXUIElementPerformAction(element, kAXPressAction);
+        return result == kAXErrorSuccess || result == kAXErrorCannotComplete; // The second when the button opens a dialog
+    }) ? 0 : 1;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -125,7 +193,9 @@ int main(int argc, char** argv) {
         if (command == "key" && argc >= 3) return PressKey(static_cast<CGKeyCode>(number(2)), { argv + 3, argv + argc });
         if (command == "click" && argc == 4) return Click(CGPointMake(number(2), number(3)));
         if (command == "move" && argc == 4) return Move(number(2), number(3));
-        std::fprintf(stderr, "Usage: toolscreen_game_driver status | window <pid> | key <key code> [command|control]... | click <x> <y> | move <x> <y>\n");
+        if (command == "texts" && argc == 3) return PrintTexts(number(2));
+        if (command == "press" && argc == 4) return PressButton(number(2), @(argv[3]));
+        std::fprintf(stderr, "Usage: toolscreen_game_driver status | window <pid> | texts <pid> | press <pid> <title> | key <key code> [command|control]... | click <x> <y> | move <x> <y>\n");
         return 64;
     }
 }

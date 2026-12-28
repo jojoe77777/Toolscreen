@@ -302,7 +302,7 @@ class Game:
         (self.toolscreen / "config.toml").write_text(CONFIG.replace("IMAGE_PATH", str(self.output / "square.png")))
         (self.folder / "options.txt").write_text(OPTIONS)
         command = [
-            self.package / "files/toolscreen-wrapper", self.java_home / "bin/java", f"-agentpath:{self.tests / 'software_opengl.dylib'}",
+            next(self.package.rglob("toolscreen-wrapper")), self.java_home / "bin/java", f"-agentpath:{self.tests / 'software_opengl.dylib'}",
             "-XstartOnFirstThread", "-Xmx2G",
             f"-Djava.library.path={natives}", "-cp", ":".join(map(str, class_path)), "net.minecraft.client.main.Main",
             "--username", "Player", "--version", VERSION, "--gameDir", self.folder, "--assetsDir", self.output.parent / "minecraft/assets",

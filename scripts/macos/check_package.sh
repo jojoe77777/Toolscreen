@@ -9,8 +9,14 @@ fail() {
 }
 
 [[ $# -ge 2 ]] || fail "Usage: check_package.sh <unpacked package folder> <java home>..."
-files="$(cd "$1/files" && pwd -P)"
+app="$(cd "$1/Toolscreen.app" && pwd -P)"
+files="$app/Contents/Resources/files"
 shift
+
+codesign --verify --strict "$app" || fail "The signature of Toolscreen.app is not valid."
+xcrun lipo "$app/Contents/MacOS/Toolscreen" -verify_arch arm64 x86_64 || fail "Toolscreen.app is not universal."
+[[ "$(plutil -extract CFBundleShortVersionString raw "$app/Contents/Info.plist")" == "$(cat "$files/VERSION")" ]] ||
+  fail "Toolscreen.app and its files have different versions."
 
 for name in Toolscreen liblogger; do
   library="$files/$name.dylib"

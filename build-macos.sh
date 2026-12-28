@@ -52,22 +52,37 @@ minimum="$(sed -nE 's/^CMAKE_OSX_DEPLOYMENT_TARGET:[A-Z]+=(.*)$/\1/p' "$build_di
 output=out/package-macos
 name="Toolscreen-$version-macos"
 stage="$output/$name"
+app="$stage/Toolscreen.app"
+files="$app/Contents/Resources/files"
 rm -rf "$output"
-mkdir -p "$stage/files"
-cp "$library" liblogger/dist/macos/liblogger.dylib "$stage/files/"
-cp scripts/macos/toolscreen-wrapper.sh "$stage/files/toolscreen-wrapper"
-cp scripts/macos/install.sh scripts/macos/README.txt LICENSE "$stage/"
-printf '%s\n' "$version" >"$stage/files/VERSION"
-printf '%s\n' "$minimum" >"$stage/files/min-macos"
-chmod 755 "$stage/files/toolscreen-wrapper" "$stage/install.sh"
+mkdir -p "$stage"
+cp -R "$(dirname "$library")/Toolscreen.app" "$app"
+mkdir -p "$files"
+cp "$library" liblogger/dist/macos/liblogger.dylib "$files/"
+cp scripts/macos/toolscreen-wrapper.sh "$files/toolscreen-wrapper"
+cp scripts/macos/install.sh "$app/Contents/Resources/"
+cp scripts/macos/README.txt LICENSE "$stage/"
+printf '%s\n' "$version" >"$files/VERSION"
+printf '%s\n' "$minimum" >"$files/min-macos"
+chmod 755 "$files/toolscreen-wrapper" "$app/Contents/Resources/install.sh"
+
+icons="$output/AppIcon.iconset"
+mkdir "$icons"
+for size in 16 32 128 256 512; do
+  sips -z "$size" "$size" src/platform/macos/app/icon.png --out "$icons/icon_${size}x$size.png" >/dev/null
+  sips -z "$((size * 2))" "$((size * 2))" src/platform/macos/app/icon.png --out "$icons/icon_${size}x$size@2x.png" >/dev/null
+done
+iconutil -c icns "$icons" -o "$app/Contents/Resources/AppIcon.icns"
+rm -r "$icons"
 
 xcrun dsymutil "$library" -o "$output/Toolscreen.dylib.dSYM"
-xcrun strip -x "$stage/files/Toolscreen.dylib"
+xcrun strip -x "$files/Toolscreen.dylib" "$app/Contents/MacOS/Toolscreen"
 # Last: strip breaks a signature, and Apple Silicon refuses unsigned code.
 sign=(codesign --force --sign "${TOOLSCREEN_CODESIGN_IDENTITY:--}")
 if [[ -n "${TOOLSCREEN_CODESIGN_IDENTITY:-}" ]]; then sign+=(--options runtime --timestamp); fi
-"${sign[@]}" "$stage/files/Toolscreen.dylib"
-"${sign[@]}" "$stage/files/liblogger.dylib"
+"${sign[@]}" "$files/Toolscreen.dylib"
+"${sign[@]}" "$files/liblogger.dylib"
+"${sign[@]}" "$app"
 
 # ditto keeps the permissions. Without --norsrc it can add a "._" file for each file with extended attributes.
 (cd "$output" && ditto -c -k --norsrc --keepParent "$name" "$name.zip")

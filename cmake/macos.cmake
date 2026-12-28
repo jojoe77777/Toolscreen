@@ -147,6 +147,16 @@ set_target_properties(${PROJECT_NAME} PROPERTIES
 )
 toolscreen_configure_target_outputs(${PROJECT_NAME})
 
+# The installer. build-macos.sh puts install.sh, the libraries and the icon into it.
+file(GLOB TOOLSCREEN_APP_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/platform/macos/app/*.mm")
+add_executable(toolscreen_app MACOSX_BUNDLE ${TOOLSCREEN_APP_SOURCES})
+target_link_libraries(toolscreen_app PRIVATE toolscreen_macos_options "-framework AppKit" "-framework Foundation")
+set_target_properties(toolscreen_app PROPERTIES
+    OUTPUT_NAME Toolscreen
+    MACOSX_BUNDLE_INFO_PLIST "${CMAKE_CURRENT_SOURCE_DIR}/src/platform/macos/app/Info.plist.in"
+)
+toolscreen_configure_target_outputs(toolscreen_app)
+
 enable_testing()
 include(cmake/unit_tests.cmake)
 

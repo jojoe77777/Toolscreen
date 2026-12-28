@@ -5,7 +5,9 @@
 #   bash install.sh <instance folder>...            install, and turn on for these instances
 #   bash install.sh --remove <instance folder>...   turn off for these instances
 #   bash install.sh --uninstall                     turn off everywhere, and delete the program files
+#   bash install.sh --update                        replace the program files, and leave the instances alone
 #
+# Toolscreen.app runs this script for everything that it does. --list is for the app.
 # It edits instance.cfg or instance.json and keeps the file from before as *.before-toolscreen.
 # Written for bash 3.2, which macOS ships.
 set -euo pipefail
@@ -15,7 +17,7 @@ fail() {
   exit 1
 }
 
-usage() { sed -n '4,7s/^# *//p' "${BASH_SOURCE[0]}"; }
+usage() { sed -n '4,8s/^# *//p' "${BASH_SOURCE[0]}"; }
 
 source_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 target="$HOME/.config/toolscreen/macos"
@@ -356,6 +358,43 @@ install_files() {
   done
 }
 
+# The app that this script is in. The wrapper runs the installed copy before each start of the game, to look for updates.
+install_app() {
+  local app new="$target/.Toolscreen.app.new" old="$target/.Toolscreen.app.old"
+  app="$(cd "$source_dir/../.." && pwd -P)"
+  if [[ "$app" != *.app || "$app" == "$target/Toolscreen.app" ]]; then return 0; fi
+  rm -rf "$new" "$old"
+  ditto "$app" "$new"
+  xattr -dr com.apple.quarantine "$new" 2>/dev/null || true
+  codesign --verify --strict "$new" || fail "Toolscreen.app is damaged. Download Toolscreen again."
+  if [[ -e "$target/Toolscreen.app" ]]; then mv "$target/Toolscreen.app" "$old"; fi
+  mv "$new" "$target/Toolscreen.app"
+  rm -rf "$old"
+}
+
+# One line for the installation and one for each instance, with tabs in between:
+#   installed <version, or nothing> <install folder>
+#   instance <on|off> <launcher> <name> <folder>
+list_for_app() {
+  local instance config launcher name state
+  printf 'installed\t%s\t%s\n' "$(cat "$target/VERSION" 2>/dev/null || true)" "$target"
+  while IFS= read -r instance; do
+    config="$instance/instance.cfg"
+    name=""
+    if [[ -f "$config" ]]; then
+      name="$(cfg_get name <"$config" | sed -E 's/^"(.*)"$/\1/; s/\\(["\\])/\1/g' | tr -d '\t')"
+      case "$instance" in *MultiMC*) launcher=MultiMC ;; *) launcher="Prism Launcher" ;; esac
+    elif [[ -f "$instance/instance.json" ]]; then
+      config="$instance/instance.json"
+      launcher="MCSR Launcher"
+    else
+      continue
+    fi
+    if grep -q '/toolscreen-wrapper' "$config"; then state=on; else state=off; fi
+    printf 'instance\t%s\t%s\t%s\t%s\n' "$state" "$launcher" "${name:-${instance##*/}}" "$instance"
+  done < <({ list_instances; if [[ -f "$registry" ]]; then cat "$registry"; fi; } | awk '!seen[$0]++')
+}
+
 uninstall() {
   local instance config result failed=0
   while IFS= read -r instance; do
@@ -374,7 +413,8 @@ uninstall() {
       fi
     fi
   done < <({ list_instances; if [[ -f "$registry" ]]; then cat "$registry"; fi; } | sort -u)
-  rm -f "$target/Toolscreen.dylib" "$target/liblogger.dylib" "$target/min-macos" "$target/VERSION"
+  rm -f "$target/Toolscreen.dylib" "$target/liblogger.dylib" "$target/min-macos" "$target/VERSION" "$target/no-update-check"
+  rm -rf "$target/Toolscreen.app"
   if [[ "$failed" == 0 ]]; then rm -f "$registry"; fi
   printf 'Toolscreen is removed. Your settings in %s are still there.\n' "$HOME/.config/toolscreen"
   if [[ -f "$wrapper" ]]; then
@@ -406,6 +446,16 @@ case "${1:-}" in
     [[ $# -gt 0 ]] || fail "Name an instance folder."
     ;;
   --uninstall) action=uninstall ;;
+  --list)
+    list_for_app
+    exit 0
+    ;;
+  --update)
+    # The launchers can stay open, because this changes none of their files.
+    install_files
+    install_app
+    exit 0
+    ;;
   -h | --help)
     usage
     exit 0
@@ -424,6 +474,9 @@ fi
 
 chosen=()
 if [[ $# -gt 0 ]]; then chosen=("$@"); else choose_instances; fi
-if [[ "$action" == on ]]; then install_files; fi
+if [[ "$action" == on ]]; then
+  install_files
+  install_app
+fi
 for folder in "${chosen[@]}"; do change_instance "$folder" "$action"; done
 if [[ "$action" == on ]]; then printf 'Toolscreen %s is installed. Start the game from the launcher.\n' "$(cat "$target/VERSION")"; fi
