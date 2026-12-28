@@ -110,6 +110,16 @@ int PrintWindow(pid_t process) {
     return 0;
 }
 
+// The process of each normal window, from front to back
+int PrintOrder() {
+    NSArray* const windows =
+        CFBridgingRelease(CGWindowListCopyWindowInfo(kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements, kCGNullWindowID));
+    for (NSDictionary* window in windows) {
+        if ([window[(__bridge NSString*)kCGWindowLayer] intValue] == 0) std::printf("%d\n", [window[(__bridge NSString*)kCGWindowOwnerPID] intValue]);
+    }
+    return 0;
+}
+
 int PrintStatus() {
     const CGRect display = CGDisplayBounds(CGMainDisplayID());
     std::printf("Display: %.0fx%.0f points. Accessibility: %s. Screen Recording: %s. In front: %s.\n", display.size.width, display.size.height,
@@ -189,6 +199,73 @@ int PressButton(pid_t process, NSString* title) {
     }) ? 0 : 1;
 }
 
+// --- A window for a window overlay, which writes down what it gets ---
+
+void WriteLine(NSString* text) {
+    std::printf("%s\n", text.UTF8String);
+    std::fflush(stdout);
+}
+
+} // namespace
+
+// Red and blue halves. A click turns the left one yellow, "r" makes the window larger and "m" puts it into the Dock.
+@interface ToolscreenPanelView : NSView
+@end
+
+@implementation ToolscreenPanelView {
+    BOOL _clicked;
+}
+- (BOOL)isFlipped { return YES; }
+- (BOOL)acceptsFirstResponder { return YES; }
+- (void)drawRect:(NSRect)area {
+    NSRect left, right;
+    NSDivideRect(self.bounds, &left, &right, self.bounds.size.width / 2, NSMinXEdge);
+    [(_clicked ? [NSColor colorWithSRGBRed:0.95 green:0.8 blue:0.1 alpha:1] : [NSColor colorWithSRGBRed:0.9 green:0.2 blue:0.2 alpha:1]) setFill];
+    NSRectFill(left);
+    [[NSColor colorWithSRGBRed:0.2 green:0.2 blue:0.9 alpha:1] setFill];
+    NSRectFill(right);
+}
+- (void)write:(NSString*)what event:(NSEvent*)event {
+    const NSPoint point = [self convertPoint:event.locationInWindow fromView:nil];
+    WriteLine([NSString stringWithFormat:@"%@ %.0f %.0f", what, point.x, point.y]);
+}
+- (void)mouseDown:(NSEvent*)event {
+    _clicked = YES;
+    self.needsDisplay = YES;
+    [self write:@"down" event:event];
+}
+- (void)mouseUp:(NSEvent*)event { [self write:@"up" event:event]; }
+- (void)rightMouseDown:(NSEvent*)event { [self write:@"right" event:event]; }
+- (void)keyDown:(NSEvent*)event {
+    WriteLine([@"key " stringByAppendingString:event.characters]);
+    if ([event.characters isEqualToString:@"r"]) [self.window setContentSize:NSMakeSize(400, 250)];
+    if ([event.characters isEqualToString:@"m"]) [self.window miniaturize:nil];
+}
+@end
+
+namespace {
+
+int ShowPanel(NSString* title) {
+    [NSApplication sharedApplication];
+    NSApp.activationPolicy = NSApplicationActivationPolicyRegular;
+    NSWindow* const window = [[NSWindow alloc] initWithContentRect:NSMakeRect(30, 60, 300, 200)
+                                                         styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskMiniaturizable
+                                                           backing:NSBackingStoreBuffered
+                                                             defer:NO];
+    window.title = title;
+    window.contentView = [[ToolscreenPanelView alloc] init];
+    [window makeFirstResponder:window.contentView];
+    for (NSNotificationName name in @[ NSApplicationDidBecomeActiveNotification, NSApplicationDidResignActiveNotification ]) {
+        [NSNotificationCenter.defaultCenter addObserverForName:name object:nil queue:nil usingBlock:^(NSNotification* change) {
+            WriteLine([change.name isEqualToString:NSApplicationDidBecomeActiveNotification] ? @"active" : @"inactive");
+        }];
+    }
+    [window orderFrontRegardless];
+    WriteLine([NSString stringWithFormat:@"window %ld", static_cast<long>(window.windowNumber)]);
+    [NSApp run];
+    return 0;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -196,13 +273,15 @@ int main(int argc, char** argv) {
         const std::string command = argc > 1 ? argv[1] : "";
         const auto number = [&](int index) { return std::atoi(argv[index]); };
         if (command == "status") return PrintStatus();
+        if (command == "order") return PrintOrder();
         if (command == "window" && argc == 3) return PrintWindow(number(2));
         if (command == "key" && argc >= 3) return PressKey(static_cast<CGKeyCode>(number(2)), { argv + 3, argv + argc });
         if (command == "click" && argc == 4) return Click(CGPointMake(number(2), number(3)));
         if (command == "move" && argc == 4) return Move(number(2), number(3));
         if (command == "texts" && argc == 3) return PrintTexts(number(2));
+        if (command == "panel" && argc == 3) return ShowPanel(@(argv[2]));
         if (command == "press" && argc == 4) return PressButton(number(2), @(argv[3]));
-        std::fprintf(stderr, "Usage: toolscreen_game_driver status | window <pid> | texts <pid> | press <pid> <title> | key <key code> [command|control]... | click <x> <y> | move <x> <y>\n");
+        std::fprintf(stderr, "Usage: toolscreen_game_driver status | order | window <pid> | texts <pid> | press <pid> <title> | key <key code> [command|control]... | click <x> <y> | move <x> <y> | panel <title>\n");
         return 64;
     }
 }

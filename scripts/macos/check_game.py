@@ -294,12 +294,15 @@ class Game:
     def mode(self):
         return self.read_log(self.toolscreen / "mode.txt").strip()
 
+    def settings(self):
+        return CONFIG.replace("IMAGE_PATH", str(self.output / "square.png"))
+
     def start(self):
         class_path, natives, asset_index = download_game(self.output.parent / "minecraft", self.architecture)
         shutil.rmtree(self.folder, ignore_errors=True)
         self.toolscreen.mkdir(parents=True)  # Toolscreen then keeps its settings here
         write_square(self.output / "square.png")
-        (self.toolscreen / "config.toml").write_text(CONFIG.replace("IMAGE_PATH", str(self.output / "square.png")))
+        (self.toolscreen / "config.toml").write_text(self.settings())
         (self.folder / "options.txt").write_text(OPTIONS)
         command = [
             next(self.package.rglob("toolscreen-wrapper")), self.java_home / "bin/java", f"-agentpath:{self.tests / 'software_opengl.dylib'}",
@@ -396,7 +399,7 @@ class Game:
         changed = difference(before, self.capture())
         self.expect(changed > 0.2, f"{when}: the mouse turns the camera ({changed:.0%} changed)")
 
-    def play(self):
+    def reach_title(self):
         self.need("the game shows its window", 120, self.window)
         self.need("Toolscreen is active", 60, lambda: "Toolscreen is active" in self.toolscreen_log())
         self.need("the title screen shows", 180, lambda: "textures/atlas/blocks.png-atlas" in self.game_log() and not self.capture().is_plain(), 2)
@@ -405,6 +408,9 @@ class Game:
         self.drive("click", left + width // 2, top + 10)  # The title bar, so that the game has the focus
         time.sleep(1)
         print(self.drive("status"), flush=True)
+
+    def play(self):
+        self.reach_title()
         self.expect_square(self.capture("title"), "title")
         self.check_modes("title")
         self.check_settings("title", False)
@@ -466,13 +472,13 @@ class Game:
         return self.failures
 
 
-def main():
+def main(kind=Game, usage=__doc__):
     if len(sys.argv) != 6 or sys.argv[1] not in ("x64", "arm64"):
-        sys.exit(__doc__)
+        sys.exit(usage)
     paths = [Path(argument).resolve() for argument in sys.argv[2:]]
     paths[-1].mkdir(parents=True, exist_ok=True)
     try:
-        failures = Game(sys.argv[1], *paths).run()
+        failures = kind(sys.argv[1], *paths).run()
     except Stop as problem:
         print(f"FAILED: {problem}")
         failures = 1

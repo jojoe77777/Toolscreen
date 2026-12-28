@@ -506,6 +506,32 @@ std::int64_t CountClick(ForwardedMouse& mouse, int button, CGPoint point) {
     return mouse.clickCount;
 }
 
+// Tells a program that it became active or inactive. For the rest of the system, nothing changes.
+void PostActivation(pid_t pid, CGWindowID window, bool active) {
+    NSEvent* event = [NSEvent otherEventWithType:NSEventTypeAppKitDefined
+                                        location:NSZeroPoint
+                                   modifierFlags:0
+                                       timestamp:NSProcessInfo.processInfo.systemUptime
+                                    windowNumber:static_cast<NSInteger>(window)
+                                         context:nil
+                                         subtype:active ? NSEventSubtypeApplicationActivated : NSEventSubtypeApplicationDeactivated
+                                           data1:0
+                                           data2:0];
+    if (event.CGEvent) CGEventPostToPid(pid, event.CGEvent);
+}
+
+// A click outside of its content gives a window the keyboard and presses nothing.
+void PostClickOutside(const ListedWindow& window) {
+    for (const CGEventType type : { kCGEventLeftMouseDown, kCGEventLeftMouseUp }) {
+        const EventPtr posted(CGEventCreateMouseEvent(GetEventSource(), type, CGPointZero, kCGMouseButtonLeft));
+        if (!posted) return;
+        AimAtWindow(posted.get(), window, CGPointMake(-1.0, -1.0));
+        CGEventPostToPid(window.pid, posted.get());
+    }
+}
+
+std::uint64_t g_focusChanges = 0; // Main thread only
+
 // The event that AppKit is handing to the game right now, if it fits.
 NSEvent* GetCurrentKeyEvent(const InputEvent& event) {
     if (event.fromToolscreen) return nil;
@@ -585,8 +611,28 @@ void GetForeignWindowContentOffset(ForeignWindowId, int& x, int& y) {
     y = 0;
 }
 
-// Making the other program active would take the keyboard from the game.
-void NotifyForeignWindowFocus(ForeignWindowId, bool) {}
+// Most windows ignore clicks while their program is inactive. Making it active would take the keyboard from the game, so it only gets
+// told that it is. It stays behind the game.
+void NotifyForeignWindowFocus(ForeignWindowId id, bool focused) {
+    if (!IsMainThread()) {
+        RunOnMainThread([id, focused] { NotifyForeignWindowFocus(id, focused); });
+        return;
+    }
+    const std::uint64_t change = ++g_focusChanges;
+    if (!CanForwardInput()) return;
+    const auto window = FindWindow(id);
+    if (!window || window->pid == getpid()) return;
+    if (focused) {
+        PostActivation(window->pid, window->id, true);
+        PostClickOutside(*window);
+        return;
+    }
+    // The player can have switched to that program, and then it has to stay active. The system needs a moment to know that.
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSApp.active ? 0 : 300 * static_cast<std::int64_t>(NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+        if (change != g_focusChanges || NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier == window->pid) return;
+        PostActivation(window->pid, window->id, false);
+    });
+}
 
 bool ForwardMouseToWindow(ForeignWindowId id, const InputEvent& event, int contentX, int contentY) {
     if (event.type == InputEventType::Scroll) {
