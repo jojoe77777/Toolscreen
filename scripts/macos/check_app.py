@@ -18,6 +18,7 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+RETURN = "36"  # The number of the key
 INSTANCES = {
     "Speedrun": '[General]\nConfigVersion=1.2\nInstanceType=OneSix\nname="Speedrun 1.16.1"\nOverrideCommands=false\n',
     "Practice": "[General]\nConfigVersion=1.2\nInstanceType=OneSix\nname=Practice\nOverrideCommands=true\nWrapperCommand=/usr/bin/time\n",
@@ -306,6 +307,7 @@ class Check:
             subprocess.run(["/bin/kill", process], check=False)
 
     def uninstall(self):
+        self.server.answers.clear()
         # As after an update that stopped half way. The app must not open itself again and again.
         (self.target / "VERSION").write_text("200.0.0\n")
         window = self.start(self.target / "Toolscreen.app/Contents/MacOS/Toolscreen")
@@ -314,10 +316,13 @@ class Check:
         self.need_text(window, "Uninstall Toolscreen?")
         self.capture(window, "uninstall")
         self.press(window, "Uninstall")
-        self.need_text(window, "Toolscreen is removed", 60)
+        self.expect(self.wait_for(lambda: not (self.target / "Toolscreen.app").exists(), 60), "the installed app is gone")
+        # macOS refuses to read or press anything in a program without files, so this uses the keyboard.
+        time.sleep(2)
+        self.expect(window.poll() is None, "the program still runs and shows a message")
         self.capture(window, "removed")
-        self.press(window, "OK")
-        self.expect(self.wait_for(lambda: window.poll() is not None), "the removed app closes")
+        self.drive("key", RETURN)
+        self.expect(self.wait_for(lambda: window.poll() is not None), "Return closes it")
         left = sorted(path.name for path in self.target.iterdir())
         self.expect(left == ["toolscreen-wrapper"], f"only the wrapper is left: {left}")
         self.expect(all(self.config(name) == text for name, text in INSTANCES.items()), "the instances are as before")
