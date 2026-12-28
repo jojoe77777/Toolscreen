@@ -1,0 +1,97 @@
+diff --git a/src/gui/gui_config_io.cpp b/src/gui/gui_config_io.cpp
+index 00c77ef..da69296 100644
+--- a/src/gui/gui_config_io.cpp
++++ b/src/gui/gui_config_io.cpp
+@@ -103,6 +103,9 @@ void PublishGuiConfigSnapshot() {
+     const ActiveProfileSaveState state = GetActiveProfileSaveState();
+     const Config runtimeResolvedConfig = BuildRuntimeResolvedConfig(g_config);
+     SyncSharedConfigFromMergedConfig(state, runtimeResolvedConfig);
++    for (const ModeConfig& mode : runtimeResolvedConfig.modes) {
++        if (mode.id == "Fullscreen") Log("[DIAG] publish: Fullscreen " + std::to_string(mode.width) + "x" + std::to_string(mode.height));
++    }
+     PublishConfigSnapshot(runtimeResolvedConfig);
+ }
+ 
+diff --git a/src/platform/macos/game_window.mm b/src/platform/macos/game_window.mm
+index bd7e74b..1fd9309 100644
+--- a/src/platform/macos/game_window.mm
++++ b/src/platform/macos/game_window.mm
+@@ -60,6 +60,7 @@ void DeliverRequest(const ResizeRequest& request) {
+         return;
+     }
+     const TrackedWindow tracked = GetTrackedWindow();
++    Log("[DIAG] deliver " + DescribeSize(request.width, request.height) + (tracked.window != request.window ? " to another window" : ""));
+     if (tracked.window != request.window) { return; }
+     if (tracked.library == WindowLibrary::Glfw) { TellGlfwGameSize(tracked, request.width, request.height); }
+     if (tracked.library == WindowLibrary::Sdl3) { TellSdlGameSize(tracked, request.width, request.height); }
+@@ -96,6 +97,7 @@ void ApplyInputState() {
+ void AttachOnce(const TrackedWindow& tracked, bool focused) {
+     if (tracked.generation == g_attachedGeneration) { return; }
+     const bool isFirst = g_attachedGeneration == 0;
++    Log("[DIAG] attach");
+     g_attachedGeneration = tracked.generation;
+     if (!isFirst) {
+         Log("[WINDOW] The game draws in another window now.");
+@@ -262,6 +264,7 @@ void FollowTrackedWindow(const TrackedWindow& window, const WindowMetrics& metri
+                    metrics.clientOnScreen, metrics.display,          metrics.hasFrame };
+ 
+     if (sizeChanged) {
++        Log("[DIAG] follow " + DescribeSize(metrics.framebufferWidth, metrics.framebufferHeight));
+         ResizePerf::Trigger("resize");
+         UpdateCachedWindowMetricsFromSize(metrics.framebufferWidth, metrics.framebufferHeight);
+         InvalidateImGuiCache();
+@@ -393,7 +396,9 @@ void GetMainDisplaySize(int& width, int& height) {
+     height = static_cast<int>(CGDisplayPixelsHigh(display));
+ }
+ 
+-bool RequestGameResize(WindowHandle window, int width, int height, const char*) {
++bool RequestGameResize(WindowHandle window, int width, int height, const char* source) {
++    Log("[DIAG] request " + std::to_string(width) + "x" + std::to_string(height) + " from " + (source ? source : "?") +
++        (macos::IsMainThread() ? " (main)" : " (other)") + (macos::IsListedWindow(window) ? "" : " NOT LISTED"));
+     if (width <= 0 || height <= 0 || !macos::IsListedWindow(window)) { return false; }
+     if (!IsResolutionChangeSupported(g_gameVersion)) { return false; }
+ 
+@@ -405,7 +410,7 @@ bool RequestGameResize(WindowHandle window, int width, int height, const char*)
+         RememberRequestedWindowClientResize(width, height);
+         const std::uint64_t nowMs = GetTickMs();
+         const bool isRepeated = s_last.window == window && s_last.width == width && s_last.height == height && nowMs - s_lastMs <= 50;
+-        if (isRepeated) { return true; }
++        if (isRepeated) { Log("[DIAG] repeated"); return true; }
+         s_last = { window, width, height };
+         s_lastMs = nowMs;
+     }
+diff --git a/src/platform/macos/glfw_window_hooks.mm b/src/platform/macos/glfw_window_hooks.mm
+index 8f070cf..81f20bf 100644
+--- a/src/platform/macos/glfw_window_hooks.mm
++++ b/src/platform/macos/glfw_window_hooks.mm
+@@ -38,6 +38,7 @@ void TellFramebufferSize(GLFWwindow* window, int width, int height) {
+     const GlfwGameCallbacks* const game = FindGlfwGameCallbacks(window);
+     if (!game) { return; }
+     SetToldFramebufferSize(window, width, height);
++    Log("[DIAG] told framebuffer " + std::to_string(width) + "x" + std::to_string(height));
+     if (game->framebufferSize) { game->framebufferSize(window, width, height); }
+ }
+ 
+@@ -45,6 +46,7 @@ void TellWindowSize(GLFWwindow* window, int width, int height) {
+     const GlfwGameCallbacks* const game = FindGlfwGameCallbacks(window);
+     if (!game) { return; }
+     SetToldWindowSize(window, width, height);
++    Log("[DIAG] told window " + std::to_string(width) + "x" + std::to_string(height));
+     if (game->windowSize) { game->windowSize(window, width, height); }
+ }
+ 
+diff --git a/src/runtime/logic_thread.cpp b/src/runtime/logic_thread.cpp
+index cb0dfa3..daab366 100644
+--- a/src/runtime/logic_thread.cpp
++++ b/src/runtime/logic_thread.cpp
+@@ -322,6 +322,10 @@ void UpdateCachedScreenMetrics() {
+         const bool shouldSendWmSize = shouldSendStartupWmSize || shouldSendFullscreenModeSize || shouldEnforceModeSize;
+ 
+         const bool sourceSnapshotStillCurrent = PublishConfigSnapshotIfUnchanged(baseSnapshot, resolvedConfig);
++        Log("[DIAG] logic: screen " + std::to_string(newWidth) + "x" + std::to_string(newHeight) + " (before " + std::to_string(prevWidth) + "x" +
++            std::to_string(prevHeight) + "), mode " + currentModeId + " " + std::to_string(beforeModeW) + "x" + std::to_string(beforeModeH) + " -> " +
++            std::to_string(afterModeW) + "x" + std::to_string(afterModeH) + (startupShouldRunNow ? ", startup" : "") + (changed ? ", changed" : "") +
++            (recalcRequested ? ", requested" : "") + (shouldSendWmSize ? ", send" : "") + (sourceSnapshotStillCurrent ? "" : ", LOST THE RACE"));
+         const bool sameModeStillActive = (GetPublishedCurrentModeId() == currentModeId);
+ 
+         if (sourceSnapshotStillCurrent && sameModeStillActive && afterModeW > 0 && afterModeH > 0 && shouldSendWmSize &&

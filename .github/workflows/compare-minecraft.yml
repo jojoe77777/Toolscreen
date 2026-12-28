@@ -1,10 +1,10 @@
-# Temporary: does Minecraft draw the same without Toolscreen? Uses the package of an earlier run.
+# Temporary: why does the game sometimes start with the wrong size? Builds Toolscreen with more log lines.
 name: Compare Minecraft
 
 on:
   push:
     branches: [mac]
-    paths: ['.github/workflows/compare-minecraft.yml', 'scripts/macos/compare_game.py']
+    paths: ['.github/workflows/compare-minecraft.yml', '.github/compare.patch', 'scripts/macos/compare_game.py']
 
 permissions:
   contents: read
@@ -16,9 +16,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        machine: [macos-14, macos-15, macos-26]
+        machine: [macos-15, macos-26]
     runs-on: ${{ matrix.machine }}
-    timeout-minutes: 25
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
 
@@ -36,47 +36,36 @@ jobs:
           github-token: ${{ github.token }}
           path: out/download
 
-      - name: Play
+      - name: Build
         shell: bash
         run: |
           set -eo pipefail
-          mkdir -p out/package out/tests
+          export DEVELOPER_DIR="$(ls -d /Applications/Xcode_26*.app | sort -V | tail -1)/Contents/Developer"
+          echo "$DEVELOPER_DIR"
+          git apply .github/compare.patch
+          (cmake --preset macos-release -DCMAKE_OSX_ARCHITECTURES=arm64
+           cmake --build --preset macos-release --parallel --target Toolscreen toolscreen_game_driver software_opengl) 2>&1 | tee out/build.log
+          mkdir -p out/package
           ditto -x -k out/download/Toolscreen-*-macos-*.zip out/package
-          flags=(-std=c++20 -fobjc-arc -DGL_SILENCE_DEPRECATION -framework AppKit -framework ApplicationServices)
-          clang++ "${flags[@]}" tests/macos/game_driver.mm -o out/tests/toolscreen_game_driver
-          clang++ "${flags[@]}" -dynamiclib tests/macos/software_opengl.mm -o out/tests/software_opengl.dylib
-          python3 -u scripts/macos/compare_game.py out/package/Toolscreen-*-macos "${{ steps.java.outputs.path }}" out/tests out/game/compare 2>&1 | tee out/compare.log
+          cp out/build-macos/bin/Release/Toolscreen.dylib out/package/Toolscreen-*-macos/files/
 
-      - name: Show the pictures without Toolscreen
-        if: ${{ !cancelled() }}
+      - name: Start the game many times
         shell: bash
         run: |
-          variant=plain
-          for picture in out/game/compare/$variant/[0-9]*.png; do
-            for quality in 45 35 25 15; do
-              sips -Z 260 -s format jpeg -s formatOptions $quality "$picture" --out /tmp/small.jpg >/dev/null
-              [[ $(stat -f %z /tmp/small.jpg) -lt 2900 ]] && break
-            done
-            echo "::notice title=arm64 $variant-$(basename "$picture" .png) 1::$(base64 -i /tmp/small.jpg | tr -d '\n')"
-          done
-
-      - name: Show the pictures with Toolscreen
-        if: ${{ !cancelled() }}
-        shell: bash
-        run: |
-          variant=toolscreen
-          for picture in out/game/compare/$variant/[0-9]*.png; do
-            for quality in 45 35 25 15; do
-              sips -Z 260 -s format jpeg -s formatOptions $quality "$picture" --out /tmp/small.jpg >/dev/null
-              [[ $(stat -f %z /tmp/small.jpg) -lt 2900 ]] && break
-            done
-            echo "::notice title=arm64 $variant-$(basename "$picture" .png) 1::$(base64 -i /tmp/small.jpg | tr -d '\n')"
-          done
+          set -o pipefail
+          python3 -u scripts/macos/compare_game.py out/package/Toolscreen-*-macos "${{ steps.java.outputs.path }}" \
+            out/build-macos/bin/Release out/game 13 2>&1 | tee out/compare.log
 
       - name: Show the output
         if: ${{ !cancelled() }}
         shell: bash
         run: |
-          text="$(cat out/compare.log out/game/compare/*/console.log | grep -v LibLogger | cut -c1-300 | tail -c 3500)"
-          text="${text//'%'/%25}"; text="${text//$'\n'/%0A}"
-          echo "::warning title=Output::$text"
+          show() {
+            text="$(cut -c1-300 "$2" | $3 3900)"
+            text="${text//'%'/%25}"; text="${text//$'\n'/%0A}"
+            echo "::warning title=$1::$text"
+          }
+          [[ -f out/compare.log ]] && show Starts out/compare.log 'tail -c' || show Build out/build.log 'tail -c'
+          for file in $(ls out/game/wrong-*.txt 2>/dev/null | head -4) $(ls out/game/right-*.txt 2>/dev/null | head -2); do
+            show "$(basename "$file")" "$file" 'head -c'
+          done
