@@ -19,7 +19,7 @@ def run(variant, arguments, output):
         shown = time.monotonic()
         _, left, top, width, _ = game.need_window()
         game.drive("click", left + width // 2, top + 10)
-        for second in (6, 14, 22, 30, 38):
+        for second in (6, 12, 18, 24, 30, 36):
             time.sleep(max(0, shown + second - time.monotonic()))
             game.capture(f"title-{second}")
         content = c.HEIGHT * game.density / c.GUI_SCALE

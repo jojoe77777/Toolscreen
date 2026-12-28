@@ -7,7 +7,7 @@ A screen mirroring and overlay tool for Minecraft Java Edition speedrunning. Res
 
 > **Windows 10/11** · Fully legal for [speedrun.com](https://www.speedrun.com/mc) and [MCSR Ranked](https://mcsrranked.com/)
 >
-> **macOS 13.4 or newer (experimental)** · Nobody has run the macOS version on a real Mac so far, so expect problems. It is not cleared for speedrun.com or MCSR Ranked. Do not use it in runs.
+> **macOS 13.4 or newer (experimental)** · So far only an automatic test has played with the macOS version, on a virtual Mac without a graphics card, so expect problems. It is not cleared for speedrun.com or MCSR Ranked. Do not use it in runs.
 
 <p align="center">
   <img src="docs/images/screenshot.png" alt="Toolscreen screenshot" width="800">
@@ -148,6 +148,6 @@ Install Xcode 26 or newer and a JDK, run `brew install cmake ninja`, and then:
 - `./build-macos.sh debug` builds for this Mac's processor only
 - `./build-macos.sh --test --package` also runs the tests and writes the zip file to `out/package-macos/`
 
-Set `TOOLSCREEN_CODESIGN_IDENTITY` to sign the package with your own certificate. `scripts/macos/check_package.sh <package folder> <java home>` checks a package and loads it into Java.
+Set `TOOLSCREEN_CODESIGN_IDENTITY` to sign the package with your own certificate. `scripts/macos/check_package.sh <package folder> <java home>` checks a package and loads it into Java. `scripts/macos/check_game.py` plays Minecraft 1.16.1 with it: it switches modes, opens the settings, creates a world and checks pictures of the window. GitHub runs both for every build and keeps the pictures for 7 days.
 
 The code for each system lives in `src/platform/windows` and `src/platform/macos`. Everything else in `src` is shared and names neither system; `scripts/check_shared_code.py` checks that.
