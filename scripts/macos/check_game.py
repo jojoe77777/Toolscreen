@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Starts Minecraft 1.16.1 with a package of build-macos.sh, plays a little with real clicks and keys, and checks the screen.
 
-check_game.py <x64|arm64> <unpacked package folder> <java home> <toolscreen_game_driver> <output folder>
+check_game.py <x64|arm64> <unpacked package folder> <java home> <folder of the test programs> <output folder>
 
-x64 is the game as Mojang ships it. arm64 has the LWJGL of a newer version, as launchers do for Apple Silicon. The files of the
+The game gets the LWJGL of a newer version, as launchers do for Apple Silicon. Its own does not start there. The files of the
 game come from Mojang's servers and need no account. The output folder gets the pictures and the logs. The program that runs
 this needs the Accessibility and Screen Recording permissions, and nobody may use the Mac meanwhile.
 """
@@ -22,7 +22,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 VERSION = "1.16.1"
-ARM64_LWJGL_VERSION = "1.21.1"  # The Minecraft version whose LWJGL has files for Apple Silicon
+LWJGL_VERSION = "1.21.1"  # The Minecraft version whose LWJGL the game gets
 MANIFEST = "https://piston-meta.mojang.com/mc/game/version_manifest_v2.json"
 WIDTH, HEIGHT = 960, 540  # Points, without the title bar
 GUI_SCALE = 2
@@ -136,27 +136,21 @@ def is_lwjgl(library):
 
 def choose_downloads(version, newer_version, architecture):
     """The jars for the class path, and those with libraries to unpack."""
+    kinds = ([], ["natives-macos-arm64" if architecture == "arm64" else "natives-macos"])
     libraries = [library for library in version["libraries"] if is_for_macos(library)]
-    jars, natives = [], []
-    if architecture == "arm64":
-        modules = {library["name"].split(":")[1] for library in libraries if is_lwjgl(library)}
-        libraries = [library for library in libraries if not is_lwjgl(library)]
-        for library in newer_version["libraries"]:
-            _, module, _, *kind = library["name"].split(":") + [None] * (3 - len(library["name"].split(":")))
-            if is_lwjgl(library) and module in modules and kind in ([], ["natives-macos-arm64"]):
-                libraries.append(library)
-    for library in libraries:
-        downloads = library["downloads"]
-        # A library with natives lists its jar a second time.
-        if "artifact" in downloads:
-            jars.append(downloads["artifact"])
-        if "osx" in library.get("natives", {}) and architecture == "x64":
-            natives.append(downloads["classifiers"][library["natives"]["osx"]])
-    return list({jar["path"]: jar for jar in jars}.values()), natives
+    modules = {library["name"].split(":")[1] for library in libraries if is_lwjgl(library)}
+    libraries = [library for library in libraries if not is_lwjgl(library)]
+    for library in newer_version["libraries"]:
+        if is_lwjgl(library) and library["name"].split(":")[1] in modules and library["name"].split(":")[3:] in kinds:
+            libraries.append(library)
+    # A library with natives lists its jar a second time.
+    jars = {library["downloads"]["artifact"]["path"]: library["downloads"]["artifact"] for library in libraries}
+    natives = [library["downloads"]["classifiers"][library["natives"]["osx"]] for library in libraries if "osx" in library.get("natives", {})]
+    return list(jars.values()), natives
 
 
 def is_needed_asset(name):
-    # The LWJGL for Apple Silicon reports an error when the game sets its icon, and 1.16.1 ends because of that.
+    # The newer LWJGL reports an error when the game sets its icon, and 1.16.1 ends because of that.
     if name.startswith(("icons/", "minecraft/icons/")):
         return False
     return not name.startswith(("minecraft/sounds/", "minecraft/lang/", "realms/lang/")) or name.endswith("/en_us.json")
@@ -174,8 +168,7 @@ def download_game(folder, architecture):
         return json.loads(fetch(versions[name]["url"], folder / f"{name}.json", versions[name]["sha1"]).read_text())
 
     version = read_version(VERSION)
-    newer_version = read_version(ARM64_LWJGL_VERSION) if architecture == "arm64" else None
-    jars, natives = choose_downloads(version, newer_version, architecture)
+    jars, natives = choose_downloads(version, read_version(LWJGL_VERSION), architecture)
 
     index = version["assetIndex"]
     index_path = fetch(index["url"], folder / "assets/indexes" / f"{index['id']}.json", index["sha1"])
@@ -191,7 +184,8 @@ def download_game(folder, architecture):
         list(pool.map(lambda job: fetch(*job), jobs))
 
     natives_folder = folder / f"natives-{architecture}"
-    natives_folder.mkdir(exist_ok=True)
+    shutil.rmtree(natives_folder, ignore_errors=True)
+    natives_folder.mkdir()
     for native in natives:
         with zipfile.ZipFile(folder / "libraries" / native["path"]) as archive:
             for name in archive.namelist():
@@ -253,8 +247,8 @@ def difference(first, second, area=(0, 0, 1, 1)):
 # --- The game ---
 
 class Game:
-    def __init__(self, architecture, package, java_home, driver, output):
-        self.architecture, self.package, self.java_home, self.driver, self.output = architecture, package, java_home, driver, output
+    def __init__(self, architecture, package, java_home, tests, output):
+        self.architecture, self.package, self.java_home, self.tests, self.output = architecture, package, java_home, tests, output
         self.folder = output / "game"
         self.toolscreen = self.folder / "toolscreen"
         self.failures = 0
@@ -266,7 +260,7 @@ class Game:
         self.failures += not condition
 
     def drive(self, *arguments):
-        result = subprocess.run([self.driver, *map(str, arguments)], capture_output=True, text=True, timeout=30)
+        result = subprocess.run([self.tests / "toolscreen_game_driver", *map(str, arguments)], capture_output=True, text=True, timeout=30)
         return result.stdout.strip() if result.returncode == 0 else ""
 
     def wait_for(self, what, seconds, condition, pause=0.5):
@@ -307,7 +301,8 @@ class Game:
         (self.toolscreen / "config.toml").write_text(CONFIG.replace("IMAGE_PATH", str(self.output / "square.png")))
         (self.folder / "options.txt").write_text(OPTIONS)
         command = [
-            self.package / "files/toolscreen-wrapper", self.java_home / "bin/java", "-XstartOnFirstThread", "-Xmx2G",
+            self.package / "files/toolscreen-wrapper", self.java_home / "bin/java", f"-agentpath:{self.tests / 'software_opengl.dylib'}",
+            "-XstartOnFirstThread", "-Xmx2G",
             f"-Djava.library.path={natives}", "-cp", ":".join(map(str, class_path)), "net.minecraft.client.main.Main",
             "--username", "Player", "--version", VERSION, "--gameDir", self.folder, "--assetsDir", self.output.parent / "minecraft/assets",
             "--assetIndex", asset_index, "--uuid", "0" * 32, "--accessToken", "0", "--userType", "legacy", "--versionType", "release",
@@ -401,7 +396,7 @@ class Game:
         self.expect(changed > 0.2, f"{when}: the mouse turns the camera ({changed:.0%} changed)")
 
     def play(self):
-        self.need("the game shows its window", 180, self.window)
+        self.need("the game shows its window", 120, self.window)
         self.need("Toolscreen is active", 60, lambda: "Toolscreen is active" in self.toolscreen_log())
         self.need("the title screen shows", 180, lambda: "textures/atlas/blocks.png-atlas" in self.game_log() and not self.capture().is_plain(), 2)
         time.sleep(5)  # It fades in

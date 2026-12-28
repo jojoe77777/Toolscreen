@@ -155,7 +155,7 @@ jobs:
         run: |
           set -o pipefail
           python3 -u scripts/macos/check_game.py x64 out/package-macos/Toolscreen-*-macos "${{ steps.java_x64.outputs.path }}" \
-            out/build-macos/bin/Release/toolscreen_game_driver out/game/x64 2>&1 | tee out/ci/game-x64.log
+            out/build-macos/bin/Release out/game/x64 2>&1 | tee out/ci/game-x64.log
 
       - name: Play Minecraft (Apple Silicon)
         id: game_arm64
@@ -165,7 +165,7 @@ jobs:
         run: |
           set -o pipefail
           python3 -u scripts/macos/check_game.py arm64 out/package-macos/Toolscreen-*-macos "${{ steps.java_arm64.outputs.path }}" \
-            out/build-macos/bin/Release/toolscreen_game_driver out/game/arm64 2>&1 | tee out/ci/game-arm64.log
+            out/build-macos/bin/Release out/game/arm64 2>&1 | tee out/ci/game-arm64.log
 
       - name: Upload the pictures
         if: ${{ !cancelled() && steps.package.outcome == 'success' }}
