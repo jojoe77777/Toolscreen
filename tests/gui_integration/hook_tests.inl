@@ -381,6 +381,7 @@ static RECT s_viewportTestResult{};
 void RunHookViewportBeforeFirstFrameTest(TestRunMode runMode = TestRunMode::Automated) {
 #ifdef _M_X64
     DummyWindow window(kWindowWidth, kWindowHeight, runMode == TestRunMode::Visual);
+    if (!window.hasModernGL()) { std::cout << "SKIP (no GL 3.3+)" << std::endl; return; }
     ResetGlobalTestState(PrepareCaseDirectory("hook_viewport_before_first_frame"));
     RECT client{};
     GetClientRect(window.hwnd(), &client);
