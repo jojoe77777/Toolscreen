@@ -10,7 +10,6 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.modes"))) {
         ImGui::TextWrapped("%s", trc("modes.warning.resolution_change", g_gameVersion.valid ? g_gameVersion.major : 0,
                                        g_gameVersion.valid ? g_gameVersion.minor : 0,
                                        g_gameVersion.valid ? g_gameVersion.patch : 0));
-        ImGui::TextWrapped("%s", trc("modes.features_remain_functional"));
         ImGui::PopStyleColor();
         ImGui::Separator();
     }
