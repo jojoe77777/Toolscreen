@@ -49,6 +49,9 @@ public class Window {
 }
 JAVA
 
+printf '#include <stdlib.h>\n__attribute__((constructor)) static void crash(void) { *(volatile int*)8 = 1; }\n' >"$work/crash.c"
+env -u SDKROOT xcrun clang -dynamiclib -arch arm64 -arch x86_64 -o "$work/crash.dylib" "$work/crash.c"
+
 # liblogger collects from the start and holds everything back until there is a window.
 check_liblogger() {
   local first
@@ -101,11 +104,42 @@ for java_home in "$@"; do
   run_java "$java" "-agentpath:$files/Toolscreen.dylib" "-agentpath:$work/copy/Toolscreen.dylib"
   grep -q 'stays inactive' "$work"/game/toolscreen/logs/*.log || fail "A second copy did not notice the first."
 
+  # The game has to start in each case.
   for name in Toolscreen liblogger; do
-    mv "$work/copy/$name.dylib" "$work/$name.dylib"
+    library="$work/copy/$name.dylib"
+    refuse() {   # <reason>, after a change to the file
+      run_java "$work/copy/toolscreen-wrapper" "$java"
+      grep -q "$1.*starts without Toolscreen" "$work/output.txt" || { cat "$work/output.txt"; fail "$name.dylib: the wrapper did not say: $1"; }
+      cp "$files/$name.dylib" "$library"
+    }
+    rm "$library"
+    refuse "$name.dylib is missing"
+    dd if="$files/$name.dylib" of="$library" bs=1000 count=100 2>/dev/null
+    refuse "$name.dylib is damaged"
+    printf 'XXXXXXXX' | dd of="$library" bs=1 seek=60000 conv=notrunc 2>/dev/null
+    refuse "$name.dylib is damaged"
+    : >"$library"
+    refuse "This Java cannot load Toolscreen"
+    cp /bin/ls "$library" # No library
+    refuse "This Java cannot load Toolscreen"
+    cp "$work/crash.dylib" "$library"
+    refuse "This Java cannot load Toolscreen"
+    if compgen -G "$work/game/hs_err*" >/dev/null; then fail "The check left a crash report in the folder of the game."; fi
+    case "$(file -bL "$java")" in *arm64*) other=x86_64 ;; *) other=arm64 ;; esac
+    xcrun lipo "$files/$name.dylib" -thin "$other" -output "$library"
+    refuse "This Java cannot load Toolscreen"
+
+    codesign --force --sign - --identifier custom.build "$library" 2>/dev/null # A build of your own
     run_java "$work/copy/toolscreen-wrapper" "$java"
-    grep -q "$name.dylib is missing.*starts without Toolscreen" "$work/output.txt" || fail "The wrapper did not report the missing $name.dylib."
-    mv "$work/$name.dylib" "$work/copy/$name.dylib"
+    grep -q 'Loading Toolscreen' "$work/output.txt" || fail "The wrapper refused a $name.dylib with another signature."
+    codesign --remove-signature "$library"
+    if [[ "$other" == arm64 ]]; then # macOS loads code without a signature only for Intel.
+      run_java "$work/copy/toolscreen-wrapper" "$java"
+      grep -q 'Loading Toolscreen' "$work/output.txt" || fail "The wrapper refused a $name.dylib without a signature."
+    else
+      refuse "This Java cannot load Toolscreen"
+    fi
+    cp "$files/$name.dylib" "$library"
   done
 done
 printf 'The package works.\n'

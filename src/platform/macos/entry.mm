@@ -141,6 +141,7 @@ void StartToolscreen() {
 
 // The JVM calls this on the thread that creates it, before any Java code runs. AppKit does not run yet: no windows, no NSApp.
 extern "C" __attribute__((visibility("default"))) int Agent_OnLoad(void*, char*, void*) {
+    if (getenv("TOOLSCREEN_CHECK_ONLY")) return 0; // The wrapper only wants to know whether Java can load this file.
     @autoreleasepool {
         const bool wasActive = g_active;
         RunNoThrowObjC("Agent_OnLoad", [] { StartToolscreen(); });

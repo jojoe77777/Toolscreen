@@ -193,7 +193,8 @@ class Check:
         self.target.parent.mkdir(parents=True)
         (self.target.parent / "config.toml").write_text(SETTINGS)
         java = self.home / "java"  # Writes down how it was called
-        java.write_text(f'#!/bin/sh\nprintf "%s\\n" "$@" >"{self.home}/java-arguments"\n')
+        java.write_text(f'#!/bin/sh\nif [ -n "$TOOLSCREEN_CHECK_ONLY" ]; then echo \'openjdk version "17"\'; exit; fi\n'
+                        f'printf "%s\\n" "$@" >"{self.home}/java-arguments"\n')
         java.chmod(0o755)
         # As after a download
         for library in (self.app / "Contents/Resources/files").glob("*.dylib"):

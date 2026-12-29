@@ -58,6 +58,30 @@ for file in "$library" "$logger"; do
   fi
 done
 
+# Damage that Java would not notice until the game uses that part of the file. Whose signature it is does not matter, and none is
+# fine too, because you can build Toolscreen yourself.
+for file in "$library" "$logger"; do
+  problem=$(/usr/bin/codesign --verify "$file" </dev/null 2>&1) && continue
+  case "$problem" in
+    *"not signed at all"*) ;;
+    *) start_without "$file is damaged. Install Toolscreen again." "$@" ;;
+  esac
+done
+
+# Java ends when it cannot load one of them, and the game with it. So the same Java tries it here without the game.
+# Java 8 writes a report of a crash only into a new file, else into the folder of the game.
+report="${TMPDIR:-/tmp}/toolscreen-check-$$.log"
+rm -f "$report"
+answer=$(TOOLSCREEN_CHECK_ONLY=1 "$1" "-XX:ErrorFile=$report" "-agentpath:$logger" "-agentpath:$library" -version </dev/null 2>&1)
+rm -f "$report"
+case "$answer" in
+  *' version "'*) ;;
+  *)
+    say "$answer"
+    start_without "This Java cannot load Toolscreen. Install Toolscreen again." "$@"
+    ;;
+esac
+
 say "Loading Toolscreen $(cat "$directory/VERSION" 2>/dev/null)"
 java=$1
 shift
