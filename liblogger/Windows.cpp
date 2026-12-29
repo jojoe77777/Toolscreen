@@ -136,7 +136,7 @@ bool ClaimFileForLogging(const std::wstring& path, const FileStamp& stamp) {
 }
 
 #ifndef LIBLOGGER_VERSION_STR
-#define LIBLOGGER_VERSION_STR "1.1.3"
+#define LIBLOGGER_VERSION_STR "1.1.4"
 #endif
 
 // Version number
@@ -2097,12 +2097,34 @@ DWORD WINAPI BackgroundWorkerThreadProc(LPVOID) {
     return 0;
 }
 
+bool g_inactive = false;
+
+// Toolscreen's wrapper only wants to know whether Java can load this file.
+bool IsCheckOnly() {
+    return GetEnvironmentVariableW(L"TOOLSCREEN_CHECK_ONLY", nullptr, 0) != 0;
+}
+
+// For -agentpath. DllMain has done the work. Any other return value ends the game.
+extern "C" JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM*, char*, void*) {
+    if (g_inactive && !IsCheckOnly()) fprintf(stderr, "[LibLogger] Could not start.\n");
+    return JNI_OK;
+}
+
+// What DllMain returns when a step fails. FALSE lets an injector try again, but Java ends when it cannot load an agent.
+BOOL FailedStart() {
+    const wchar_t* const agent = wcsstr(GetCommandLineW(), L"-agentpath:");
+    return agent && wcsstr(agent, L"liblogger");
+}
+
 BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserved) {
+    if (g_inactive) return TRUE;
     if (ul_reason_for_call == DLL_PROCESS_ATTACH) {
         DisableThreadLibraryCalls(hModule);
+        g_inactive = true;
+        if (IsCheckOnly()) return TRUE;
 
         // Initialize MinHook
-        if (MH_Initialize() != MH_OK) return FALSE;
+        if (MH_Initialize() != MH_OK) return FailedStart();
 
         void* kernelBaseLoadLibrary =
             reinterpret_cast<void*>(GetProcAddress(GetModuleHandleW(L"kernelbase.dll"), "LoadLibraryExW"));
@@ -2114,13 +2136,13 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
             MH_CreateHook(&LoadLibraryExW, &DetourLoadLibraryExW, reinterpret_cast<LPVOID*>(&pOriginalLoadLibraryExW)) != MH_OK ||
             MH_CreateHook(&LoadLibraryExA, &DetourLoadLibraryExA, reinterpret_cast<LPVOID*>(&pOriginalLoadLibraryExA)) != MH_OK) {
             MH_Uninitialize();
-            return FALSE;
+            return FailedStart();
         }
 
         // Enable all hooks
         if (MH_EnableHook(MH_ALL_HOOKS) != MH_OK) {
             MH_Uninitialize();
-            return FALSE;
+            return FailedStart();
         }
 
         // On ARM64 the hooks above can follow kernel32's stubs into KernelBase. They cover every load then.
@@ -2139,9 +2161,10 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
             StopDllNotifications();
             MH_DisableHook(MH_ALL_HOOKS);
             MH_Uninitialize();
-            return FALSE;
+            return FailedStart();
         }
         CloseHandle(backgroundThread);
+        g_inactive = false;
 
     } else if (ul_reason_for_call == DLL_PROCESS_DETACH) {
         g_shuttingDown.store(true, std::memory_order_release);
