@@ -62,6 +62,9 @@ Result RunProgram(NSString* path, NSArray<NSString*>* arguments) {
     const OutputFile errors;
     task.executableURL = [NSURL fileURLWithPath:path];
     task.arguments = arguments;
+    NSMutableDictionary<NSString*, NSString*>* const environment = [NSProcessInfo.processInfo.environment mutableCopy];
+    environment[@"TOOLSCREEN_APP"] = @"1"; // For the errors of install.sh
+    task.environment = environment;
     task.standardInput = NSFileHandle.fileHandleWithNullDevice;
     task.standardOutput = output.GetHandle();
     task.standardError = errors.GetHandle();
@@ -75,7 +78,9 @@ Result RunProgram(NSString* path, NSArray<NSString*>* arguments) {
     }
 
     Result result{ .ok = task.terminationStatus == 0, .status = task.terminationStatus, .output = output.Read(), .error = Trim(errors.Read()) };
-    if ([result.error hasPrefix:@"Error: "]) { result.error = [result.error substringFromIndex:7]; } // As install.sh writes it
+    // install.sh writes its own error last. The programs that it runs can have written theirs before.
+    const NSRange own = [[@"\n" stringByAppendingString:result.error] rangeOfString:@"\nError: " options:NSBackwardsSearch];
+    if (own.length > 0) { result.error = [result.error substringFromIndex:own.location + own.length - 1]; }
     if (!result.ok && result.error.length == 0) {
         result.error = [NSString stringWithFormat:@"%@ ended with %d.", path.lastPathComponent, task.terminationStatus];
     }
@@ -92,8 +97,6 @@ Result RunInstallScript(NSArray<NSString*>* arguments) {
 NSString* ReadInstalledVersion() { return Trim(RunInstallScript(@[ @"--installed" ]).output); }
 
 NSString* GetAppVersion() { return [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @""; }
-
-NSString* MakeTitle(NSString* what) { return [NSString stringWithFormat:@"Toolscreen v%@ — %@", GetAppVersion(), what]; }
 
 NSString* ReadAppVersion(NSURL* app) {
     NSDictionary* const info = [NSDictionary dictionaryWithContentsOfURL:[app URLByAppendingPathComponent:@"Contents/Info.plist"] error:nil];

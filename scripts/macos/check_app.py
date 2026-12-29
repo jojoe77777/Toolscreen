@@ -205,28 +205,30 @@ class Check:
 
     def uninstall_from(self, window):
         self.press(window, "Uninstall")
-        self.need_text(window, "Are you sure you want to undo the installation?")
-        self.press(window, "No")
+        self.need_text(window, "Uninstall Toolscreen from this instance?")
+        self.press(window, "Cancel")
+        self.need_text(window, "Installation completed")
         self.press(window, "Uninstall")
-        self.press(window, "Yes")
+        self.need_text(window, "Toolscreen will be removed from ")
+        self.press(window, "Uninstall")
+        self.need_text(window, "Toolscreen is uninstalled")
 
     def close(self, window):
-        self.need_text(window, "Uninstalled!")
-        self.press(window, "OK")
+        self.press(window, "Done")
         self.expect_end(window, 0)
 
     def install(self):
         window = self.open_in(self.home)
-        self.need_text(window, "Setup Required")
-        self.need_text(window, "Double-click the app in that folder to install.")
+        self.need_text(window, "Move this file into your instance folder")
+        self.need_text(window, "Modrinth App:")
         self.capture(window, "setup-required")
-        self.press(window, "OK")
+        self.press(window, "Close")
         self.expect_end(window, 1)
         self.expect(not self.target.exists(), "outside an instance nothing is installed")
 
         window = self.open_in(self.instances / "Speedrun")
-        self.need_text(window, "Installed Successfully!", 60)
-        self.need_text(window, "Instance: Speedrun")
+        self.need_text(window, "Installation completed", 60)
+        self.need_text(window, f"Speedrun now has Toolscreen {self.version}")
         self.capture(window, "installed")
         self.expect(self.installed_version() == self.version, "the files are in place")
         self.expect((self.target / "Toolscreen.app/Contents/MacOS/Toolscreen").is_file(), "with the app for updates")
@@ -235,11 +237,11 @@ class Check:
         self.expect(self.config("Practice") == PRISM["Practice"], "the other instance is as before")
         marked = subprocess.run(["/usr/bin/xattr", "-r", "-p", "com.apple.quarantine", self.target], capture_output=True, text=True).stdout
         self.expect(not marked, "nothing is in quarantine")
-        self.press(window, "OK")
+        self.press(window, "Done")
         self.expect_end(window, 0)
 
         window = self.open_in(self.instances / "Practice/minecraft")
-        self.need_text(window, "Instance: Practice", 60)
+        self.need_text(window, f"Practice now has Toolscreen {self.version}", 60)
         self.expect(f"\nWrapperCommand=/usr/bin/time {self.wrapper}\n" in self.config("Practice"), "its own command stays, also from the game folder")
         self.uninstall_from(window)
         self.close(window)
@@ -248,21 +250,21 @@ class Check:
 
         (self.instances / "Practice").chmod(0o555)
         window = self.start(self.instances / "Practice/minecraft/Toolscreen.app/Contents/MacOS/Toolscreen")
-        self.need_text(window, "Installation Failed", 60)
+        self.need_text(window, "Toolscreen could not be installed", 60)
         self.capture(window, "failed")
-        self.press(window, "OK")
+        self.press(window, "Close")
         self.expect_end(window, 1)
         (self.instances / "Practice").chmod(0o755)
 
         config = self.instances / "Practice/instance.cfg"
         config.chmod(0o444)
         window = self.start(self.instances / "Practice/minecraft/Toolscreen.app/Contents/MacOS/Toolscreen")
-        self.need_text(window, "instance.cfg is locked. Unlock it, and try again.", 60)
-        self.press(window, "OK")
+        self.need_text(window, "Access to instance.cfg was denied.", 60)
+        self.press(window, "Close")
         self.expect_end(window, 1)
         config.chmod(0o644)
         window = self.start(self.instances / "Practice/minecraft/Toolscreen.app/Contents/MacOS/Toolscreen")
-        self.need_text(window, "Installed Successfully!", 60)
+        self.need_text(window, "Installation completed", 60)
         self.uninstall_from(window)
         self.close(window)
 
@@ -271,7 +273,7 @@ class Check:
         other.mkdir(parents=True)
         (other / "instance.cfg").write_text(PRISM["Speedrun"])
         window = self.open_in(other)
-        self.need_text(window, "Note: commands from the launcher settings no longer apply to this instance.", 60)
+        self.need_text(window, "Installation completed", 60)
         self.uninstall_from(window)
         self.close(window)
         self.expect((other / "instance.cfg").read_text() == PRISM["Speedrun"], "Uninstall works without the settings of the launcher")
@@ -281,21 +283,44 @@ class Check:
         config = folder / "instance.json"
         running = subprocess.Popen(["/bin/sh", "-c", "sleep 300; :", program])
         window = self.open_in(folder)
-        self.need_text(window, f"{launcher} Is Running")
+        self.need_text(window, f"Close {launcher} first")
         self.capture(window, f"{name}-running")
         self.press(window, "Install")
         time.sleep(1)
-        self.need_text(window, f"{launcher} Is Running")
+        self.need_text(window, f"Close {launcher} first")
         self.expect(json.loads(config.read_text()) == original, "nothing changes while it runs")
         subprocess.run(["/usr/bin/pkill", "-P", str(running.pid)], check=False)
         running.kill()
         running.wait()
         self.press(window, "Install")
-        self.need_text(window, "Installed Successfully!", 60)
+        self.need_text(window, "Installation completed", 60)
         self.expect(read(json.loads(config.read_text())) == self.wrapper, f"{launcher}: the instance has the wrapper command")
         self.uninstall_from(window)
         self.close(window)
         self.expect(json.loads(config.read_text()) == original, f"{launcher}: Uninstall brings the old settings back")
+
+    def refuse_json(self):
+        config = self.at_launcher / "instance.json"
+        config.write_text(json.dumps({"game_configuration": {}}))
+        window = self.open_in(self.at_launcher)
+        self.need_text(window, "GDLauncher is not supported")
+        self.press(window, "Close")
+        self.expect_end(window, 1)
+        config.write_text(json.dumps(AT_LAUNCHER))
+
+        shared = self.at_launcher.parent.parent / "configs/ATLauncher.json"
+        before = shared.read_text() if shared.exists() else None
+        shared.parent.mkdir(exist_ok=True)
+        shared.write_text("{ damaged")
+        window = self.start(self.at_launcher / "Toolscreen.app/Contents/MacOS/Toolscreen")
+        self.need_text(window, "Something went wrong: Could not change ")
+        self.press(window, "Close")
+        self.expect_end(window, 1)
+        self.expect(json.loads(config.read_text()) == AT_LAUNCHER, "damaged settings of the launcher: the instance stays as it was")
+        if before is None:
+            shared.unlink()
+        else:
+            shared.write_text(before)
 
     def read_modrinth(self):
         database = sqlite3.connect(self.modrinth.parent.parent / "app.db")
@@ -305,7 +330,7 @@ class Check:
 
     def install_modrinth(self):
         window = self.open_in(self.modrinth)
-        self.need_text(window, "Installed Successfully!", 60)
+        self.need_text(window, "Installation completed", 60)
         kind, data = self.read_modrinth()
         # Its binary JSON has the texts as they are.
         self.expect(kind == "blob" and self.wrapper.encode() in data, "Modrinth App: the instance has the wrapper command")
@@ -325,20 +350,19 @@ class Check:
         first = self.wait_for(find)
         time.sleep(4)
         window = self.open_in(self.instances / "Practice")
-        self.need_text(window, "Installed Successfully!", 60)
+        self.need_text(window, "Installation completed", 60)
         self.expect(first and not find(), "Prism Launcher is closed")
         self.expect(self.wrapper in self.config("Practice"), "and did not overwrite the change")
-        self.press(window, "OK")
+        self.press(window, "Done")
         self.expect_end(window, 0)
         second = self.wait_for(find)
         self.expect(second and second[0] != first[0] and second[1].strip().endswith(f"--dir {self.prism_data}"), f"it opens again: {second}")
         time.sleep(4)
         self.expect(self.wrapper in self.config("Practice"), "and keeps the wrapper command")
         window = self.open_in(self.instances / "Practice")
-        self.need_text(window, "Installed Successfully!", 60)
+        self.need_text(window, "Installation completed", 60)
         self.uninstall_from(window)
-        self.need_text(window, "Uninstalled!")
-        self.press(window, "OK")
+        self.press(window, "Done")
         self.expect_end(window, 0)
         last = self.wait_for(find)
         self.expect(last and self.wrapper not in self.config("Practice"), "Uninstall opens it again as well")
@@ -377,7 +401,7 @@ class Check:
         self.server.offer("99.0.0", newer)
         launcher, arguments = self.launch()
         dialog = self.find_dialog(launcher)
-        self.need_text(dialog, "Latest: v99.0.0")
+        self.need_text(dialog, "Toolscreen 99.0.0 is available")
         self.capture(dialog, "update-dialog")
         self.expect(not arguments.exists(), "the game waits for the answer")
         self.press(dialog, "Not now")
@@ -405,7 +429,7 @@ class Check:
 
         self.server.answers.clear()
         window = self.open_in(self.instances / "Practice")
-        self.need_text(window, "Installed Successfully!", 60)
+        self.need_text(window, "Installation completed", 60)
         self.expect(self.installed_version() == "99.0.0" and self.app_version() == "99.0.0", "an older app leaves the newer files alone")
         self.expect(self.wrapper in self.config("Practice"), "and turns the instance on")
         self.uninstall_from(window)
@@ -439,6 +463,7 @@ class Check:
         try:
             self.prepare()
             self.install()
+            self.refuse_json()
             self.install_json(self.at_launcher, AT_LAUNCHER, "ATLauncher", "ATLauncher.jar", lambda config: config["launcher"]["wrapperCommand"], "atlauncher")
             self.install_json(self.mcsr, MCSR, "MCSR Launcher", "MCSRLauncher.jar", lambda config: config["options"]["wrapperCommand"], "mcsr")
             self.install_modrinth()

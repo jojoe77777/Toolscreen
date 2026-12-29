@@ -42,7 +42,7 @@ NSString* HashFile(NSURL* file) {
 
 // One request that somebody waits for. Without a file it keeps the answer in memory.
 @interface ToolscreenDownload : NSObject <NSURLSessionDownloadDelegate>
-@property(copy) void (^progress)(double);
+@property(copy) void (^progress)(int64_t, int64_t);
 @property(strong) NSURL* destination;
 @property(strong) NSString* error;
 - (void)run:(NSURL*)url timeout:(NSTimeInterval)timeout idle:(NSTimeInterval)idle;
@@ -82,7 +82,7 @@ NSString* HashFile(NSURL* file) {
         self.error = @"The file is too large.";
         [task cancel];
     } else if (self.progress && expected > 0) {
-        self.progress(static_cast<double>(written) / static_cast<double>(expected));
+        self.progress(written, expected);
     }
 }
 
@@ -130,7 +130,7 @@ class TemporaryFolder {
     bool m_exists = false;
 };
 
-NSString* Download(NSURL* url, NSURL* destination, NSTimeInterval timeout, NSTimeInterval idle, void (^progress)(double)) {
+NSString* Download(NSURL* url, NSURL* destination, NSTimeInterval timeout, NSTimeInterval idle, void (^progress)(int64_t, int64_t)) {
     if (!url || !IsTrusted(url)) { return @"The address of the download is not one of GitHub's."; }
     ToolscreenDownload* const download = [[ToolscreenDownload alloc] init];
     download.destination = destination;
@@ -187,7 +187,7 @@ UpdateSearch FindUpdate(NSString* currentVersion, NSTimeInterval timeout) {
     return {}; // Nothing newer, or a release for Windows only
 }
 
-NSString* InstallUpdate(const Release& release, void (^progress)(double)) {
+NSString* InstallUpdate(const Release& release, void (^progress)(int64_t, int64_t)) {
     const TemporaryFolder folder;
     if (!folder.Exists()) { return @"There is no room for temporary files."; }
     NSURL* const package = folder.File(@"package.zip");

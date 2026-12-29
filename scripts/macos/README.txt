@@ -6,7 +6,7 @@ Install
 1. Open your instance folder. Prism Launcher: right-click the instance and choose Folder. MultiMC: Instance Folder.
 2. Move Toolscreen.app into that folder and double-click it. macOS blocks it the first time, because Apple has not notarized it.
    Close the message, open System Settings > Privacy & Security, scroll down and click "Open Anyway".
-3. Click OK when it says "Installed Successfully!", and start the game from the launcher.
+3. Click Done when it says "Installation completed", and start the game from the launcher.
 
 To uninstall, double-click Toolscreen.app in the instance folder again and click Uninstall.
 

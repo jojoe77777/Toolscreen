@@ -10,8 +10,6 @@
 namespace installer {
 namespace {
 
-constexpr int kLauncherIsOpen = 75; // From install.sh
-
 struct Instance {
     NSString* kind = @""; // Empty when the folder belongs to none
     NSString* folder = @"";
@@ -22,88 +20,118 @@ struct Instance {
 
 NSString* GetLauncherName(NSString* kind) { return [kind isEqualToString:@"mcsr"] ? @"MCSR Launcher" : @"ATLauncher"; }
 
-// Asks until the launcher is closed. False: the player gave up.
-bool AskToClose(NSString* launcher, NSString* action) {
-    return ShowDialog({ .title = [launcher stringByAppendingString:@" Running"],
-                        .heading = [launcher stringByAppendingString:@" Is Running"],
-                        .mood = Mood::Warning,
-                        .lines = { [launcher stringByAppendingString:@" must be closed before this instance config can be edited."],
-                                   [NSString stringWithFormat:@"Close %@, then click <b>%@</b>.", launcher, action] },
-                        .buttons = @[ action, @"Cancel" ] }) == 0;
+enum class Action { Install, Uninstall };
+
+struct Problem {
+    enum class Kind { None, Cancelled, LauncherStaysOpen, FileIsLocked, NoDatabase, Other };
+    Kind kind = Kind::None;
+    NSString* detail = @""; // The launcher, the file or the reason
+};
+
+Problem GetProblem(const Result& result) {
+    if (result.ok) { return {}; }
+    if (result.status == kFileIsLocked) {
+        // A program that the script runs can have said something before.
+        return { Problem::Kind::FileIsLocked, [result.error componentsSeparatedByString:@"\n"].lastObject };
+    }
+    return { result.status == kNoDatabase ? Problem::Kind::NoDatabase : Problem::Kind::Other, result.error };
 }
 
-// Returns what went wrong, or nil. note gets what the player should know.
-NSString* ChangeInstance(const Instance& instance, NSArray<NSString*>* arguments, NSString* action, NSString** note = nullptr) {
-    if (instance.ClosesItsLauncher()) {
-        if (NSString* const problem = CloseLaunchers()) { return problem; }
+void ShowProblem(const Problem& problem, Action action) {
+    std::vector<Block> blocks;
+    switch (problem.kind) {
+    case Problem::Kind::None:
+    case Problem::Kind::Cancelled: return;
+    case Problem::Kind::LauncherStaysOpen:
+        blocks = { { .text = [Fill(problem.detail) stringByAppendingString:@" did not close. Close the launcher, then try the Toolscreen installation again."] } };
+        break;
+    case Problem::Kind::FileIsLocked:
+        blocks = { { .text = [NSString stringWithFormat:@"Access to %@ was denied. Close the program that is currently using it (or restart your pc), then try again.",
+                                                        Fill(problem.detail.lastPathComponent)] },
+                   { .kind = Block::Kind::Path, .text = problem.detail } };
+        break;
+    case Problem::Kind::NoDatabase:
+        blocks = { { .text = @"Toolscreen could not read this instance from Modrinth App." }, { .kind = Block::Kind::Path, .text = problem.detail } };
+        break;
+    case Problem::Kind::Other: blocks = { { .text = [@"Something went wrong: " stringByAppendingString:problem.detail] } }; break;
     }
+    ShowDialog({ .icon = Icon::Failed,
+                 .heading = action == Action::Install ? @"Toolscreen could not be installed" : @"Toolscreen could not be uninstalled",
+                 .blocks = blocks,
+                 .buttons = { { @"Close" } } });
+}
+
+// Asks until the launcher is closed. False: the player gave up.
+bool AskToClose(NSString* launcher, Action action) {
+    NSString* const name = action == Action::Install ? @"Install" : @"Uninstall";
+    return ShowDialog({ .icon = Icon::Info,
+                        .heading = [NSString stringWithFormat:@"Close %@ first", launcher],
+                        .blocks = { { .text = [NSString stringWithFormat:@"Toolscreen can’t change this instance while %@ is open. Close it, then click %@.",
+                                                                         launcher, name] } },
+                        .buttons = { { @"Cancel", ButtonStyle::Normal }, { name } },
+                        .defaultButton = 1 }) == 1;
+}
+
+Problem ChangeInstance(const Instance& instance, Action action) {
+    if (instance.ClosesItsLauncher()) {
+        if (NSString* const launcher = CloseLaunchers()) { return { Problem::Kind::LauncherStaysOpen, launcher }; }
+    }
+    NSArray<NSString*>* const arguments = action == Action::Install ? @[ instance.folder ] : @[ @"--remove", instance.folder ];
     while (true) {
         const Result result = RunInstallScript(arguments);
-        if (result.ok) {
-            for (NSString* line in [result.output componentsSeparatedByString:@"\n"]) {
-                if (note && [line hasPrefix:@"Note: "]) { *note = line; }
-            }
-            return nil;
-        }
-        if (result.status != kLauncherIsOpen || instance.ClosesItsLauncher()) { return result.error; }
-        if (!AskToClose(GetLauncherName(instance.kind), action)) {
-            return [action isEqualToString:@"Install"] ? @"Installation cancelled by user." : @"Uninstall cancelled by user.";
-        }
+        if (result.status != kLauncherIsOpen) { return GetProblem(result); }
+        // The script names the one that somebody has opened again.
+        if (instance.ClosesItsLauncher()) { return { Problem::Kind::LauncherStaysOpen, @"Prism Launcher or MultiMC" }; }
+        if (!AskToClose(GetLauncherName(instance.kind), action)) { return { Problem::Kind::Cancelled }; }
     }
 }
 
-void ShowInstalled(const Instance& instance, NSString* hint) {
-    NSString* const warning = @"The macOS version is experimental. It is not cleared for speedrun.com or MCSR Ranked, so do not use it in runs.";
-    ToolscreenDialog* const dialog = [[ToolscreenDialog alloc]
-        initWithDialog:{ .title = MakeTitle(@"Installed"),
-                         .heading = @"Installed Successfully!",
-                         .mood = Mood::Success,
-                         .lines = { @"Toolscreen has been configured for this instance.",
-                                    [NSString stringWithFormat:@"Instance: <b>%@</b>", instance.folder.lastPathComponent],
-                                    [@"Path: " stringByAppendingString:instance.folder],
-                                    @"You can now launch Minecraft from your launcher." },
-                         .smallPrint = hint ? [NSString stringWithFormat:@"%@\n\n%@", hint, warning] : warning }];
-    __weak ToolscreenDialog* const weakDialog = dialog;
-    [dialog addHeadingButton:@"Uninstall"
-                      action:^(NSButton* button) {
-                          NSString* const note = instance.ClosesItsLauncher()
-                                                     ? @"If Prism Launcher or MultiMC is open, it is closed now and reopened when you close the installer."
-                                                     : nil;
-                          const NSInteger answer = ShowDialog({ .title = @"Confirm Uninstall",
-                                                                .heading = @"Are you sure you want to undo the installation?",
-                                                                .mood = Mood::Warning,
-                                                                .lines = { @"This will remove the launcher integration." },
-                                                                .smallPrint = note,
-                                                                .buttons = @[ @"Yes", @"No" ],
-                                                                .defaultButton = 1 });
-                          if (answer != 0) { return; }
-                          button.enabled = NO;
-                          if (NSString* const problem = ChangeInstance(instance, @[ @"--remove", instance.folder ], @"Uninstall")) {
-                              button.enabled = YES;
-                              ShowDialog({ .title = @"Error", .heading = @"Failed", .mood = Mood::Failure, .lines = { problem } });
-                              return;
-                          }
-                          button.title = @"Uninstalled";
-                          [weakDialog setHeading:@"Uninstalled!" mood:Mood::Plain];
-                      }];
-    [dialog run];
+// Returns whether the installation is still there.
+bool Uninstall(const Instance& instance) {
+    NSString* const name = Fill(instance.folder.lastPathComponent);
+    if (ShowDialog({ .icon = Icon::Bin,
+                     .heading = @"Uninstall Toolscreen from this instance?",
+                     .blocks = { { .text = [@"Toolscreen will be removed from " stringByAppendingString:name] } },
+                     .buttons = { { @"Cancel", ButtonStyle::Normal }, { @"Uninstall", ButtonStyle::Destructive } } }) != 1) {
+        return true;
+    }
+    const Problem problem = ChangeInstance(instance, Action::Uninstall);
+    if (problem.kind != Problem::Kind::None) {
+        ShowProblem(problem, Action::Uninstall);
+        return true;
+    }
+    ShowDialog({ .icon = Icon::Done,
+                 .heading = @"Toolscreen is uninstalled",
+                 .blocks = { { .text = [name stringByAppendingString:@" no longer has Toolscreen"] } },
+                 .buttons = { { @"Done" } } });
+    return false;
 }
 
-void ShowSetupRequired(bool isJar) {
-    NSString* const file = isJar ? @"JAR file" : @"app";
-    ShowDialog({ .title = MakeTitle(@"Setup Required"),
-                 .heading = @"Setup Required",
-                 .mood = Mood::Warning,
-                 .lines = { @"To install Toolscreen, follow these steps:",
-                            @"1. Open your instance folder:\n"
-                            @"     <b>Prism:</b> Right-click instance → Folder\n"
-                            @"     <b>MultiMC:</b> Right-click instance → Instance Folder\n"
-                            @"     <b>Modrinth App:</b> Click the ⋮ button on the instance → Open folder\n"
-                            @"     <b>ATLauncher:</b> Right-click instance → Open Folder\n"
-                            @"     <b>MCSR Launcher:</b> Open the folder of the instance\n"
-                            @"     <b>Other launchers:</b> Not currently supported",
-                            [NSString stringWithFormat:@"2. Drop this %@ into that folder.", file],
-                            [NSString stringWithFormat:@"3. Double-click the %@ in that folder to install.", file] } });
+void ShowInstalled(const Instance& instance) {
+    NSString* const text =
+        [NSString stringWithFormat:@"%@ now has Toolscreen %@", Fill(instance.folder.lastPathComponent), ReadInstalledVersion()];
+    const Dialog dialog{ .icon = Icon::Done,
+                         .heading = @"Installation completed",
+                         .blocks = { { .text = text }, { .kind = Block::Kind::Path, .text = ShortenPath(instance.folder) } },
+                         .buttons = { { @"Done" } },
+                         .link = @"Uninstall" };
+    while (ShowDialog(dialog) == kLink && Uninstall(instance)) {}
+}
+
+void ShowGdLauncher() {
+    ShowDialog({ .icon = Icon::Info,
+                 .heading = @"GDLauncher is not supported",
+                 .blocks = { { .text = @"Use an instance in Prism Launcher, MultiMC, ATLauncher or Modrinth App." } },
+                 .buttons = { { @"Close" } } });
+}
+
+void ShowWrongFolder() {
+    ShowDialog({ .icon = Icon::Folder,
+                 .heading = @"Move this file into your instance folder",
+                 .blocks = { { .text = @"Right-click the instance in your launcher and choose the entry below. Put this file into the folder that "
+                                       @"opens, then double-click it." },
+                             { .kind = Block::Kind::Launchers } },
+                 .buttons = { { @"Close" } } });
 }
 
 Result FindInstance(NSString* folder, Instance& instance) {
@@ -115,30 +143,33 @@ Result FindInstance(NSString* folder, Instance& instance) {
 
 } // namespace
 
-int InstallInto(NSString* folder, bool isJar) {
+int InstallInto(NSString* folder) {
     Instance instance;
     const Result search = FindInstance(folder, instance);
     if (!search.ok) {
-        ShowError(search.error);
+        ShowProblem(GetProblem(search), Action::Install);
         return 1;
     }
     if (instance.kind.length == 0) {
-        ShowSetupRequired(isJar);
+        ShowWrongFolder();
         return 1;
     }
-    NSString* problem = nil;
-    NSString* note = nil;
+    if ([instance.kind isEqualToString:@"gdlauncher"]) {
+        ShowGdLauncher();
+        return 1;
+    }
+    Problem problem;
     {
         const InstallLock lock;
-        problem = ChangeInstance(instance, @[ instance.folder ], @"Install", &note);
+        problem = ChangeInstance(instance, Action::Install);
     }
-    if (problem) {
-        ShowError(problem);
+    if (problem.kind == Problem::Kind::None) {
+        ShowInstalled(instance);
     } else {
-        ShowInstalled(instance, note);
+        ShowProblem(problem, Action::Install);
     }
     ReopenLaunchers();
-    return problem ? 1 : 0;
+    return problem.kind == Problem::Kind::None ? 0 : 1;
 }
 
 NSString* GetAppFolder() {

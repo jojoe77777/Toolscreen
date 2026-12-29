@@ -19,8 +19,8 @@ struct UpdateSearch {
 // Asks GitHub for the latest release and looks for the macOS package in it. Waits for the answer.
 UpdateSearch FindUpdate(NSString* currentVersion, NSTimeInterval timeout);
 
-// Downloads the package, checks it and replaces the installed files. Waits for all of it. progress gets 0 to 1 on another thread.
+// Downloads the package, checks it and replaces the installed files. Waits for all of it. progress gets the bytes so far and all of them, on another thread.
 // Returns what went wrong, or nil.
-NSString* InstallUpdate(const Release& release, void (^progress)(double));
+NSString* InstallUpdate(const Release& release, void (^progress)(int64_t, int64_t));
 
 } // namespace installer

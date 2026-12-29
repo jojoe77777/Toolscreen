@@ -2,31 +2,48 @@
 
 #import <AppKit/AppKit.h>
 
+#include <cstdint>
 #include <vector>
 
-// Dark windows with the texts of the Windows installer. Main thread.
+// The windows of the installer. They look and read like those of the Windows installer. Main thread.
 namespace installer {
 
-enum class Mood { Success, Warning, Failure, Plain };
+enum class Icon { Done, Failed, Info, Folder, Bin, Download };
+enum class ButtonStyle { Main, Normal, Destructive };
 
-// Lines of body text. The marks <b> and </b> print bold.
-struct Dialog {
+struct Block {
+    enum class Kind { Text, Small, Path, Launchers, Progress };
+    Kind kind = Kind::Text;
+    NSString* text = @"";
+};
+
+struct Button {
     NSString* title = @"";
+    ButtonStyle style = ButtonStyle::Main;
+};
+
+struct Dialog {
+    Icon icon = Icon::Info;
     NSString* heading = @"";
-    Mood mood = Mood::Plain;
-    std::vector<NSString*> lines;
-    NSString* smallPrint = nil;
-    NSArray<NSString*>* buttons = @[ @"OK" ];
-    NSUInteger defaultButton = 0;
+    std::vector<Block> blocks;
+    // From left to right
+    std::vector<Button> buttons;
+    NSInteger defaultButton = 0;
+    NSString* link = nil;
+    NSURL* page = nil; // Of the link. Without one, the link ends the dialog.
     bool floats = false; // Above the launcher, which can keep the focus
 };
 
 constexpr NSInteger kClosed = -1;
+constexpr NSInteger kLink = -2;
 
-// Returns the button, or kClosed.
+// A word that the installer fills in: brighter than the text around it.
+NSString* Fill(NSString* text);
+// On one line: the home folder as "~", and "…" for the folders in the middle that do not fit.
+NSString* ShortenPath(NSString* path);
+
+// Returns the button, kLink or kClosed.
 NSInteger ShowDialog(const Dialog& dialog);
-
-void ShowError(NSString* error);
 
 } // namespace installer
 
@@ -34,9 +51,6 @@ void ShowError(NSString* error);
 @interface ToolscreenDialog : NSObject
 @property(readonly) NSWindow* window;
 - (instancetype)initWithDialog:(const installer::Dialog&)dialog;
-// A small button next to the heading
-- (void)addHeadingButton:(NSString*)title action:(void (^)(NSButton* button))action;
-- (void)addView:(NSView*)view;
-- (void)setHeading:(NSString*)heading mood:(installer::Mood)mood;
+- (void)setDownloaded:(int64_t)bytes of:(int64_t)total;
 - (NSInteger)run;
 @end

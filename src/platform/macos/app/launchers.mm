@@ -111,7 +111,11 @@ NSString* CloseLaunchers() {
         for (const Launcher& launcher : launchers) {
             if (IsRunning(launcher.process)) { kill(launcher.process, SIGKILL); }
         }
-        if (!WaitForEnd(launchers, 5.0)) { return @"Close Prism Launcher and MultiMC, and try again."; }
+        if (!WaitForEnd(launchers, 5.0)) {
+            for (const Launcher& launcher : launchers) {
+                if (IsRunning(launcher.process)) { return [launcher.program.lastPathComponent.lowercaseString isEqualToString:@"multimc"] ? @"MultiMC" : @"Prism Launcher"; }
+            }
+        }
     }
     for (const Launcher& launcher : launchers) {
         const bool isKnown = std::any_of(g_closed.begin(), g_closed.end(), [&](const Launcher& other) {

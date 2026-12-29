@@ -62,7 +62,7 @@ A screen mirroring and overlay tool for Minecraft Java Edition speedrunning. Res
    - **ATLauncher**: right-click instance → "Open Folder"
 3. Move `Toolscreen.app` (or the `.jar`) into the instance folder and double-click it
 4. macOS blocks it the first time, because Apple has not notarized it. Close the message, open **System Settings > Privacy & Security**, scroll down and click **Open Anyway**
-5. When it says "Installed Successfully!", click **OK**. Prism Launcher and MultiMC are closed for the change and open again after that
+5. When it says "Installation completed", click **Done**. Prism Launcher and MultiMC are closed for the change and open again after that
 6. Launch Minecraft and look for the Toolscreen popup in the top-left corner
 
 Before each start of the game, Toolscreen looks for a newer version on GitHub and asks whether you want it. To turn that off, set the environment variable `TOOLSCREEN_NO_UPDATE=1` in the instance settings.
@@ -162,3 +162,7 @@ Set `TOOLSCREEN_CODESIGN_IDENTITY` to sign the package with your own certificate
 The app looks for updates in the latest release on GitHub. It needs the zip file of the package there, with its name unchanged: `Toolscreen-<version>-macos.zip`. A release without one leaves the Macs on their version.
 
 The code for each system lives in `src/platform/windows` and `src/platform/macos`. Everything else in `src` is shared and names neither system; `scripts/check_shared_code.py` checks that.
+
+## Font
+
+The installer windows use [Figtree](https://github.com/erikdkennedy/figtree), Copyright 2022 The Figtree Project Authors, under the [SIL Open Font License 1.1](src/platform/macos/app/fonts/OFL.txt).

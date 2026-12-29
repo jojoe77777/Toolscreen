@@ -5,6 +5,11 @@
 // Everything that changes the installation goes through install.sh, which is inside the app.
 namespace installer {
 
+// How install.sh ends
+constexpr int kLauncherIsOpen = 75;
+constexpr int kFileIsLocked = 76; // The last line of the error is the path of the file.
+constexpr int kNoDatabase = 77;   // Of Modrinth App
+
 struct Result {
     bool ok = false;
     int status = -1;
@@ -33,7 +38,6 @@ Result RunInstallScript(NSArray<NSString*>* arguments);
 NSString* ReadInstalledVersion(); // Empty when Toolscreen is not installed
 
 NSString* GetAppVersion();
-NSString* MakeTitle(NSString* what); // For a window
 NSString* ReadAppVersion(NSURL* app); // From the disk. Empty when there is no such app.
 // Below zero when the first one is older. "1.10" is newer than "1.9".
 int CompareVersions(NSString* first, NSString* second);

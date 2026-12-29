@@ -17,6 +17,12 @@ fail() {
   exit 1
 }
 
+# The app has a text of its own for this one, so it gets only the path.
+fail_file() {   # <file>
+  if [[ -n "${TOOLSCREEN_APP:-}" ]]; then printf '%s\n' "$1" >&2; else printf 'Error: Could not change %s. Is it locked?\n' "$1" >&2; fi
+  exit 76
+}
+
 # The app asks the player then, and runs this script again.
 fail_open() {   # <launcher>
   printf 'Error: Quit %s first. It would overwrite the change.\n' "$1" >&2
@@ -221,13 +227,13 @@ change_cfg() {   # <instance> <on|off>
 
   if [[ "$text" == "$old" ]]; then return 0; fi
   clear_new_file "$config"
-  { cp -p "$config" "$config.new" && printf '%s\n' "$text" >"$config.new"; } || fail "Could not write $config.new."
+  { cp -p "$config" "$config.new" && printf '%s\n' "$text" >"$config.new"; } || fail_file "$config"
   replace_file "$config" "$2"
 }
 
 # A locked file would leave a locked copy behind, which would be in the way next time.
 clear_new_file() {   # <file>
-  if [[ ! -w "$1" ]]; then fail "$1 is locked. Unlock it, and try again."; fi
+  if [[ ! -w "$1" ]]; then fail_file "$1"; fi
   if [[ -e "$1.new" ]]; then
     chflags nouchg "$1.new" 2>/dev/null || true
     rm -f "$1.new"
@@ -236,8 +242,8 @@ clear_new_file() {   # <file>
 
 # Puts <file>.new in place of <file>. Before Toolscreen is turned on, the old file becomes the backup.
 replace_file() {   # <file> <on|off>
-  if [[ "$2" == on ]] && ! grep -q '/toolscreen-wrapper' "$1"; then cp -p "$1" "$1$backup_suffix" || fail "Could not write a backup of $1."; fi
-  mv -f "$1.new" "$1" || fail "Could not write $1."
+  if [[ "$2" == on ]] && ! grep -q '/toolscreen-wrapper' "$1"; then cp -p "$1" "$1$backup_suffix" || fail_file "$1"; fi
+  mv -f "$1.new" "$1" || fail_file "$1"
 }
 
 # ---- instance.json of MCSR Launcher and ATLauncher ----
@@ -261,7 +267,7 @@ const isObject = value => typeof value === 'object' && value !== null && !Array.
 function getKind(instance) {
   if (!isObject(instance)) return 'other';
   if (isObject(instance.lwjglVersion) && instance.minecraftVersion) return 'mcsr';
-  if (isObject(instance.game_configuration)) return 'other'; // GDLauncher, which has no wrapper command
+  if (isObject(instance.game_configuration)) return 'gdlauncher'; // It has no wrapper command.
   return 'launcher' in instance && !isObject(instance.launcher) ? 'other' : 'atlauncher';
 }
 
@@ -371,7 +377,7 @@ change_json() {   # <instance> <on|off> <mcsr|atlauncher>
   local config="$1/instance.json" shared="$1/../../options.json" result
   if [[ "$3" == atlauncher ]]; then shared="$1/../../configs/ATLauncher.json"; fi
   clear_new_file "$config"
-  cp -p "$config" "$config.new" || fail "Could not write $config.new."
+  cp -p "$config" "$config.new" || fail_file "$config"
   if ! result="$(json_script | osascript -l JavaScript - "$config" "$shared" "$config$backup_suffix" "$config.new" "$wrapper" "$2")"; then
     rm -f "$config.new"
     fail "Could not change $config."
@@ -387,7 +393,7 @@ change_json() {   # <instance> <on|off> <mcsr|atlauncher>
       if [[ "$2" == off ]]; then fail "The wrapper command of $1 is a script. Remove $wrapper from it yourself."; fi
       fail "The wrapper command of $1 is a script. Add this to its Java arguments instead: -agentpath:$target/Toolscreen.dylib"
       ;;
-    *) fail "Could not write $config.new." ;;
+    *) fail_file "$config" ;;
   esac
 }
 
@@ -414,7 +420,7 @@ instance_root() {   # <folder>
   printf '%s' "$folder"
 }
 
-# cfg, mcsr, atlauncher, modrinth, or nothing when it is none of them
+# cfg, mcsr, atlauncher, modrinth, gdlauncher (not supported), or nothing when it is none of them
 instance_kind() {   # <instance>
   local kind="" parent="${1%/*}"
   if [[ -f "$1/instance.cfg" ]]; then
@@ -423,7 +429,7 @@ instance_kind() {   # <instance>
     kind="$(json_script | osascript -l JavaScript - "$1/instance.json" "")" || fail "Could not read $1/instance.json."
     if [[ "$kind" == other ]]; then kind=""; fi
   elif [[ "${parent##*/}" == profiles && -x "$helper" ]]; then
-    kind="$("$helper" --modrinth find "$1")" || exit 1
+    kind="$("$helper" --modrinth find "$1")" || exit 77 # No database
   fi
   printf '%s' "$kind"
 }
@@ -431,12 +437,12 @@ instance_kind() {   # <instance>
 change_instance() {   # <folder> <on|off>
   local instance kind
   instance="$(instance_root "$1")" || exit 1
-  kind="$(instance_kind "$instance")" || exit 1
-  if [[ -z "$kind" ]]; then fail "$instance is not an instance of a launcher that Toolscreen supports."; fi
+  kind="$(instance_kind "$instance")" || exit "$?"
+  if [[ -z "$kind" || "$kind" == gdlauncher ]]; then fail "$instance is not an instance of a launcher that Toolscreen supports."; fi
   require_closed_launcher "$kind" "$instance"
   case "$kind" in
     cfg) change_cfg "$instance" "$2" ;;
-    modrinth) "$helper" --modrinth "$2" "$instance" "$wrapper" || exit 1 ;;
+    modrinth) "$helper" --modrinth "$2" "$instance" "$wrapper" || exit 77 ;;
     *) change_json "$instance" "$2" "$kind" ;;
   esac
   if [[ -d "$target" ]]; then remember_instance "$instance" "$2"; fi
@@ -559,7 +565,7 @@ case "${1:-}" in
   --uninstall) action=uninstall ;;
   --kind)   # The launcher and the folder of the instance, with a tab in between. Nothing when there is no instance.
     instance="$(instance_root "${2:-}")" || exit 1
-    kind="$(instance_kind "$instance")" || exit 1
+    kind="$(instance_kind "$instance")" || exit "$?"
     if [[ -n "$kind" ]]; then printf '%s\t%s\n' "$kind" "$instance"; fi
     exit 0
     ;;
@@ -595,8 +601,8 @@ if [[ "$action" == on ]]; then
   # Before anything changes
   for folder in "${chosen[@]}"; do
     instance="$(instance_root "$folder")" || exit 1
-    kind="$(instance_kind "$instance")" || exit 1
-    if [[ -z "$kind" ]]; then fail "$instance is not an instance of a launcher that Toolscreen supports."; fi
+    kind="$(instance_kind "$instance")" || exit "$?"
+    if [[ -z "$kind" || "$kind" == gdlauncher ]]; then fail "$instance is not an instance of a launcher that Toolscreen supports."; fi
     require_closed_launcher "$kind" "$instance"
   done
   if ! is_newer_installed; then install_files; fi

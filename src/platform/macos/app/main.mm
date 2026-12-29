@@ -36,23 +36,15 @@ void PrepareWindows() {
 
 // Returns what went wrong, or nil.
 NSString* InstallUpdateWithProgress(const Release& release) {
-    ToolscreenDialog* const dialog = [[ToolscreenDialog alloc] initWithDialog:{ .title = @"Toolscreen — Update",
-                                                                                .heading = [NSString stringWithFormat:@"Downloading Toolscreen v%@…", release.version],
-                                                                                .buttons = @[],
+    ToolscreenDialog* const dialog = [[ToolscreenDialog alloc] initWithDialog:{ .icon = Icon::Download,
+                                                                                .heading = [@"Downloading Toolscreen " stringByAppendingString:release.version],
+                                                                                .blocks = { { .kind = Block::Kind::Progress } },
                                                                                 .floats = true }];
-    [dialog.window standardWindowButton:NSWindowCloseButton].enabled = NO;
-    NSProgressIndicator* const bar = [[NSProgressIndicator alloc] init];
-    bar.indeterminate = NO;
-    bar.maxValue = 1.0;
-    [dialog addView:bar];
     __block NSString* problem = nil;
     const Release copy = release;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        NSString* const result = InstallUpdate(copy, ^(double share) {
-            dispatch_async(dispatch_get_main_queue(), ^{
-                bar.doubleValue = share;
-                if (share >= 1.0) { [dialog setHeading:[NSString stringWithFormat:@"Installing Toolscreen v%@…", copy.version] mood:Mood::Plain]; }
-            });
+        NSString* const result = InstallUpdate(copy, ^(int64_t bytes, int64_t total) {
+            dispatch_async(dispatch_get_main_queue(), ^{ [dialog setDownloaded:bytes of:total]; });
         });
         dispatch_async(dispatch_get_main_queue(), ^{
             problem = result;
@@ -73,15 +65,13 @@ int UpdateBeforeLaunch() {
 
     PrepareWindows();
     const NSInteger answer =
-        ShowDialog({ .title = @"Toolscreen — Update",
-                     .heading = @"Update available",
-                     .mood = Mood::Success,
-                     .lines = { @"A newer version of <b>Toolscreen</b> is available.", [NSString stringWithFormat:@"Current: <b>v%@</b>", version],
-                                [NSString stringWithFormat:@"Latest: <b>v%@</b>", search.release.version],
-                                @"Release page: https://github.com/jojoe77777/Toolscreen/releases" },
-                     .smallPrint = @"If you choose <b>Update</b>, the new version is downloaded and installed. The game starts right after that.",
-                     .buttons = @[ @"Not now", @"Update" ],
+        ShowDialog({ .icon = Icon::Download,
+                     .heading = [NSString stringWithFormat:@"Toolscreen %@ is available", search.release.version],
+                     .blocks = { { .text = [NSString stringWithFormat:@"You have %@. The game starts after the update.", version] } },
+                     .buttons = { { @"Not now", ButtonStyle::Normal }, { @"Update" } },
                      .defaultButton = 1,
+                     .link = @"Release notes",
+                     .page = [NSURL URLWithString:@"https://github.com/jojoe77777/Toolscreen/releases/latest"],
                      .floats = true });
     if (answer != 1) {
         Say([NSString stringWithFormat:@"Version %@ is available, but you chose to stay on %@.", search.release.version, version]);
@@ -89,10 +79,11 @@ int UpdateBeforeLaunch() {
     }
     if (NSString* const problem = InstallUpdateWithProgress(search.release)) {
         Say([@"The update did not work: " stringByAppendingString:problem]);
-        ShowDialog({ .title = @"Toolscreen — Update",
+        NSString* const reason = [problem hasSuffix:@"."] ? problem : [problem stringByAppendingString:@"."];
+        ShowDialog({ .icon = Icon::Failed,
                      .heading = @"The update did not work",
-                     .mood = Mood::Failure,
-                     .lines = { problem, [NSString stringWithFormat:@"The game starts with version %@.", version] },
+                     .blocks = { { .text = [NSString stringWithFormat:@"%@ The game starts with version %@.", reason, version] } },
+                     .buttons = { { @"OK" } },
                      .floats = true });
         return 0;
     }
@@ -109,7 +100,6 @@ int main() {
         if ([command isEqualToString:@"--before-launch"]) { return UpdateBeforeLaunch(); }
         if ([command isEqualToString:@"--modrinth"]) { return RunModrinthCommand([arguments subarrayWithRange:NSMakeRange(2, arguments.count - 2)]); }
         PrepareWindows();
-        const bool isJar = [command isEqualToString:@"--instance"] && arguments.count > 2;
-        return InstallInto(isJar ? arguments[2] : GetAppFolder(), isJar);
+        return InstallInto([command isEqualToString:@"--instance"] && arguments.count > 2 ? arguments[2] : GetAppFolder());
     }
 }
