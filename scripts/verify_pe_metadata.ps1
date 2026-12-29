@@ -135,5 +135,10 @@ Assert-Metadata -File $dll -ExpectedProductName 'Toolscreen' -ExpectedDescriptio
 Assert-Metadata -File $loggerDll -ExpectedProductName 'liblogger' -ExpectedDescription 'LibLogger' -ExpectedOriginalFilename $loggerDll.Name -ExpectedVersion $expectedLibloggerVersion -WarnOnVersion:$WarnOnLibloggerVersion
 Assert-Metadata -File $installer -ExpectedProductName 'Toolscreen' -ExpectedDescription 'Toolscreen installer' -ExpectedOriginalFilename $installer.Name -ExpectedVersion $expectedToolscreenVersion
 Assert-Metadata -File $downloader -ExpectedProductName 'Toolscreen' -ExpectedDescription 'Toolscreen downloader' -ExpectedOriginalFilename 'toolscreen-downloader.exe' -ExpectedVersion $expectedToolscreenVersion
+# Only the x64 build has one.
+$wrapper = Get-ChildItem -Path $artifactRoot -File -Filter 'toolscreen-wrapper.exe'
+if ($wrapper) {
+    Assert-Metadata -File $wrapper -ExpectedProductName 'Toolscreen' -ExpectedDescription 'Toolscreen wrapper command' -ExpectedOriginalFilename 'toolscreen-wrapper.exe' -ExpectedVersion $expectedToolscreenVersion
+}
 
 Write-Host "Verified PE metadata for Toolscreen signing artifacts in '$artifactRoot'."

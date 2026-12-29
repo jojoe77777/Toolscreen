@@ -13,7 +13,7 @@ permissions:
 #   toolscreen-downloader-not-legal-for-speedruns.jar                 downloader JAR
 #   toolscreen-downloader-not-legal-for-speedruns.exe                 signed downloader EXE
 #   Toolscreen-<version>-macos-not-legal-for-speedruns.zip            Toolscreen.app, not signed by SignPath
-#   x64/ and arm64/                                                    signed Toolscreen DLL, liblogger DLL, PDBs
+#   x64/ and arm64/                                                    signed Toolscreen DLL, liblogger DLL, PDBs, x64 also the signed wrapper
 #   SHA512SUMS.txt
 # The jobs below upload signed-part-* artifacts with original file names; the last job renames and checksums them
 # into that layout and deletes every other artifact of the run.
@@ -35,7 +35,7 @@ jobs:
             artifact_dir: out/build-ci/bin/Release
             # The test runners only run on x64 hosts, so only this leg builds them.
             can_run: true
-            build_targets: Toolscreen toolscreen_gui_integration_tests toolscreen_interactive_create_tests toolscreen_game_state_source_tests toolscreen_path_sanitize_tests toolscreen_background_fit_layout_tests toolscreen_startup_lifecycle_tests toolscreen_expression_parser_tests toolscreen_base64_tests toolscreen_cursor_decoder_tests toolscreen_mirror_content_scan_tests toolscreen_glsl_legacy_tests toolscreen_input_tests toolscreen_macos_input_tests
+            build_targets: Toolscreen toolscreen_wrapper toolscreen_gui_integration_tests toolscreen_interactive_create_tests toolscreen_game_state_source_tests toolscreen_path_sanitize_tests toolscreen_background_fit_layout_tests toolscreen_startup_lifecycle_tests toolscreen_expression_parser_tests toolscreen_base64_tests toolscreen_cursor_decoder_tests toolscreen_mirror_content_scan_tests toolscreen_glsl_legacy_tests toolscreen_input_tests toolscreen_macos_input_tests
           - arch: arm64
             vs_arch: amd64_arm64
             configure_preset: ci-ninja-arm64
@@ -153,7 +153,8 @@ jobs:
         shell: pwsh
         run: ctest --preset ${{ matrix.build_preset }} --tests-regex "^(toolscreen_artifact_exists|liblogger_artifact_exists)$"
 
-      - name: Upload native DLL for SignPath
+      # Only the x64 build has a wrapper. The SignPath artifact configuration has to list it as an optional file.
+      - name: Upload native DLL and wrapper for SignPath
         id: signpath_dll_upload
         uses: actions/upload-artifact@v4
         with:
@@ -161,9 +162,11 @@ jobs:
           compression-level: 6
           if-no-files-found: error
           retention-days: 1
-          path: ${{ env.TOOLSCREEN_ARTIFACT_DIR }}/Toolscreen.dll
+          path: |
+            ${{ env.TOOLSCREEN_ARTIFACT_DIR }}/Toolscreen.dll
+            ${{ env.TOOLSCREEN_ARTIFACT_DIR }}/toolscreen-wrapper.exe
 
-      - name: Submit native DLL to SignPath with origin verification
+      - name: Submit native DLL and wrapper to SignPath with origin verification
         uses: signpath/github-action-submit-signing-request@v2
         with:
           api-token: ${{ env.SIGNPATH_API_TOKEN }}
@@ -182,9 +185,11 @@ jobs:
         run: |
           $artifactDir = Join-Path $env:GITHUB_WORKSPACE $env:TOOLSCREEN_ARTIFACT_DIR
           $payloadDir = Join-Path $env:GITHUB_WORKSPACE "$env:TOOLSCREEN_SIGNED_NATIVE_DIR/${{ matrix.arch }}"
-          $signedDllPath = Join-Path $env:GITHUB_WORKSPACE 'out/signpath-dll-output/Toolscreen.dll'
-          $sourceFiles = @(
-            $signedDllPath
+          $signedFiles = @(Join-Path $env:GITHUB_WORKSPACE 'out/signpath-dll-output/Toolscreen.dll')
+          if ('${{ matrix.arch }}' -eq 'x64') {
+            $signedFiles += Join-Path $env:GITHUB_WORKSPACE 'out/signpath-dll-output/toolscreen-wrapper.exe'
+          }
+          $sourceFiles = $signedFiles + @(
             (Join-Path $artifactDir 'Toolscreen.pdb')
             (Join-Path $artifactDir '${{ matrix.logger_name }}.dll')
             (Join-Path $artifactDir '${{ matrix.logger_name }}.pdb')
@@ -198,6 +203,12 @@ jobs:
             }
 
             Copy-Item -LiteralPath $sourceFile -Destination $payloadDir -Force
+          }
+
+          foreach ($signedFile in $signedFiles) {
+            if ((Get-AuthenticodeSignature -LiteralPath $signedFile).Status -eq 'NotSigned') {
+              throw "SignPath did not sign $signedFile. Does the artifact configuration '$env:SIGNPATH_DLL_ARTIFACT_CONFIGURATION_SLUG' list it?"
+            }
           }
 
       - name: Upload signed native payload
@@ -350,6 +361,7 @@ jobs:
             'out/signed-native/x64/Toolscreen.pdb'
             'out/signed-native/x64/liblogger_x64.dll'
             'out/signed-native/x64/liblogger_x64.pdb'
+            'out/signed-native/x64/toolscreen-wrapper.exe'
             'out/signed-native/arm64/Toolscreen.dll'
             'out/signed-native/arm64/Toolscreen.pdb'
             'out/signed-native/arm64/liblogger_arm64.dll'
@@ -369,11 +381,12 @@ jobs:
           $arm64DllPath = (Resolve-Path 'out/signed-native/arm64/Toolscreen.dll').Path
           $x64LoggerDllPath = (Resolve-Path 'out/signed-native/x64/liblogger_x64.dll').Path
           $arm64LoggerDllPath = (Resolve-Path 'out/signed-native/arm64/liblogger_arm64.dll').Path
+          $wrapperPath = (Resolve-Path 'out/signed-native/x64/toolscreen-wrapper.exe').Path
 
           $x64LoggerPdbPath = (Resolve-Path 'out/signed-native/x64/liblogger_x64.pdb').Path
           $macosPath = (Resolve-Path 'out/package-macos/*.zip').Path
 
-          cmake --preset ${{ matrix.packaging_preset }} -DTOOLSCREEN_ENABLE_JAR_PACKAGING=ON -DTOOLSCREEN_ENABLE_EXE_PACKAGING=ON -DTOOLSCREEN_BUILD_DOWNLOADER_ARTIFACTS=ON -DTOOLSCREEN_PACKAGING_DLL_PATH="$x64DllPath" -DTOOLSCREEN_PACKAGING_LIBLOGGER_PATH="$x64LoggerDllPath" -DTOOLSCREEN_PACKAGING_X64_DLL_PATH="$x64DllPath" -DTOOLSCREEN_PACKAGING_ARM64_DLL_PATH="$arm64DllPath" -DTOOLSCREEN_PACKAGING_X64_LIBLOGGER_PATH="$x64LoggerDllPath" -DTOOLSCREEN_PACKAGING_ARM64_LIBLOGGER_PATH="$arm64LoggerDllPath" -DTOOLSCREEN_PREBUILT_LIBLOGGER_DLL_PATH="$x64LoggerDllPath" -DTOOLSCREEN_PREBUILT_LIBLOGGER_PDB_PATH="$x64LoggerPdbPath" -DTOOLSCREEN_PACKAGING_MACOS_ZIP_PATH="$macosPath"
+          cmake --preset ${{ matrix.packaging_preset }} -DTOOLSCREEN_ENABLE_JAR_PACKAGING=ON -DTOOLSCREEN_ENABLE_EXE_PACKAGING=ON -DTOOLSCREEN_BUILD_DOWNLOADER_ARTIFACTS=ON -DTOOLSCREEN_PACKAGING_DLL_PATH="$x64DllPath" -DTOOLSCREEN_PACKAGING_LIBLOGGER_PATH="$x64LoggerDllPath" -DTOOLSCREEN_PACKAGING_X64_DLL_PATH="$x64DllPath" -DTOOLSCREEN_PACKAGING_ARM64_DLL_PATH="$arm64DllPath" -DTOOLSCREEN_PACKAGING_X64_LIBLOGGER_PATH="$x64LoggerDllPath" -DTOOLSCREEN_PACKAGING_ARM64_LIBLOGGER_PATH="$arm64LoggerDllPath" -DTOOLSCREEN_PREBUILT_LIBLOGGER_DLL_PATH="$x64LoggerDllPath" -DTOOLSCREEN_PREBUILT_LIBLOGGER_PDB_PATH="$x64LoggerPdbPath" -DTOOLSCREEN_PACKAGING_WRAPPER_PATH="$wrapperPath" -DTOOLSCREEN_PACKAGING_MACOS_ZIP_PATH="$macosPath"
 
       - name: Remove stale packaged artifacts
         shell: pwsh
@@ -414,6 +427,7 @@ jobs:
             'Toolscreen.pdb'
             '${{ matrix.logger_name }}.dll'
             '${{ matrix.logger_name }}.pdb'
+            'toolscreen-wrapper.exe'
           )
 
           New-Item -ItemType Directory -Force -Path $artifactDir | Out-Null
@@ -654,6 +668,7 @@ jobs:
               Copy-Renamed (Get-SingleFile $archPartDir $nativeFile) (Join-Path $releaseDir $arch)
             }
           }
+          Copy-Renamed (Get-SingleFile (Join-Path $partsDir 'x64') 'toolscreen-wrapper.exe') (Join-Path $releaseDir 'x64')
 
           $manifestLines = Get-ChildItem -Path $releaseDir -File -Recurse | Sort-Object FullName | ForEach-Object {
             $relativePath = [System.IO.Path]::GetRelativePath($releaseDir, $_.FullName).Replace('\', '/')

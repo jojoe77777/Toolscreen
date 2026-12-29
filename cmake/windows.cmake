@@ -11,6 +11,7 @@ set(TOOLSCREEN_PACKAGING_X64_DLL_PATH "" CACHE FILEPATH "x64 Toolscreen DLL to e
 set(TOOLSCREEN_PACKAGING_ARM64_DLL_PATH "" CACHE FILEPATH "ARM64 Toolscreen DLL to embed in universal installers")
 set(TOOLSCREEN_PACKAGING_X64_LIBLOGGER_PATH "" CACHE FILEPATH "x64 liblogger DLL to embed in universal installers")
 set(TOOLSCREEN_PACKAGING_ARM64_LIBLOGGER_PATH "" CACHE FILEPATH "ARM64 liblogger DLL to embed in universal installers")
+set(TOOLSCREEN_PACKAGING_WRAPPER_PATH "" CACHE FILEPATH "x64 toolscreen-wrapper.exe to embed in universal installers")
 set(TOOLSCREEN_PACKAGING_MACOS_ZIP_PATH "" CACHE FILEPATH "macOS package to embed in the JAR installer. Without it the JAR is for Windows only")
 set(TOOLSCREEN_PREBUILT_LIBLOGGER_DLL_PATH "" CACHE FILEPATH "Path to the signed prebuilt liblogger DLL to stage into build outputs")
 set(TOOLSCREEN_PREBUILT_LIBLOGGER_PDB_PATH "" CACHE FILEPATH "Path to the matching prebuilt liblogger PDB to stage into build outputs")
@@ -383,6 +384,13 @@ add_test(
     COMMAND ${CMAKE_COMMAND} -P "${CMAKE_CURRENT_BINARY_DIR}/cmake/check_liblogger_artifact_$<CONFIG>.cmake"
 )
 
+# CMake itself stands in for a DLL without the export.
+add_test(
+    NAME toolscreen_packaging_refuses_old_dll
+    COMMAND ${CMAKE_COMMAND} -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/check_agents.cmake" "$<TARGET_FILE:${PROJECT_NAME}>" "${CMAKE_COMMAND}"
+)
+set_tests_properties(toolscreen_packaging_refuses_old_dll PROPERTIES PASS_REGULAR_EXPRESSION "cmake.exe[ \r\n]+has[ \r\n]+no")
+
 if(BUILD_TESTING AND TOOLSCREEN_ENABLE_NINJABRAIN_API_MANUAL_TESTS)
     set(TOOLSCREEN_NINJABRAIN_BOT_VERSION "1.5.2")
     set(TOOLSCREEN_NINJABRAIN_BOT_SHA256 "98099F6321A90D4ACEC13400E86D05F7AF8D60E5639C2F38427E968DC71450FF")
@@ -508,10 +516,11 @@ if(TOOLSCREEN_ENABLE_JAR_PACKAGING OR TOOLSCREEN_ENABLE_EXE_PACKAGING)
         endif()
     endif()
 
+    set(TOOLSCREEN_EASYINJECT_COMMIT 4ab14ea018231c9d4ee3e348aefd79eaf38a0d55)
     FetchContent_Declare(
         easyinjectbundled
         GIT_REPOSITORY https://github.com/jojoe77777/EasyInjectBundled.git
-        GIT_TAG fee20d6146e1a2ab367761c9865af7ab0cadafb1
+        GIT_TAG ${TOOLSCREEN_EASYINJECT_COMMIT}
     )
 
     FetchContent_GetProperties(easyinjectbundled)
@@ -575,6 +584,16 @@ if(TOOLSCREEN_ENABLE_JAR_PACKAGING OR TOOLSCREEN_ENABLE_EXE_PACKAGING)
         endif()
     endif()
 
+    # One wrapper starts x64 and ARM64 Java.
+    set(TOOLSCREEN_PACKAGING_WRAPPER_SOURCE "${TOOLSCREEN_PACKAGING_WRAPPER_PATH}")
+    if(NOT TOOLSCREEN_PACKAGING_WRAPPER_SOURCE)
+        if(TOOLSCREEN_TARGET_ARCH STREQUAL "x64")
+            set(TOOLSCREEN_PACKAGING_WRAPPER_SOURCE "$<TARGET_FILE:toolscreen_wrapper>")
+        else()
+            set(TOOLSCREEN_PACKAGING_WRAPPER_SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/out/build/bin/Release/toolscreen-wrapper.exe")
+        endif()
+    endif()
+
     # The JAR also installs on macOS. Its part for that comes from build-macos.sh --package, on a Mac.
     if(NOT TOOLSCREEN_PACKAGING_MACOS_ZIP_PATH)
         set(TOOLSCREEN_PACKAGING_MACOS_ZIP_PATH "${CMAKE_CURRENT_SOURCE_DIR}/out/package-macos/Toolscreen-${PROJECT_VERSION}-macos.zip")
@@ -587,9 +606,15 @@ if(TOOLSCREEN_ENABLE_JAR_PACKAGING OR TOOLSCREEN_ENABLE_EXE_PACKAGING)
     if(TOOLSCREEN_LIBLOGGER_BUILD_DEPENDENCY AND NOT TOOLSCREEN_PACKAGING_LIBLOGGER_PATH)
         list(APPEND TOOLSCREEN_PACKAGING_DEPENDENCIES ${TOOLSCREEN_LIBLOGGER_BUILD_DEPENDENCY})
     endif()
+    if(NOT TOOLSCREEN_PACKAGING_WRAPPER_PATH AND TOOLSCREEN_TARGET_ARCH STREQUAL "x64")
+        list(APPEND TOOLSCREEN_PACKAGING_DEPENDENCIES toolscreen_wrapper)
+    endif()
 
     if(TOOLSCREEN_ENABLE_JAR_PACKAGING)
+        # Ninja puts long commands into a batch file, which would end after mvn.cmd without "call".
         set(TOOLSCREEN_JAR_TARGET_COMMANDS
+            COMMAND ${CMAKE_COMMAND} -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/check_agents.cmake" "${TOOLSCREEN_PACKAGING_X64_DLL_PATH}" "${TOOLSCREEN_PACKAGING_ARM64_DLL_PATH}"
+                    "${TOOLSCREEN_PACKAGING_X64_LIBLOGGER_PATH}" "${TOOLSCREEN_PACKAGING_ARM64_LIBLOGGER_PATH}"
             COMMAND ${CMAKE_COMMAND} -E make_directory "${easyinjectbundled_SOURCE_DIR}/custom-dlls"
             COMMAND ${CMAKE_COMMAND} -E make_directory "${easyinjectbundled_SOURCE_DIR}/src/main/resources/dlls"
             COMMAND ${CMAKE_COMMAND} -E make_directory "${TOOLSCREEN_ARTIFACT_ROOT}/$<CONFIG>"
@@ -600,10 +625,12 @@ if(TOOLSCREEN_ENABLE_JAR_PACKAGING OR TOOLSCREEN_ENABLE_EXE_PACKAGING)
             COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CMAKE_CURRENT_SOURCE_DIR}/src/platform/windows/vulkan_layer/VK_LAYER_TOOLSCREEN_obs_redirect.json" "${easyinjectbundled_SOURCE_DIR}/custom-dlls/VK_LAYER_TOOLSCREEN_obs_redirect.json"
             COMMAND ${CMAKE_COMMAND} -E copy_if_different "${TOOLSCREEN_PACKAGING_X64_LIBLOGGER_PATH}" "${easyinjectbundled_SOURCE_DIR}/src/main/resources/dlls/liblogger_x64.dll"
             COMMAND ${CMAKE_COMMAND} -E copy_if_different "${TOOLSCREEN_PACKAGING_ARM64_LIBLOGGER_PATH}" "${easyinjectbundled_SOURCE_DIR}/src/main/resources/dlls/liblogger_arm64.dll"
+            COMMAND ${CMAKE_COMMAND} -E make_directory "${easyinjectbundled_SOURCE_DIR}/custom-wrapper"
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different "${TOOLSCREEN_PACKAGING_WRAPPER_SOURCE}" "${easyinjectbundled_SOURCE_DIR}/custom-wrapper/toolscreen-wrapper.exe"
             COMMAND ${CMAKE_COMMAND} -E rm -f "${easyinjectbundled_SOURCE_DIR}/custom-dlls/WebView2Loader.dll"
             COMMAND ${CMAKE_COMMAND} "-DSOURCE=${TOOLSCREEN_PACKAGING_MACOS_ZIP_PATH}" "-DDESTINATION=${easyinjectbundled_SOURCE_DIR}/custom-macos/Toolscreen-macos.zip"
                     -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/stage_macos_package.cmake"
-            COMMAND ${TOOLSCREEN_MAVEN_EXECUTABLE} -f "${easyinjectbundled_SOURCE_DIR}/pom.xml" -q --batch-mode --no-transfer-progress clean package
+            COMMAND call ${TOOLSCREEN_MAVEN_EXECUTABLE} -f "${easyinjectbundled_SOURCE_DIR}/pom.xml" -q --batch-mode --no-transfer-progress clean package
                     -Dbrand.name=Toolscreen
             COMMAND ${CMAKE_COMMAND} -E copy_if_different "${easyinjectbundled_SOURCE_DIR}/target/${JAR_NAME}" "${JAR_OUTPUT}"
         )
@@ -633,7 +660,7 @@ if(TOOLSCREEN_ENABLE_JAR_PACKAGING OR TOOLSCREEN_ENABLE_EXE_PACKAGING)
         FetchContent_Declare(
             easyinjectbundled_exe
             GIT_REPOSITORY https://github.com/jojoe77777/EasyInjectBundled.git
-            GIT_TAG fee20d6146e1a2ab367761c9865af7ab0cadafb1
+            GIT_TAG ${TOOLSCREEN_EASYINJECT_COMMIT}
         )
 
         FetchContent_GetProperties(easyinjectbundled_exe)
@@ -702,7 +729,22 @@ END
         add_subdirectory("${easyinjectbundled_exe_SOURCE_DIR}/exe" "${CMAKE_CURRENT_BINARY_DIR}/easyinjectbundled-exe")
         toolscreen_configure_target_outputs(EasyInjectExe)
 
+        # The resource compiler does not tell the build about them, so a changed one would leave the old one in the EXE.
+        set(TOOLSCREEN_EXE_EMBEDDED_FILES
+            "${easyinjectbundled_exe_SOURCE_DIR}/custom-dlls/Toolscreen_x64.dll"
+            "${easyinjectbundled_exe_SOURCE_DIR}/custom-dlls/Toolscreen_arm64.dll"
+            "${easyinjectbundled_exe_SOURCE_DIR}/custom-dlls/VK_LAYER_TOOLSCREEN_obs_redirect.json"
+            "${easyinjectbundled_exe_SOURCE_DIR}/src/main/resources/dlls/liblogger_x64.dll"
+            "${easyinjectbundled_exe_SOURCE_DIR}/src/main/resources/dlls/liblogger_arm64.dll"
+            "${easyinjectbundled_exe_SOURCE_DIR}/custom-wrapper/toolscreen-wrapper.exe"
+        )
+        set_source_files_properties("${CMAKE_CURRENT_BINARY_DIR}/easyinjectbundled-exe/embedded_resources.rc"
+            TARGET_DIRECTORY EasyInjectExe
+            PROPERTIES OBJECT_DEPENDS "${TOOLSCREEN_EXE_EMBEDDED_FILES}")
+
         add_custom_target(toolscreen_prepare_easyinject_exe_inputs
+            COMMAND ${CMAKE_COMMAND} -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/check_agents.cmake" "${TOOLSCREEN_PACKAGING_X64_DLL_PATH}" "${TOOLSCREEN_PACKAGING_ARM64_DLL_PATH}"
+                    "${TOOLSCREEN_PACKAGING_X64_LIBLOGGER_PATH}" "${TOOLSCREEN_PACKAGING_ARM64_LIBLOGGER_PATH}"
             COMMAND ${CMAKE_COMMAND} -E make_directory "${easyinjectbundled_exe_SOURCE_DIR}/custom-dlls"
             COMMAND ${CMAKE_COMMAND} -E make_directory "${easyinjectbundled_exe_SOURCE_DIR}/src/main/resources/dlls"
             COMMAND ${CMAKE_COMMAND} -E rm -f "${easyinjectbundled_exe_SOURCE_DIR}/custom-dlls/Toolscreen.dll"
@@ -711,7 +753,10 @@ END
             COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CMAKE_CURRENT_SOURCE_DIR}/src/platform/windows/vulkan_layer/VK_LAYER_TOOLSCREEN_obs_redirect.json" "${easyinjectbundled_exe_SOURCE_DIR}/custom-dlls/VK_LAYER_TOOLSCREEN_obs_redirect.json"
             COMMAND ${CMAKE_COMMAND} -E copy_if_different "${TOOLSCREEN_PACKAGING_X64_LIBLOGGER_PATH}" "${easyinjectbundled_exe_SOURCE_DIR}/src/main/resources/dlls/liblogger_x64.dll"
             COMMAND ${CMAKE_COMMAND} -E copy_if_different "${TOOLSCREEN_PACKAGING_ARM64_LIBLOGGER_PATH}" "${easyinjectbundled_exe_SOURCE_DIR}/src/main/resources/dlls/liblogger_arm64.dll"
+            COMMAND ${CMAKE_COMMAND} -E make_directory "${easyinjectbundled_exe_SOURCE_DIR}/custom-wrapper"
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different "${TOOLSCREEN_PACKAGING_WRAPPER_SOURCE}" "${easyinjectbundled_exe_SOURCE_DIR}/custom-wrapper/toolscreen-wrapper.exe"
             COMMAND ${CMAKE_COMMAND} -E rm -f "${easyinjectbundled_exe_SOURCE_DIR}/custom-dlls/WebView2Loader.dll"
+            BYPRODUCTS ${TOOLSCREEN_EXE_EMBEDDED_FILES}
             DEPENDS ${TOOLSCREEN_PACKAGING_DEPENDENCIES}
             COMMENT "Preparing EasyInject exe packaging inputs"
             VERBATIM
@@ -731,7 +776,7 @@ END
 
         file(GENERATE
             OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/cmake/check_toolscreen_exe_embeds_dll_$<CONFIG>.cmake"
-            CONTENT "set(EMBED_DLL_INDEX_FILE \"${CMAKE_CURRENT_BINARY_DIR}/easyinjectbundled-exe/embedded_dll_index.txt\")\nif(NOT EXISTS \"${CMAKE_CURRENT_BINARY_DIR}/easyinjectbundled-exe/embedded_dll_index.txt\")\n  message(FATAL_ERROR \"Expected EasyInject embedded resource index at '${CMAKE_CURRENT_BINARY_DIR}/easyinjectbundled-exe/embedded_dll_index.txt'\")\nendif()\nfile(READ \"${CMAKE_CURRENT_BINARY_DIR}/easyinjectbundled-exe/embedded_dll_index.txt\" EMBED_DLL_INDEX_CONTENT)\nforeach(REQUIRED_RESOURCE liblogger_x64.dll liblogger_arm64.dll Toolscreen_x64.dll Toolscreen_arm64.dll VK_LAYER_TOOLSCREEN_obs_redirect.json)\n  if(NOT EMBED_DLL_INDEX_CONTENT MATCHES \"\${REQUIRED_RESOURCE}\")\n    message(FATAL_ERROR \"Expected universal EasyInject EXE to embed \${REQUIRED_RESOURCE}\")\n  endif()\nendforeach()\n"
+            CONTENT "set(EMBED_DLL_INDEX_FILE \"${CMAKE_CURRENT_BINARY_DIR}/easyinjectbundled-exe/embedded_dll_index.txt\")\nif(NOT EXISTS \"${CMAKE_CURRENT_BINARY_DIR}/easyinjectbundled-exe/embedded_dll_index.txt\")\n  message(FATAL_ERROR \"Expected EasyInject embedded resource index at '${CMAKE_CURRENT_BINARY_DIR}/easyinjectbundled-exe/embedded_dll_index.txt'\")\nendif()\nfile(READ \"${CMAKE_CURRENT_BINARY_DIR}/easyinjectbundled-exe/embedded_dll_index.txt\" EMBED_DLL_INDEX_CONTENT)\nforeach(REQUIRED_RESOURCE liblogger_x64.dll liblogger_arm64.dll Toolscreen_x64.dll Toolscreen_arm64.dll VK_LAYER_TOOLSCREEN_obs_redirect.json toolscreen-wrapper.exe)\n  if(NOT EMBED_DLL_INDEX_CONTENT MATCHES \"\${REQUIRED_RESOURCE}\")\n    message(FATAL_ERROR \"Expected universal EasyInject EXE to embed \${REQUIRED_RESOURCE}\")\n  endif()\nendforeach()\n"
         )
 
         if(TOOLSCREEN_TARGET_ARCH STREQUAL "x64")
@@ -740,9 +785,23 @@ END
                 TOOLSCREEN_VULKAN_LAYER_MANIFEST_SHA512)
             string(TOLOWER "${TOOLSCREEN_VULKAN_LAYER_MANIFEST_SHA512}"
                 TOOLSCREEN_VULKAN_LAYER_MANIFEST_SHA512)
+            string(CONCAT TOOLSCREEN_EXE_WRAPPER_CHECK
+                "file(SHA512 \"${TOOLSCREEN_PACKAGING_WRAPPER_SOURCE}\" WRAPPER_SHA512)\n"
+                "string(FIND \"\${INFO_OUTPUT}\" \"Name:   toolscreen-wrapper.exe\" WRAPPER_NAME_INDEX)\n"
+                "if(WRAPPER_NAME_INDEX LESS 0)\n"
+                "  message(FATAL_ERROR \"EasyInject EXE did not report the wrapper:\\n\${INFO_OUTPUT}\")\n"
+                "endif()\n"
+                "string(SUBSTRING \"\${INFO_OUTPUT}\" \${WRAPPER_NAME_INDEX} -1 WRAPPER_OUTPUT)\n"
+                "string(FIND \"\${WRAPPER_OUTPUT}\" \"Type:   support resource\" WRAPPER_TYPE_INDEX)\n"
+                "string(TOLOWER \"\${WRAPPER_OUTPUT}\" WRAPPER_OUTPUT)\n"
+                "string(FIND \"\${WRAPPER_OUTPUT}\" \"\${WRAPPER_SHA512}\" WRAPPER_HASH_INDEX)\n"
+                "if(WRAPPER_TYPE_INDEX LESS 0 OR WRAPPER_HASH_INDEX LESS WRAPPER_TYPE_INDEX)\n"
+                "  message(FATAL_ERROR \"EasyInject EXE did not report the packaged wrapper as a support resource:\\n\${INFO_OUTPUT}\")\n"
+                "endif()\n"
+            )
             file(GENERATE
                 OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/cmake/check_toolscreen_exe_resources_$<CONFIG>.cmake"
-                CONTENT "execute_process(COMMAND \"${EXE_OUTPUT}\" --info RESULT_VARIABLE INFO_RESULT OUTPUT_VARIABLE INFO_OUTPUT ERROR_VARIABLE INFO_ERROR)\nif(NOT INFO_RESULT EQUAL 0)\n  message(FATAL_ERROR \"EasyInject --info failed (\${INFO_RESULT}): \${INFO_ERROR}\")\nendif()\nstring(FIND \"\${INFO_OUTPUT}\" \"Name:   VK_LAYER_TOOLSCREEN_obs_redirect.json\" MANIFEST_NAME_INDEX)\nif(MANIFEST_NAME_INDEX LESS 0)\n  message(FATAL_ERROR \"EasyInject EXE did not report the Vulkan manifest:\\n\${INFO_OUTPUT}\")\nendif()\nstring(SUBSTRING \"\${INFO_OUTPUT}\" \${MANIFEST_NAME_INDEX} -1 MANIFEST_OUTPUT)\nstring(FIND \"\${MANIFEST_OUTPUT}\" \"Type:   support resource\" MANIFEST_TYPE_INDEX)\nstring(TOLOWER \"\${MANIFEST_OUTPUT}\" MANIFEST_OUTPUT_LOWER)\nstring(FIND \"\${MANIFEST_OUTPUT_LOWER}\" \"${TOOLSCREEN_VULKAN_LAYER_MANIFEST_SHA512}\" MANIFEST_HASH_INDEX)\nif(MANIFEST_TYPE_INDEX LESS 0 OR MANIFEST_HASH_INDEX LESS MANIFEST_TYPE_INDEX)\n  message(FATAL_ERROR \"EasyInject EXE did not report the Vulkan manifest as a readable, byte-exact support resource:\\n\${INFO_OUTPUT}\")\nendif()\n"
+                CONTENT "execute_process(COMMAND \"${EXE_OUTPUT}\" --info RESULT_VARIABLE INFO_RESULT OUTPUT_VARIABLE INFO_OUTPUT ERROR_VARIABLE INFO_ERROR)\nif(NOT INFO_RESULT EQUAL 0)\n  message(FATAL_ERROR \"EasyInject --info failed (\${INFO_RESULT}): \${INFO_ERROR}\")\nendif()\nstring(FIND \"\${INFO_OUTPUT}\" \"Name:   VK_LAYER_TOOLSCREEN_obs_redirect.json\" MANIFEST_NAME_INDEX)\nif(MANIFEST_NAME_INDEX LESS 0)\n  message(FATAL_ERROR \"EasyInject EXE did not report the Vulkan manifest:\\n\${INFO_OUTPUT}\")\nendif()\nstring(SUBSTRING \"\${INFO_OUTPUT}\" \${MANIFEST_NAME_INDEX} -1 MANIFEST_OUTPUT)\nstring(FIND \"\${MANIFEST_OUTPUT}\" \"Type:   support resource\" MANIFEST_TYPE_INDEX)\nstring(TOLOWER \"\${MANIFEST_OUTPUT}\" MANIFEST_OUTPUT_LOWER)\nstring(FIND \"\${MANIFEST_OUTPUT_LOWER}\" \"${TOOLSCREEN_VULKAN_LAYER_MANIFEST_SHA512}\" MANIFEST_HASH_INDEX)\nif(MANIFEST_TYPE_INDEX LESS 0 OR MANIFEST_HASH_INDEX LESS MANIFEST_TYPE_INDEX)\n  message(FATAL_ERROR \"EasyInject EXE did not report the Vulkan manifest as a readable, byte-exact support resource:\\n\${INFO_OUTPUT}\")\nendif()\n${TOOLSCREEN_EXE_WRAPPER_CHECK}"
             )
         endif()
 
@@ -859,6 +918,15 @@ END
                 "    message(FATAL_ERROR \"Universal Toolscreen jar does not contain dlls/\${REQUIRED_DLL}\")\n"
                 "  endif()\n"
                 "endforeach()\n"
+                "set(JAR_WRAPPER \"\${TOOLSCREEN_JAR_CHECK_DIR}/wrapper/toolscreen-wrapper.exe\")\n"
+                "if(NOT EXISTS \"\${JAR_WRAPPER}\")\n"
+                "  message(FATAL_ERROR \"Toolscreen jar does not contain wrapper/toolscreen-wrapper.exe. Does TOOLSCREEN_EASYINJECT_COMMIT name a version that installs it?\")\n"
+                "endif()\n"
+                "file(SHA512 \"\${JAR_WRAPPER}\" JAR_WRAPPER_SHA512)\n"
+                "file(SHA512 \"${TOOLSCREEN_PACKAGING_WRAPPER_SOURCE}\" WRAPPER_SHA512)\n"
+                "if(NOT JAR_WRAPPER_SHA512 STREQUAL WRAPPER_SHA512)\n"
+                "  message(FATAL_ERROR \"The wrapper in the Toolscreen jar is not the packaged one\")\n"
+                "endif()\n"
                 "foreach(SQLITE_ARCH x86_64 aarch64)\n"
                 "  if(NOT EXISTS \"\${TOOLSCREEN_JAR_CHECK_DIR}/org/sqlite/native/Windows/\${SQLITE_ARCH}/sqlitejdbc.dll\")\n"
                 "    message(FATAL_ERROR \"Universal Toolscreen jar does not contain Windows SQLite JNI for \${SQLITE_ARCH}\")\n"
@@ -869,7 +937,7 @@ END
                 "endif()\n"
                 "set(TOOLSCREEN_LAYER_MANIFEST \"\${TOOLSCREEN_JAR_CHECK_DIR}/dlls/VK_LAYER_TOOLSCREEN_obs_redirect.json\")\n"
                 "if(EXISTS \"${TOOLSCREEN_PACKAGING_MACOS_ZIP_PATH}\" AND NOT EXISTS \"\${TOOLSCREEN_JAR_CHECK_DIR}/macos/Toolscreen-macos.zip\")\n"
-                "  message(FATAL_ERROR \"Toolscreen jar does not contain the macOS package. Does GIT_TAG of easyinjectbundled name a version that installs on macOS?\")\n"
+                "  message(FATAL_ERROR \"Toolscreen jar does not contain the macOS package. Does TOOLSCREEN_EASYINJECT_COMMIT name a version that installs on macOS?\")\n"
                 "endif()\n"
                 "if(NOT EXISTS \"\${TOOLSCREEN_LAYER_MANIFEST}\")\n"
                 "  message(FATAL_ERROR \"Toolscreen jar does not contain the Vulkan layer manifest\")\n"

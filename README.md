@@ -49,8 +49,10 @@ A screen mirroring and overlay tool for Minecraft Java Edition speedrunning. Res
 3. Copy the installer (`.exe` or `.jar`) into the instance folder and double-click it
 4. Follow the on-screen instructions — **accept the Windows Defender exclusion prompts**
 
-> If your antivirus blocks the install, temporarily disable it and try again. Toolscreen uses DLL injection which may trigger false positives.
+> If your antivirus blocks the install, temporarily disable it and try again. Toolscreen loads its own DLLs into Minecraft, which may trigger false positives.
 5. Launch Minecraft and look for the Toolscreen popup in the top-left corner
+
+If you share an instance, the other player has to run the installer in it too, or remove the wrapper command from its settings. If you delete `%USERPROFILE%\.config\toolscreen`, run the installer again for one instance.
 
 ## Installing on macOS
 
@@ -115,7 +117,7 @@ Double-click the Toolscreen installer in the instance folder (`.jar`, `.exe` or 
 
 Free code signing provided by [SignPath.io](https://about.signpath.io/), certificate by [SignPath Foundation](https://signpath.org/).
 
-The Windows x64 and ARM64 release binaries built in this repository, including `Toolscreen.dll`, the matching architecture's `liblogger_*.dll`, and the packaged installers, are signed through the GitHub Actions + SignPath trusted-build flow.
+The Windows x64 and ARM64 release binaries built in this repository, including `Toolscreen.dll`, the matching architecture's `liblogger_*.dll`, `toolscreen-wrapper.exe` (x64 only), and the packaged installers, are signed through the GitHub Actions + SignPath trusted-build flow.
 
 - Repository owner: [jojoe77777](https://github.com/jojoe77777)
 - Authors: [jojoe77777](https://github.com/jojoe77777)

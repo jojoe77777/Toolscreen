@@ -162,9 +162,12 @@ overrides_commands() {   # file on stdin
   [[ "$value" == true ]]
 }
 
-# A wrapper command without ours, also when it names an older install folder.
+# A wrapper command without ours, also when it names an older install folder or, in an instance from a PC, the wrapper of Windows.
+# Prism puts \" around a path. MultiMC writes a plain " there, which Prism uses around the whole value.
 without_wrapper() {   # <value>
-  printf '%s' "$1" | sed -E 's#\\"[^[:space:]"\\]*/toolscreen-wrapper\\"##g; s#"[^[:space:]"\\]*/toolscreen-wrapper"##g; s#[^[:space:]"\\]*/toolscreen-wrapper##g' |
+  printf '%s' "$1" | sed -E 's#\\"([^"\\]|\\[^"])*/toolscreen-wrapper(\.exe)?\\"##g
+      s#"([A-Za-z]:[^":]*|[^[:space:]"\\]*)/toolscreen-wrapper(\.exe)?"##g
+      s#[^[:space:]"\\]*/toolscreen-wrapper(\.exe)?([[:space:]"]|$)#\2#g' |
     sed -E 's/[[:space:]]+$//; s/[[:space:]]+"$/"/; s/^("?)[[:space:]]+/\1/; s/^""$//'
 }
 
@@ -270,7 +273,9 @@ function getKind(instance) {
 }
 
 function withoutWrapper(command) {
-  return (command || '').split(/\s+/).filter(part => part && !part.endsWith('/toolscreen-wrapper')).join(' ');
+  // The wrapper of Windows is in instances from a PC.
+  return (command || '').replace(/"[^"]*\/toolscreen-wrapper(\.exe)?"/g, '')
+    .split(/\s+/).filter(part => part && !/\/toolscreen-wrapper(\.exe)?$/.test(part)).join(' ');
 }
 
 // ATLauncher puts java and its arguments in place of %command%, or at the end.

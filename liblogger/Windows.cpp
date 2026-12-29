@@ -2112,8 +2112,14 @@ extern "C" JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM*, char*, void*) {
 
 // What DllMain returns when a step fails. FALSE lets an injector try again, but Java ends when it cannot load an agent.
 BOOL FailedStart() {
-    const wchar_t* const agent = wcsstr(GetCommandLineW(), L"-agentpath:");
-    return agent && wcsstr(agent, L"liblogger");
+    // A game that a mod started again gets the agent from this variable.
+    static wchar_t options[32767];
+    GetEnvironmentVariableW(L"JDK_JAVA_OPTIONS", options, 32767);
+    for (const wchar_t* text : {static_cast<const wchar_t*>(GetCommandLineW()), static_cast<const wchar_t*>(options)}) {
+        const wchar_t* const agent = wcsstr(text, L"-agentpath:");
+        if (agent && wcsstr(agent, L"liblogger")) return TRUE;
+    }
+    return FALSE;
 }
 
 BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserved) {

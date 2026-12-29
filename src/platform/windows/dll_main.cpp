@@ -51,6 +51,16 @@ bool ShouldStayInertInProcess(const std::wstring& layerHostPid, DWORD ownPid, co
            _wcsicmp(exeName.c_str(), L"javaw.exe") != 0;
 }
 
+// For a game on Java 8 the wrapper names Toolscreen in JDK_JAVA_OPTIONS, for mods that start the game again in a newer Java. Every other
+// newer Java that the game starts reads it too.
+bool IsHelperOfRestartedGame(std::wstring commandLine, std::wstring javaOptions) {
+    for (std::wstring* text : { &commandLine, &javaOptions }) { CharLowerBuffW(text->data(), static_cast<DWORD>(text->size())); }
+    const auto has = [&commandLine](const wchar_t* text) { return commandLine.find(text) != std::wstring::npos; };
+    if (javaOptions.find(L"toolscreen.dll") == std::wstring::npos || has(L"-agentpath:")) return false;
+    // lwjgl3ify has the arguments of the game in a file. It names that file to a helper first, which then starts the game.
+    return !has(L"--accesstoken") && (!has(L"lwjgl3ify-relaunch-") || has(L"relauncherstub"));
+}
+
 static bool g_inertInThisProcess = false;
 
 // The wrapper lets Java load this DLL with -agentpath. DllMain has started everything by then. Any other result ends the game.
@@ -116,7 +126,8 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
         wchar_t exePath[MAX_PATH]{};
         GetModuleFileNameW(NULL, exePath, MAX_PATH);
         g_inertInThisProcess = ShouldStayInertInProcess(GetEnvironmentVariableWide(VulkanHooks::kLayerHostPidVariable), GetCurrentProcessId(),
-                                                        std::filesystem::path(exePath).filename().wstring(), GetModuleHandleW(L"jvm.dll") != NULL);
+                                                        std::filesystem::path(exePath).filename().wstring(), GetModuleHandleW(L"jvm.dll") != NULL) ||
+                               IsHelperOfRestartedGame(GetCommandLineW(), GetEnvironmentVariableWide(L"JDK_JAVA_OPTIONS"));
         if (g_inertInThisProcess) return TRUE;
         if (const std::wstring other = FindActiveCopy(hModule, g_activeCopyMarker); !other.empty()) {
             g_inertInThisProcess = true;

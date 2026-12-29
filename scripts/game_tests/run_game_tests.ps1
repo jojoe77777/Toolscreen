@@ -291,19 +291,21 @@ if ($ConfigFixture) {
 }
 
 # Stage the payload the way EasyInjectBundled extracts it: Toolscreen.dll beside liblogger and the layer JSON.
-New-Item -ItemType Directory -Force -Path $StageDir | Out-Null
-Copy-IfChanged $loggerDll (Join-Path $StageDir "liblogger_x64.dll")
-Copy-IfChanged $toolscreenDll (Join-Path $StageDir "Toolscreen.dll")
-Copy-IfChanged $layerJson (Join-Path $StageDir "VK_LAYER_TOOLSCREEN_obs_redirect.json")
+# The wrapper takes them from the folder x64 beside it.
+$payloadDir = if ($Loader -eq "injector") { $StageDir } else { Join-Path $StageDir "x64" }
+New-Item -ItemType Directory -Force -Path $payloadDir | Out-Null
+Copy-IfChanged $loggerDll (Join-Path $payloadDir "liblogger_x64.dll")
+Copy-IfChanged $toolscreenDll (Join-Path $payloadDir "Toolscreen.dll")
+Copy-IfChanged $layerJson (Join-Path $payloadDir "VK_LAYER_TOOLSCREEN_obs_redirect.json")
 if ($Loader -ne "injector") { Copy-IfChanged $wrapperExe (Join-Path $StageDir "toolscreen-wrapper.exe") }
 # Two copies of the stand-in overlay, so the hook-chain test can unload one and chain behind a distinct second one.
 $overlayDll = Join-Path $BinDir "toolscreen_game_test_overlay.dll"
 if (Test-Path $overlayDll) {
-    Copy-IfChanged $overlayDll (Join-Path $StageDir "game_test_overlay_a.dll")
-    Copy-IfChanged $overlayDll (Join-Path $StageDir "game_test_overlay_b.dll")
+    Copy-IfChanged $overlayDll (Join-Path $payloadDir "game_test_overlay_a.dll")
+    Copy-IfChanged $overlayDll (Join-Path $payloadDir "game_test_overlay_b.dll")
 }
 $toolscreenPdb = Join-Path $BinDir "Toolscreen.pdb"
-if (Test-Path $toolscreenPdb) { Copy-IfChanged $toolscreenPdb (Join-Path $StageDir "Toolscreen.pdb") }
+if (Test-Path $toolscreenPdb) { Copy-IfChanged $toolscreenPdb (Join-Path $payloadDir "Toolscreen.pdb") }
 
 Remove-Item -Force -ErrorAction SilentlyContinue $ResultsPath
 # JVM fatal-error reports from earlier runs; a normal exit must not add one.
@@ -385,7 +387,7 @@ try {
         if ($Loader -eq "both") {
             $injected = Join-Path $StageDir "second"
             New-Item -ItemType Directory -Force -Path $injected | Out-Null
-            foreach ($name in "liblogger_x64.dll", "Toolscreen.dll") { Copy-IfChanged (Join-Path $StageDir $name) (Join-Path $injected $name) }
+            foreach ($name in "liblogger_x64.dll", "Toolscreen.dll") { Copy-IfChanged (Join-Path $payloadDir $name) (Join-Path $injected $name) }
         }
         # Inject straight away, before the window exists, like the launcher watcher (Vulkan capture depends on it).
         Write-Step "Injecting into game process $gamePid"

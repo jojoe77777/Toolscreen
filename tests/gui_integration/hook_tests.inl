@@ -320,6 +320,15 @@ void RunHookLayerChildProcessStaysInertTest(TestRunMode runMode = TestRunMode::A
     Expect(!ShouldStayInertInProcess(L"100", 200, L"javaw.exe", false), "A game started from the game should run Toolscreen.");
     Expect(!ShouldStayInertInProcess(L"100", 200, L"Java.exe", false), "A game started from the game should run Toolscreen.");
     Expect(!ShouldStayInertInProcess(L"100", 200, L"launcher.exe", true), "A program with a Java VM should run Toolscreen.");
+
+    const std::wstring options = L"-Dx=1 \"-agentpath:C:\\x\\Toolscreen.dll\"";
+    Expect(!IsHelperOfRestartedGame(L"java -version", L"-Dx=1"), "The variable of the player does not turn off Toolscreen.");
+    Expect(!IsHelperOfRestartedGame(L"java -agentpath:C:\\x\\Toolscreen.dll Main", options), "Java got Toolscreen as an argument.");
+    Expect(!IsHelperOfRestartedGame(L"java -cp a RelaunchMainWrapper --accessToken x", options), "Cleanroom's second game should run Toolscreen.");
+    Expect(!IsHelperOfRestartedGame(L"java @C:\\Temp\\lwjgl3ify-relaunch-1.arg", options), "lwjgl3ify's second game should run Toolscreen.");
+    Expect(IsHelperOfRestartedGame(L"java -cp a me.eigenraven.lwjgl3ify.relauncherstub.RelauncherStubMain 7 true java C:\\Temp\\lwjgl3ify-relaunch-1.arg",
+                                   options), "lwjgl3ify's helper should not run Toolscreen.");
+    Expect(IsHelperOfRestartedGame(L"java -XshowSettings:properties -version", options), "A look at a Java should not run Toolscreen.");
 }
 
 void RunHookGameWindowTrackingTest(TestRunMode runMode = TestRunMode::Automated) {

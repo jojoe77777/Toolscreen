@@ -26,7 +26,7 @@ concurrency:
 #   Toolscreen-<version>-double-click-me-not-legal-for-speedruns.jar  universal JAR installer, also for macOS
 #   Toolscreen-<version>-double-click-me-not-legal-for-speedruns.exe  universal EXE installer
 #   Toolscreen-<version>-macos-not-legal-for-speedruns.zip            Toolscreen.app
-#   x64/ and arm64/                                                    Toolscreen and liblogger DLLs and PDBs
+#   x64/ and arm64/                                                    Toolscreen and liblogger DLLs and PDBs, x64 also the wrapper
 # The jobs below each upload their share of that layout, and the last job merges the shares into the single artifact.
 
 jobs:
@@ -46,7 +46,7 @@ jobs:
             artifact_dir: out/build-ci/bin/Release
             # The test runners only run on x64 hosts, so only this leg builds them.
             run_tests: true
-            build_targets: Toolscreen toolscreen_gui_integration_tests toolscreen_interactive_create_tests toolscreen_game_state_source_tests toolscreen_path_sanitize_tests toolscreen_background_fit_layout_tests toolscreen_startup_lifecycle_tests toolscreen_expression_parser_tests toolscreen_base64_tests toolscreen_cursor_decoder_tests toolscreen_mirror_content_scan_tests toolscreen_glsl_legacy_tests toolscreen_input_tests toolscreen_macos_input_tests
+            build_targets: Toolscreen toolscreen_wrapper toolscreen_gui_integration_tests toolscreen_interactive_create_tests toolscreen_game_state_source_tests toolscreen_path_sanitize_tests toolscreen_background_fit_layout_tests toolscreen_startup_lifecycle_tests toolscreen_expression_parser_tests toolscreen_base64_tests toolscreen_cursor_decoder_tests toolscreen_mirror_content_scan_tests toolscreen_glsl_legacy_tests toolscreen_input_tests toolscreen_macos_input_tests
           - arch: arm64
             vs_arch: amd64_arm64
             configure_preset: ci-ninja-arm64
@@ -145,7 +145,10 @@ jobs:
           $stageDir = Join-Path $env:GITHUB_WORKSPACE "$env:TOOLSCREEN_BUNDLE_DIR/${{ matrix.arch }}"
           New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
 
-          foreach ($fileName in @('Toolscreen.dll', 'Toolscreen.pdb', '${{ matrix.logger_name }}.dll', '${{ matrix.logger_name }}.pdb')) {
+          $fileNames = @('Toolscreen.dll', 'Toolscreen.pdb', '${{ matrix.logger_name }}.dll', '${{ matrix.logger_name }}.pdb')
+          if ('${{ matrix.arch }}' -eq 'x64') { $fileNames += 'toolscreen-wrapper.exe' } # It also starts ARM64 Java.
+
+          foreach ($fileName in $fileNames) {
             $sourcePath = Join-Path $sourceDir $fileName
             if (-not (Test-Path -LiteralPath $sourcePath -PathType Leaf)) {
               throw "Expected native artifact not found: $sourcePath"
@@ -309,9 +312,10 @@ jobs:
           $arm64DllPath = (Resolve-Path 'out/native/arm64/Toolscreen-not-legal-for-speedruns.dll').Path
           $x64LoggerPath = (Resolve-Path 'out/native/x64/liblogger_x64-not-legal-for-speedruns.dll').Path
           $arm64LoggerPath = (Resolve-Path 'out/native/arm64/liblogger_arm64-not-legal-for-speedruns.dll').Path
+          $wrapperPath = (Resolve-Path 'out/native/x64/toolscreen-wrapper-not-legal-for-speedruns.exe').Path
           $macosPath = (Get-ChildItem 'out/package-macos/*.zip' -ErrorAction SilentlyContinue).FullName
 
-          cmake --preset ci-ninja-x64-packaging -DTOOLSCREEN_ENABLE_JAR_PACKAGING=ON -DTOOLSCREEN_ENABLE_EXE_PACKAGING=ON -DTOOLSCREEN_BUILD_DOWNLOADER_ARTIFACTS=OFF -DTOOLSCREEN_STAGE_LIBLOGGER_PDB=OFF -DTOOLSCREEN_PACKAGING_DLL_PATH="$x64DllPath" -DTOOLSCREEN_PACKAGING_LIBLOGGER_PATH="$x64LoggerPath" -DTOOLSCREEN_PACKAGING_X64_DLL_PATH="$x64DllPath" -DTOOLSCREEN_PACKAGING_ARM64_DLL_PATH="$arm64DllPath" -DTOOLSCREEN_PACKAGING_X64_LIBLOGGER_PATH="$x64LoggerPath" -DTOOLSCREEN_PACKAGING_ARM64_LIBLOGGER_PATH="$arm64LoggerPath" -DTOOLSCREEN_PACKAGING_MACOS_ZIP_PATH="$macosPath"
+          cmake --preset ci-ninja-x64-packaging -DTOOLSCREEN_ENABLE_JAR_PACKAGING=ON -DTOOLSCREEN_ENABLE_EXE_PACKAGING=ON -DTOOLSCREEN_BUILD_DOWNLOADER_ARTIFACTS=OFF -DTOOLSCREEN_STAGE_LIBLOGGER_PDB=OFF -DTOOLSCREEN_PACKAGING_DLL_PATH="$x64DllPath" -DTOOLSCREEN_PACKAGING_LIBLOGGER_PATH="$x64LoggerPath" -DTOOLSCREEN_PACKAGING_X64_DLL_PATH="$x64DllPath" -DTOOLSCREEN_PACKAGING_ARM64_DLL_PATH="$arm64DllPath" -DTOOLSCREEN_PACKAGING_X64_LIBLOGGER_PATH="$x64LoggerPath" -DTOOLSCREEN_PACKAGING_ARM64_LIBLOGGER_PATH="$arm64LoggerPath" -DTOOLSCREEN_PACKAGING_WRAPPER_PATH="$wrapperPath" -DTOOLSCREEN_PACKAGING_MACOS_ZIP_PATH="$macosPath"
 
       - name: Build installers
         shell: pwsh

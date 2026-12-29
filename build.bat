@@ -143,7 +143,7 @@ if errorlevel 1 (
 )
 
 echo Building x64 core payload with preset %X64_BUILD_PRESET%...
-cmake --build --preset %X64_BUILD_PRESET% --target Toolscreen
+cmake --build --preset %X64_BUILD_PRESET% --target Toolscreen toolscreen_wrapper
 if errorlevel 1 (
     set "FAILURE_STEP=Build x64 Toolscreen DLL"
     set "FAILURE_CODE=20"
@@ -233,7 +233,8 @@ cmake --preset %CONFIGURE_PRESET% ^
     -DTOOLSCREEN_PACKAGING_X64_DLL_PATH="%X64_TOOLSCREEN_DLL%" ^
     -DTOOLSCREEN_PACKAGING_ARM64_DLL_PATH="%ARM64_TOOLSCREEN_DLL%" ^
     -DTOOLSCREEN_PACKAGING_X64_LIBLOGGER_PATH="%X64_LIBLOGGER_DLL%" ^
-    -DTOOLSCREEN_PACKAGING_ARM64_LIBLOGGER_PATH="%ARM64_LIBLOGGER_DLL%"
+    -DTOOLSCREEN_PACKAGING_ARM64_LIBLOGGER_PATH="%ARM64_LIBLOGGER_DLL%" ^
+    -DTOOLSCREEN_PACKAGING_WRAPPER_PATH="%X64_ARTIFACT_DIR%\toolscreen-wrapper.exe"
 if errorlevel 1 (
     set "FAILURE_STEP=Configure universal packaging with preset %CONFIGURE_PRESET%"
     set "FAILURE_CODE=40"

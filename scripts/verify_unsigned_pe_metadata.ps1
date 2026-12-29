@@ -130,5 +130,10 @@ $loggerDll = Get-SingleArtifact -Root $artifactRoot -Pattern 'liblogger_*.dll' -
 Assert-Metadata -File $dll -ExpectedProductName 'Toolscreen' -ExpectedDescription 'Toolscreen hook DLL' -ExpectedOriginalFilename 'Toolscreen.dll' -ExpectedVersion $expectedToolscreenVersion
 # The published signed liblogger is older than the source between a version raise and the next Build Liblogger run.
 Assert-Metadata -File $loggerDll -ExpectedProductName 'liblogger' -ExpectedDescription 'LibLogger' -ExpectedOriginalFilename $loggerDll.Name -ExpectedVersion $expectedLibloggerVersion -WarnOnVersion
+# Only the x64 build has one.
+$wrapper = Get-ChildItem -Path $artifactRoot -File -Filter 'toolscreen-wrapper.exe'
+if ($wrapper) {
+    Assert-Metadata -File $wrapper -ExpectedProductName 'Toolscreen' -ExpectedDescription 'Toolscreen wrapper command' -ExpectedOriginalFilename 'toolscreen-wrapper.exe' -ExpectedVersion $expectedToolscreenVersion
+}
 
 Write-Host "Verified unsigned PE metadata for Toolscreen artifacts in '$artifactRoot'."
