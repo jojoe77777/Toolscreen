@@ -30,7 +30,7 @@ done
 exports="$(xcrun nm -gUj -arch all "$files/Toolscreen.dylib" | grep '^_' | sort -u | paste -sd' ' -)"
 [[ "$exports" == "_Agent_OnLoad _Agent_OnUnload" ]] || fail "Toolscreen.dylib exports: $exports"
 for arch in arm64 x86_64; do
-  xcrun nm -gUj -arch "$arch" "$files/liblogger.dylib" | grep -qx _Agent_OnLoad || fail "Java cannot load liblogger.dylib for $arch."
+  xcrun nm -gUj -arch "$arch" "$files/liblogger.dylib" | grep -x _Agent_OnLoad >/dev/null || fail "Java cannot load liblogger.dylib for $arch."
 done
 
 work="$(mktemp -d "${TMPDIR:-/tmp}/toolscreen-check.XXXXXX")"
@@ -55,7 +55,7 @@ env -u SDKROOT xcrun clang -dynamiclib -arch arm64 -arch x86_64 -o "$work/crash.
 # liblogger collects from the start and holds everything back until there is a window.
 check_liblogger() {
   local first
-  first="$(grep -nE 'Opening the window|LibLogger|moduleLoaded' "$work/output.txt" | cut -d: -f2- | head -n 2 | cut -c1-17 | paste -sd'|' -)"
+  first="$(grep -nE 'Opening the window|LibLogger|moduleLoaded' "$work/output.txt" | cut -d: -f2- | sed -n 1,2p | cut -c1-17 | paste -sd'|' -)"
   [[ "$first" == "Opening the windo|Running LibLogger" ]] || fail "liblogger did not wait for the window: $first"
   [[ "$(grep -c 'Running LibLogger' "$work/output.txt")" == 1 ]] || fail "liblogger did not start exactly once."
   for name in liblogger Toolscreen; do

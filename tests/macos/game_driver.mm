@@ -1,8 +1,10 @@
-// Sends real key presses and mouse events for scripts/macos/check_game.py, and finds the window of a game. For check_app.py it reads
+// Sends real key presses and mouse events for scripts/macos/check_game.py, finds the window of a game and films it. For check_app.py it reads
 // the texts of a program and presses its buttons by name.
 // The program that runs it needs the Accessibility permission.
 #import <AppKit/AppKit.h>
 #import <ApplicationServices/ApplicationServices.h>
+#import <CoreVideo/CoreVideo.h>
+#import <IOSurface/IOSurface.h>
 
 #include <csignal>
 #include <cstdio>
@@ -30,6 +32,7 @@ struct Modifier {
 constexpr Modifier kModifiers[] = {
     { "command", 55, kCGEventFlagMaskCommand },
     { "control", 59, kCGEventFlagMaskControl },
+    { "shift", 56, kCGEventFlagMaskShift },
 };
 
 void PostKey(CGKeyCode keyCode, bool down, CGEventFlags flags) {
@@ -37,6 +40,13 @@ void PostKey(CGKeyCode keyCode, bool down, CGEventFlags flags) {
     CGEventSetFlags(event, flags);
     Post(event);
     usleep(kHoldTime);
+}
+
+int HoldKey(CGKeyCode keyCode, int milliseconds) {
+    PostKey(keyCode, true, 0);
+    usleep(static_cast<useconds_t>(milliseconds) * 1000);
+    PostKey(keyCode, false, 0);
+    return 0;
 }
 
 int PressKey(CGKeyCode keyCode, const std::vector<std::string>& modifierNames) {
@@ -74,6 +84,39 @@ int Click(CGPoint position) {
     return 0;
 }
 
+// Without moving the pointer. 0: left, 1: right, 2: middle, 3 and 4: the ones at the side
+int PressMouseButton(int button) {
+    const CGEventType down = button == 0 ? kCGEventLeftMouseDown : button == 1 ? kCGEventRightMouseDown : kCGEventOtherMouseDown;
+    const CGEventType up = button == 0 ? kCGEventLeftMouseUp : button == 1 ? kCGEventRightMouseUp : kCGEventOtherMouseUp;
+    for (const CGEventType type : { down, up }) {
+        Post(CGEventCreateMouseEvent(nullptr, type, GetPointer(), static_cast<CGMouseButton>(button)));
+        usleep(kHoldTime);
+    }
+    return 0;
+}
+
+int Scroll(int lines) {
+    Post(CGEventCreateScrollWheelEvent(nullptr, kCGScrollEventUnitLine, 1, lines));
+    usleep(kHoldTime);
+    return 0;
+}
+
+int Drag(CGPoint from, CGPoint to) {
+    constexpr int kSteps = 20;
+    Post(CGEventCreateMouseEvent(nullptr, kCGEventMouseMoved, from, kCGMouseButtonLeft));
+    usleep(kHoldTime);
+    Post(CGEventCreateMouseEvent(nullptr, kCGEventLeftMouseDown, from, kCGMouseButtonLeft));
+    usleep(kHoldTime);
+    for (int step = 1; step <= kSteps; ++step) {
+        const CGPoint point = CGPointMake(from.x + (to.x - from.x) * step / kSteps, from.y + (to.y - from.y) * step / kSteps);
+        Post(CGEventCreateMouseEvent(nullptr, kCGEventLeftMouseDragged, point, kCGMouseButtonLeft));
+        usleep(16'000);
+    }
+    usleep(kHoldTime);
+    Post(CGEventCreateMouseEvent(nullptr, kCGEventLeftMouseUp, to, kCGMouseButtonLeft));
+    return 0;
+}
+
 // As a real mouse, which reports how far it moved. A game that hides the cursor reads only that.
 int Move(int x, int y) {
     constexpr int kSteps = 20;
@@ -97,9 +140,9 @@ int PrintWindow(pid_t process) {
     CGRect largest = CGRectZero;
     int number = 0;
     for (NSDictionary* window in windows) {
-        // Normal windows, and dialogs that stay in front
+        // Normal windows, dialogs that stay in front, and a full screen, which is one layer above the menu bar
         const int layer = [window[(__bridge NSString*)kCGWindowLayer] intValue];
-        if ([window[(__bridge NSString*)kCGWindowOwnerPID] intValue] != process || layer < 0 || layer > kCGModalPanelWindowLevel) continue;
+        if ([window[(__bridge NSString*)kCGWindowOwnerPID] intValue] != process || layer < 0 || layer > CGWindowLevelForKey(kCGMainMenuWindowLevelKey) + 1) continue;
         CGRect bounds;
         if (!CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)window[(__bridge NSString*)kCGWindowBounds], &bounds)) continue;
         if (bounds.size.width * bounds.size.height <= largest.size.width * largest.size.height) continue;
@@ -260,6 +303,42 @@ int ShowPanel(NSString* title) {
     return 0;
 }
 
+// Films a square of the screen, and prints the mean red, green and blue of each new frame.
+int Film(CGRect area, int milliseconds) {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    constexpr size_t kSize = 16;
+    NSDictionary* const options = @{
+        (__bridge id)kCGDisplayStreamSourceRect : (__bridge_transfer id)CGRectCreateDictionaryRepresentation(area),
+        (__bridge id)kCGDisplayStreamShowCursor : @NO,
+        (__bridge id)kCGDisplayStreamMinimumFrameTime : @0,
+    };
+    const dispatch_queue_t queue = dispatch_queue_create("film", DISPATCH_QUEUE_SERIAL);
+    const CGDisplayStreamRef stream = CGDisplayStreamCreateWithDispatchQueue(
+        CGMainDisplayID(), kSize, kSize, kCVPixelFormatType_32BGRA, (__bridge CFDictionaryRef)options, queue,
+        ^(CGDisplayStreamFrameStatus status, uint64_t, IOSurfaceRef surface, CGDisplayStreamUpdateRef) {
+            if (status != kCGDisplayStreamFrameStatusFrameComplete || !surface) { return; }
+            IOSurfaceLock(surface, kIOSurfaceLockReadOnly, nullptr);
+            const auto* const pixels = static_cast<const uint8_t*>(IOSurfaceGetBaseAddress(surface));
+            const size_t rowBytes = IOSurfaceGetBytesPerRow(surface);
+            size_t sums[3] = {};
+            for (size_t y = 0; y < kSize; ++y) {
+                for (size_t x = 0; x < kSize; ++x) {
+                    for (size_t channel = 0; channel < 3; ++channel) { sums[channel] += pixels[y * rowBytes + x * 4 + channel]; }
+                }
+            }
+            IOSurfaceUnlock(surface, kIOSurfaceLockReadOnly, nullptr);
+            std::printf("%zu %zu %zu\n", sums[2] / (kSize * kSize), sums[1] / (kSize * kSize), sums[0] / (kSize * kSize));
+        });
+    if (!stream || CGDisplayStreamStart(stream) != kCGErrorSuccess) { return 1; }
+    usleep(static_cast<useconds_t>(milliseconds) * 1000);
+    CGDisplayStreamStop(stream);
+    dispatch_sync(queue, ^{});
+    std::fflush(stdout);
+    std::_Exit(0); // Without waiting for the stream
+#pragma clang diagnostic pop
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -271,11 +350,16 @@ int main(int argc, char** argv) {
         if (command == "window" && argc == 3) return PrintWindow(number(2));
         if (command == "key" && argc >= 3) return PressKey(static_cast<CGKeyCode>(number(2)), { argv + 3, argv + argc });
         if (command == "click" && argc == 4) return Click(CGPointMake(number(2), number(3)));
+        if (command == "hold" && argc == 4) return HoldKey(static_cast<CGKeyCode>(number(2)), number(3));
+        if (command == "button" && argc == 3) return PressMouseButton(number(2));
+        if (command == "scroll" && argc == 3) return Scroll(number(2));
+        if (command == "drag" && argc == 6) return Drag(CGPointMake(number(2), number(3)), CGPointMake(number(4), number(5)));
         if (command == "move" && argc == 4) return Move(number(2), number(3));
+        if (command == "film" && argc == 6) return Film(CGRectMake(number(2), number(3), number(4), number(4)), number(5));
         if (command == "texts" && argc == 3) return PrintTexts(number(2));
         if (command == "panel" && argc == 3) return ShowPanel(@(argv[2]));
         if (command == "press" && argc == 4) return PressButton(number(2), @(argv[3]));
-        std::fprintf(stderr, "Usage: toolscreen_game_driver status | order | window <pid> | texts <pid> | press <pid> <title> | key <key code> [command|control]... | click <x> <y> | move <x> <y> | panel <title>\n");
+        std::fprintf(stderr, "Usage: toolscreen_game_driver status | order | window <pid> | texts <pid> | press <pid> <title> | key <key code> [command|control]... | click <x> <y> | move <x> <y> | hold <key code> <ms> | button <number> | scroll <lines> | drag <x> <y> <x> <y> | film <x> <y> <size> <ms> | panel <title>\n");
         return 64;
     }
 }

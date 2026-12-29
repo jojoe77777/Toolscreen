@@ -157,7 +157,7 @@ Install Xcode 26 or newer and a JDK, run `brew install cmake ninja`, and then:
 - `./build-macos.sh debug` builds for this Mac's processor only
 - `./build-macos.sh --test --package` also runs the tests and writes the zip file to `out/package-macos/`
 
-Set `TOOLSCREEN_CODESIGN_IDENTITY` to sign the package with your own certificate. `scripts/macos/check_package.sh <package folder> <java home>` checks a package and loads it into Java. `scripts/macos/check_game.py` plays Minecraft 1.16.1 with it: it switches modes, opens the settings, creates a world and checks pictures of the window. `scripts/macos/check_app.py` presses the buttons of `Toolscreen.app`, updates included. GitHub runs all three for every build and keeps the pictures for 7 days.
+Set `TOOLSCREEN_CODESIGN_IDENTITY` to sign the package with your own certificate. `scripts/macos/check_package.sh <package folder> <java home>` checks a package and loads it into Java. `scripts/macos/check_game.py` plays Minecraft 1.16.1 with it: it switches modes, opens the settings, creates a world and checks pictures of the window. `scripts/macos/check_features.py` tests the features one group at a time, also with Minecraft 1.8.9, 26.3 and 26.4.1; run it on your own Mac, because GitHub does not. `scripts/macos/check_app.py` presses the buttons of `Toolscreen.app`, updates included. GitHub runs `check_package.sh`, `check_game.py` and `check_app.py` for every build and keeps the pictures for 7 days.
 
 The app looks for updates in the latest release on GitHub. It needs the zip file of the package there, with its name unchanged: `Toolscreen-<version>-macos.zip`. A release without one leaves the Macs on their version.
 

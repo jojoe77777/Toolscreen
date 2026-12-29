@@ -145,7 +145,8 @@ def choose_downloads(version, newer_version, architecture):
         if is_lwjgl(library) and library["name"].split(":")[1] in modules and library["name"].split(":")[3:] in kinds:
             libraries.append(library)
     # A library with natives lists its jar a second time.
-    jars = {library["downloads"]["artifact"]["path"]: library["downloads"]["artifact"] for library in libraries}
+    artifacts = [library["downloads"]["artifact"] for library in libraries if "artifact" in library["downloads"]]
+    jars = {artifact["path"]: artifact for artifact in artifacts}
     natives = [library["downloads"]["classifiers"][library["natives"]["osx"]] for library in libraries if "osx" in library.get("natives", {})]
     return list(jars.values()), natives
 
@@ -157,7 +158,7 @@ def is_needed_asset(name):
     return not name.startswith(("minecraft/sounds/", "minecraft/lang/", "realms/lang/")) or name.endswith("/en_us.json")
 
 
-def download_game(folder, architecture):
+def download_game(folder, architecture, game_version=VERSION, lwjgl_version=LWJGL_VERSION):
     """Returns the class path, the folder with the native libraries and the name of the asset index."""
     manifest_path = folder / "manifest.json"
     folder.mkdir(parents=True, exist_ok=True)
@@ -168,8 +169,8 @@ def download_game(folder, architecture):
     def read_version(name):
         return json.loads(fetch(versions[name]["url"], folder / f"{name}.json", versions[name]["sha1"]).read_text())
 
-    version = read_version(VERSION)
-    jars, natives = choose_downloads(version, read_version(LWJGL_VERSION), architecture)
+    version = read_version(game_version)
+    jars, natives = choose_downloads(version, read_version(lwjgl_version), architecture)
 
     index = version["assetIndex"]
     index_path = fetch(index["url"], folder / "assets/indexes" / f"{index['id']}.json", index["sha1"])
@@ -177,7 +178,7 @@ def download_game(folder, architecture):
     hashes = {entry["hash"] for name, entry in objects.items() if is_needed_asset(name)}
 
     client = version["downloads"]["client"]
-    jobs = [(client["url"], folder / "client.jar", client["sha1"])]
+    jobs = [(client["url"], folder / f"client-{game_version}.jar", client["sha1"])]
     jobs += [(jar["url"], folder / "libraries" / jar["path"], jar["sha1"]) for jar in jars + natives]
     jobs += [(f"https://resources.download.minecraft.net/{sha1[:2]}/{sha1}", folder / "assets/objects" / sha1[:2] / sha1, sha1)
              for sha1 in sorted(hashes)]
@@ -192,7 +193,7 @@ def download_game(folder, architecture):
             for name in archive.namelist():
                 if name.endswith((".dylib", ".jnilib")):
                     (natives_folder / Path(name).name).write_bytes(archive.read(name))
-    return [folder / "client.jar"] + [folder / "libraries" / jar["path"] for jar in jars], natives_folder, index["id"]
+    return [folder / f"client-{game_version}.jar"] + [folder / "libraries" / jar["path"] for jar in jars], natives_folder, index["id"]
 
 
 def write_square(path):
@@ -227,6 +228,9 @@ class Picture:
         for row in self.rows[int(count * top):int(count * bottom)]:
             yield from row[int(len(row) * left):int(len(row) * right)]
 
+    def pixel(self, x, y):
+        return self.rows[int(y) // 2][int(x) // 2]
+
     def count(self, color, area=(0, 0, 1, 1)):
         """The number of real pixels close to a color. A display profile shifts colors a little."""
         return 4 * sum(all(abs(a - b) <= 70 for a, b in zip(pixel, color)) for pixel in self.part(*area))
@@ -248,6 +252,12 @@ def difference(first, second, area=(0, 0, 1, 1)):
 # --- The game ---
 
 class Game:
+    version, lwjgl_version = VERSION, LWJGL_VERSION
+    options = OPTIONS
+    java_arguments, game_arguments = ("-XstartOnFirstThread",), ()
+    window_library = "libglfw.dylib"
+    atlas = "textures/atlas/blocks.png-atlas"
+
     def __init__(self, architecture, package, java_home, tests, output):
         self.architecture, self.package, self.java_home, self.tests, self.output = architecture, package, java_home, tests, output
         self.folder = output / "game"
@@ -299,23 +309,25 @@ class Game:
         return CONFIG.replace("IMAGE_PATH", str(self.output / "square.png"))
 
     def start(self):
-        class_path, natives, asset_index = download_game(self.output.parent / "minecraft", self.architecture)
+        class_path, natives, asset_index = download_game(self.output.parent / "minecraft", self.architecture, self.version, self.lwjgl_version)
         shutil.rmtree(self.folder, ignore_errors=True)
         self.toolscreen.mkdir(parents=True)  # Toolscreen then keeps its settings here
         write_square(self.output / "square.png")
         (self.toolscreen / "config.toml").write_text(self.settings())
-        (self.folder / "options.txt").write_text(OPTIONS)
+        (self.folder / "options.txt").write_text(self.options)
         command = [
             next(self.package.rglob("toolscreen-wrapper")), self.java_home / "bin/java", f"-agentpath:{self.tests / 'software_opengl.dylib'}",
-            "-XstartOnFirstThread", "-Xmx2G",
+            "-Xmx2G", *self.java_arguments,
             f"-Djava.library.path={natives}", "-cp", ":".join(map(str, class_path)), "net.minecraft.client.main.Main",
-            "--username", "Player", "--version", VERSION, "--gameDir", self.folder, "--assetsDir", self.output.parent / "minecraft/assets",
+            "--username", "Player", "--version", self.version, "--gameDir", self.folder, "--assetsDir", self.output.parent / "minecraft/assets",
             "--assetIndex", asset_index, "--uuid", "0" * 32, "--accessToken", "0", "--userType", "legacy", "--versionType", "release",
-            "--width", WIDTH, "--height", HEIGHT,
+            "--width", WIDTH, "--height", HEIGHT, *self.game_arguments,
         ]
         self.console = open(self.output / "console.log", "wb")
-        self.process = subprocess.Popen(list(map(str, command)), cwd=self.folder, stdin=subprocess.DEVNULL, stdout=self.console,
-                                        stderr=subprocess.STDOUT)
+        self.process = self.launch(list(map(str, command)))
+
+    def launch(self, command):
+        return subprocess.Popen(command, cwd=self.folder, stdin=subprocess.DEVNULL, stdout=self.console, stderr=subprocess.STDOUT)
 
     def window(self):
         values = self.drive("window", self.process.pid).split()
@@ -394,16 +406,19 @@ class Game:
     def look_around(self, when, x, y):
         self.drive("move", 20, 0)  # The game ignores the first event after it hides the cursor
         time.sleep(0.5)
+        first = self.capture()
+        time.sleep(1)
         before = self.capture()
+        still = difference(first, before)
         self.drive("move", x, y)
         time.sleep(1)
         changed = difference(before, self.capture())
-        self.expect(changed > 0.2, f"{when}: the mouse turns the camera ({changed:.0%} changed)")
+        self.expect(changed > 0.1 + 2 * still, f"{when}: the mouse turns the camera ({changed:.0%} changed, {still:.0%} without it)")
 
     def reach_title(self):
         self.need("the game shows its window", 120, self.window)
         self.need("Toolscreen is active", 60, lambda: "Toolscreen is active" in self.toolscreen_log())
-        self.need("the title screen shows", 180, lambda: "textures/atlas/blocks.png-atlas" in self.game_log() and not self.capture().is_plain(), 2)
+        self.need("the title screen shows", 180, lambda: self.atlas in self.game_log() and not self.capture().is_plain(), 2)
         time.sleep(5)  # It fades in
         _, left, top, width, _ = self.need_window()
         self.drive("click", left + width // 2, top + 10)  # The title bar, so that the game has the focus
@@ -443,15 +458,18 @@ class Game:
             self.expect(False, "the game ends within 60 s")
         self.expect("Saving chunks" in self.game_log(), "it saved the world")
 
+    def java_output(self):
+        return self.game_log()
+
     def check_logs(self):
         log = self.toolscreen_log()
         errors = [line for line in log.splitlines() if "ERROR" in line or "FATAL" in line]
         self.expect(not errors, "Toolscreen logs no error" + "".join(f"\n  {line}" for line in errors[:10]))
         # liblogger waits for the window, because output from before is not in this file.
-        modules = [line.split("moduleLoaded ")[1].split()[0] for line in self.game_log().splitlines() if "moduleLoaded " in line]
+        modules = [line.split("moduleLoaded ")[1].split()[0] for line in self.java_output().splitlines() if "moduleLoaded " in line]
         paths = [base64.b64decode(module).decode() for module in modules]
-        self.expect("Running LibLogger" in self.game_log(), "latest.log has the start of liblogger")
-        missing = [name for name in ("java", "libjvm.dylib", "liblogger.dylib", "Toolscreen.dylib", "libglfw.dylib")
+        self.expect("Running LibLogger" in self.java_output(), "latest.log has the start of liblogger")
+        missing = [name for name in ("java", "libjvm.dylib", "liblogger.dylib", "Toolscreen.dylib", self.window_library)
                    if not any(path.endswith(f"/{name}") for path in paths)]
         self.expect(not missing and len(paths) == self.read_log(self.output / "console.log").count("moduleLoaded "),
                     f"and all {len(paths)} modules, without: {missing}")
