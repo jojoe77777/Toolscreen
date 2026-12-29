@@ -4,11 +4,13 @@
 
 #include "common/utils.h"
 #include "platform/lifecycle.h"
+#include "platform/macos/distant_viewport.h"
 #include "platform/macos/guard.h"
 #include "platform/macos/input_callbacks.h"
 #include "platform/macos/tracked_window.h"
 #include "platform/macos/window_internal.h"
 #include "platform/timing.h"
+#include "render/opengl_frame.h"
 #include "render/vulkan/vulkan_hooks.h"
 
 #include <dispatch/dispatch.h>
@@ -111,6 +113,12 @@ EventWaitScope::~EventWaitScope() { g_wake.store(nullptr); }
 void BeginEventPump() {
     if (g_pumpDepth++ > 0) { return; }
     @autoreleasepool {
+        // Minecraft reads its events between the last drawing and the swap, and a change of the mode deletes the picture there.
+        if (HasDistantGameViewport()) {
+            RunNoThrowObjC("the picture before an event pump", [] {
+                if (PrepareOpenGlRenderer()) { FixDistantGameViewport(); }
+            });
+        }
         RunNoThrowObjC("the start of an event pump", [] { OnEventPumpStart(); });
     }
 }

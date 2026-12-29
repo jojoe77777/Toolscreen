@@ -1,4 +1,5 @@
 #include "platform/gl_platform.h"
+#include "platform/macos/distant_viewport.h"
 #include "platform/macos/guard.h"
 #include "platform/macos/symbol_hooks.h"
 #include "render/game_viewport.h"
@@ -21,9 +22,14 @@ GlBlitFramebufferFn s_blitFramebufferExt;
 // A Vulkan game never gets here, although it can open an OpenGL window for a moment.
 bool IsActive() { return GetRenderBackend() == RenderBackend::OpenGL; }
 
+void SetViewport(GLint x, GLint y, GLsizei width, GLsizei height) {
+    s_viewport(x, y, width, height);
+    RememberGameViewport(x, y, width, height);
+}
+
 // OnGameViewport and OnGameBlitFramebuffer call the real function as their last step, so it has not run when they throw.
 void ViewportWrapper(GLint x, GLint y, GLsizei width, GLsizei height) {
-    if (IsActive() && RunNoThrow("glViewport", [&] { OnGameViewport(s_viewport, x, y, width, height); })) { return; }
+    if (IsActive() && RunNoThrow("glViewport", [&] { OnGameViewport(&SetViewport, x, y, width, height); })) { return; }
     s_viewport(x, y, width, height);
 }
 
@@ -31,6 +37,12 @@ template <GlBlitFramebufferFn& Real>
 void BlitFramebufferWrapper(GLint srcX0, GLint srcY0, GLint srcX1, GLint srcY1, GLint dstX0, GLint dstY0, GLint dstX1, GLint dstY1,
                             GLbitfield mask, GLenum filter) {
     if (IsActive() && RunNoThrow("glBlitFramebuffer", [&] {
+            if (HasDistantGameViewport() && (mask & GL_COLOR_BUFFER_BIT) != 0) {
+                GLint framebuffer = 0;
+                glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &framebuffer);
+                // The game copies its picture to the window, and does not need the viewport for it.
+                if (framebuffer == 0) { ForgetGameViewport(); }
+            }
             OnGameBlitFramebuffer(Real, srcX0, srcY0, srcX1, srcY1, dstX0, dstY0, dstX1, dstY1, mask, filter);
         })) {
         return;

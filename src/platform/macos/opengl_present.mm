@@ -2,6 +2,7 @@
 
 #include "common/utils.h"
 #include "gui/gui.h"
+#include "platform/macos/distant_viewport.h"
 #include "platform/macos/guard.h"
 #include "platform/macos/main_thread.h"
 #include "platform/macos/method_replacement.h"
@@ -39,11 +40,13 @@ template <typename Present> void DrawAndPresent(const PresentScope& scope, void*
                 if (!ChooseGameWindow(libraryWindow) || !FindListedWindow(libraryWindow, window)) { return; }
                 StartOpenGlFrame(frame);
                 if (!PrepareOpenGlRenderer()) { return; }
+                FixDistantGameViewport();
                 drawn = DrawOpenGlFrame(frame, window.window);
                 if (drawn) { MarkOpenGlPresent(frame); }
             });
         }
     }
+    ForgetGameViewport();
     present();
     if (drawn) { RunNoThrow("the frame after the present", [&] { FinishOpenGlFrame(frame); }); }
 }

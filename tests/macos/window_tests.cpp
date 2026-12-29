@@ -12,6 +12,7 @@
 #include "platform/input_settings.h"
 #include "platform/lifecycle.h"
 #include "platform/macos/cursor_control.h"
+#include "platform/macos/distant_viewport.h"
 #include "platform/macos/import_rebinding.h"
 #include "platform/macos/input_callbacks.h"
 #include "platform/macos/main_thread.h"
@@ -158,6 +159,9 @@ void lifecycle::RetryHeldConfig(bool lastAttempt) {
 bool VulkanHooks::WarnIfGameVulkanWasMissed(bool, std::chrono::steady_clock::time_point) { return false; }
 
 void StartOpenGlFrame(OpenGlFrame&) { Event("start"); }
+void platform::macos::ForgetGameViewport() {}
+bool platform::macos::HasDistantGameViewport() { return false; }
+void platform::macos::FixDistantGameViewport() {}
 bool PrepareOpenGlRenderer() { return true; }
 bool DrawOpenGlFrame(OpenGlFrame&, platform::WindowHandle window) {
     if (g_throwInFrame) { throw std::runtime_error("frame"); }
