@@ -7,6 +7,7 @@ The game gets the LWJGL of a newer version, as launchers do for Apple Silicon. I
 game come from Mojang's servers and need no account. The output folder gets the pictures and the logs. The program that runs
 this needs the Accessibility and Screen Recording permissions, and nobody may use the Mac meanwhile.
 """
+import base64
 import hashlib
 import json
 import shutil
@@ -446,6 +447,14 @@ class Game:
         log = self.toolscreen_log()
         errors = [line for line in log.splitlines() if "ERROR" in line or "FATAL" in line]
         self.expect(not errors, "Toolscreen logs no error" + "".join(f"\n  {line}" for line in errors[:10]))
+        # liblogger waits for the window, because output from before is not in this file.
+        modules = [line.split("moduleLoaded ")[1].split()[0] for line in self.game_log().splitlines() if "moduleLoaded " in line]
+        paths = [base64.b64decode(module).decode() for module in modules]
+        self.expect("Running LibLogger" in self.game_log(), "latest.log has the start of liblogger")
+        missing = [name for name in ("java", "libjvm.dylib", "liblogger.dylib", "Toolscreen.dylib", "libglfw.dylib")
+                   if not any(path.endswith(f"/{name}") for path in paths)]
+        self.expect(not missing and len(paths) == self.read_log(self.output / "console.log").count("moduleLoaded "),
+                    f"and all {len(paths)} modules, without: {missing}")
         reports = [*self.folder.glob("hs_err*"), *self.folder.glob("crash-reports/*")]
         self.expect(not reports, "no crash report" + "".join(f"\n{path.read_text(errors='replace')[:3000]}" for path in reports[:1]))
 

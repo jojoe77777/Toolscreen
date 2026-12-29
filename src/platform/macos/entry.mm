@@ -70,8 +70,7 @@ void LogInactiveCopy(const std::string& ownPath) {
     ReleaseLatestLogSession(session);
 }
 
-// The wrapper lets Java load liblogger before Toolscreen. This is for Java arguments that name only Toolscreen. Load it last:
-// it calls Java 5 seconds later, and Java 8 says that the JVM exists while Agent_OnLoad still runs.
+// The wrapper lets Java load liblogger before Toolscreen. This is for Java arguments that name only Toolscreen.
 void LoadLibLogger() {
     if (!FindLibrary("liblogger.dylib").empty()) return;
     Log("[STARTUP] Toolscreen loads liblogger, because the Java arguments do not. Add -agentpath for it in front of the one for Toolscreen.");

@@ -1,9 +1,9 @@
 #include "base64.h"
 
 #include <jni.h>
-#include <jvmti.h>
 
 #include <CoreFoundation/CoreFoundation.h>
+#include <CoreGraphics/CoreGraphics.h>
 #include <Security/Security.h>
 #include <CommonCrypto/CommonDigest.h>
 
@@ -28,41 +28,29 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <unistd.h>
 #include <unordered_set>
 #include <vector>
-
-struct ModuleInfo {
-	std::string path;
-	std::string hash;
-	std::string signerName;
-	std::string importedModules;
-};
 
 using PtrJNI_GetCreatedJavaVMs = jint(JNICALL*)(JavaVM**, jsize, jsize*);
 
 #ifndef LIBLOGGER_VERSION_STR
-#define LIBLOGGER_VERSION_STR "1.1.2"
+#define LIBLOGGER_VERSION_STR "1.1.3"
 #endif
 static constexpr std::string_view kLibLoggerVersion = LIBLOGGER_VERSION_STR;
 static constexpr uintmax_t kMaxAnalyzedModuleSize = 512ULL * 1024ULL * 1024ULL;
 
-static std::atomic<bool> g_initializationStarted(false);
-static std::atomic<bool> g_scannerThreadShouldRun(false);
-static std::atomic<bool> g_addImageCallbackRegistered(false);
-static std::atomic<bool> g_isJavaStarting(false);
+static std::atomic<bool> g_shouldRun(false);
 
-// The threads can outlive the exit handlers, so nothing here is destroyed.
+// The thread can outlive the exit handlers, so nothing here is destroyed.
 [[clang::no_destroy]] static std::unordered_set<std::string> g_knownModules;
-[[clang::no_destroy]] static std::mutex g_knownModulesMutex;
 [[clang::no_destroy]] static std::unordered_set<std::string> g_seenHashes;
-[[clang::no_destroy]] static std::mutex g_seenHashesMutex;
 
 [[clang::no_destroy]] static std::mutex g_pendingModulesMutex;
 [[clang::no_destroy]] static std::condition_variable g_pendingModulesCondition;
 [[clang::no_destroy]] static std::deque<std::string> g_pendingModules;
 
-[[clang::no_destroy]] static std::thread g_initializationThread;
-[[clang::no_destroy]] static std::thread g_scannerThread;
+[[clang::no_destroy]] static std::thread g_thread;
 
 JavaVM* GetJavaVM() {
 	auto getCreatedJavaVMs = reinterpret_cast<PtrJNI_GetCreatedJavaVMs>(dlsym(RTLD_DEFAULT, "JNI_GetCreatedJavaVMs"));
@@ -79,15 +67,28 @@ JavaVM* GetJavaVM() {
 	return jvm;
 }
 
-JavaVM* WaitForJavaVM() {
-	while (g_scannerThreadShouldRun.load()) {
-		if (JavaVM* jvm = GetJavaVM()) {
-			return jvm;
-		}
-		std::this_thread::sleep_for(std::chrono::milliseconds(100));
+// Java runs the game's code by the time that the game has a window, and Minecraft writes System.out to latest.log then.
+static bool HasWindow() {
+	// The window list would connect Java to the window server. NSApp exists once the game has done that itself.
+	const auto application = static_cast<void* const*>(dlsym(RTLD_DEFAULT, "NSApp"));
+	if (application == nullptr || *application == nullptr) {
+		return false;
 	}
 
-	return nullptr;
+	// All windows, because one on another desktop is not on screen.
+	const CFArrayRef windows = CGWindowListCopyWindowInfo(kCGWindowListOptionAll, kCGNullWindowID);
+	if (windows == nullptr) {
+		return false;
+	}
+	bool found = false;
+	for (CFIndex index = 0; index < CFArrayGetCount(windows) && !found; ++index) {
+		const auto window = static_cast<CFDictionaryRef>(CFArrayGetValueAtIndex(windows, index));
+		const auto owner = static_cast<CFNumberRef>(CFDictionaryGetValue(window, kCGWindowOwnerPID));
+		int processId = 0;
+		found = owner != nullptr && CFNumberGetValue(owner, kCFNumberIntType, &processId) && processId == getpid();
+	}
+	CFRelease(windows);
+	return found;
 }
 
 void SetCurrentThreadName(const char* threadName) {
@@ -207,10 +208,6 @@ void LogToMinecraft(const std::string& message) {
 	if (needsDetach) {
 		jvm->DetachCurrentThread();
 	}
-}
-
-void LogStatusToMinecraft(const std::string& message) {
-	LogToMinecraft(std::string("[LibLogger] ") + message);
 }
 
 static uint32_t MaybeSwap32(uint32_t value, bool shouldSwap) {
@@ -565,196 +562,91 @@ static bool IsValidSha512(const std::string& hash) {
 		});
 }
 
-static void LogModuleToMinecraft(const ModuleInfo& info) {
-	std::string hash = info.hash;
+// Empty when there is nothing to log.
+static std::string DescribeModule(const std::string& modulePath) {
+	if (!g_knownModules.insert(modulePath).second || !IsMachOFile(modulePath)) {
+		return "";
+	}
+
+	std::string hash = CalculateSHA512(modulePath);
+	if (IsValidSha512(hash) && !g_seenHashes.insert(hash).second) {
+		return "";
+	}
 	std::replace(hash.begin(), hash.end(), ' ', '_'); // Failure texts must stay one field.
-	const std::string formattedMessage =
-		"moduleLoaded " + Base64Encode(info.path) + " " + hash + " " +
-		Base64Encode(info.signerName) + " " + EncodeImportsList(info.importedModules);
-	LogToMinecraft(formattedMessage);
+
+	return "moduleLoaded " + Base64Encode(modulePath) + " " + hash + " " + Base64Encode(GetSignerName(modulePath)) + " " +
+		EncodeImportsList(GetImportedModules(modulePath));
 }
 
-static void ProcessModulePath(const std::string& modulePath) {
-	if (modulePath.empty() || !IsMachOFile(modulePath)) {
-		return;
-	}
-
-	const std::string hash = CalculateSHA512(modulePath);
-	if (IsValidSha512(hash)) {
-		std::lock_guard<std::mutex> lock(g_seenHashesMutex);
-		if (!g_seenHashes.insert(hash).second) {
-			return;
-		}
-	}
-
-	ModuleInfo info;
-	info.path = modulePath;
-	info.hash = hash;
-	info.signerName = GetSignerName(modulePath);
-	info.importedModules = GetImportedModules(modulePath);
-	LogModuleToMinecraft(info);
-}
-
-static void EnqueueModulePath(const std::string& modulePath) {
-	if (modulePath.empty() || !g_scannerThreadShouldRun.load()) {
+static void ImageLoadCallback(const mach_header* header, intptr_t) {
+	Dl_info info = {};
+	if (!g_shouldRun.load() || !header || dladdr(header, &info) == 0 || !info.dli_fname || info.dli_fname[0] == '\0') {
 		return;
 	}
 
 	{
 		std::lock_guard<std::mutex> lock(g_pendingModulesMutex);
-		g_pendingModules.push_back(modulePath);
+		g_pendingModules.push_back(info.dli_fname);
 	}
 	g_pendingModulesCondition.notify_one();
 }
 
-static void HandleQueuedModule(const std::string& modulePath) {
-	if (modulePath.empty()) {
-		return;
-	}
-
-	{
-		std::lock_guard<std::mutex> lock(g_knownModulesMutex);
-		if (!g_knownModules.insert(modulePath).second) {
-			return;
-		}
-	}
-
-	ProcessModulePath(modulePath);
-}
-
-static std::vector<std::string> CollectLoadedModules() {
-	std::vector<std::string> modules;
-	const uint32_t imageCount = _dyld_image_count();
-	modules.reserve(imageCount);
-
-	for (uint32_t index = 0; index < imageCount; ++index) {
-		const char* imageName = _dyld_get_image_name(index);
-		if (imageName && imageName[0] != '\0') {
-			modules.emplace_back(imageName);
-		}
-	}
-
-	return modules;
-}
-
-static void RecordBaselineModules() {
-	for (const auto& modulePath : CollectLoadedModules()) {
-		EnqueueModulePath(modulePath);
-	}
-}
-
-static void ScannerThreadMain() {
+// Collects from the start, and logs once the game has a window.
+static void RunLibLogger() {
 	SetCurrentThreadName("LibLogger");
+	_dyld_register_func_for_add_image(ImageLoadCallback); // Also reports what is loaded already.
 
-	while (g_scannerThreadShouldRun.load()) {
-		std::deque<std::string> modulesToProcess;
+	std::vector<std::string> messages;
+	messages.push_back(std::string("Running LibLogger v") + std::string(kLibLoggerVersion) + " for verification purposes");
+	bool canLog = false;
+	while (true) {
+		std::string modulePath;
 		{
+			const auto hasWork = []() { return !g_shouldRun.load() || !g_pendingModules.empty(); };
 			std::unique_lock<std::mutex> lock(g_pendingModulesMutex);
-			g_pendingModulesCondition.wait(lock, []() {
-				return !g_scannerThreadShouldRun.load() || !g_pendingModules.empty();
-			});
-
-			if (!g_scannerThreadShouldRun.load() && g_pendingModules.empty()) {
-				break;
+			if (canLog) {
+				g_pendingModulesCondition.wait(lock, hasWork);
+			} else {
+				g_pendingModulesCondition.wait_for(lock, std::chrono::milliseconds(100), hasWork);
 			}
-
-			modulesToProcess.swap(g_pendingModules);
+			if (!g_shouldRun.load()) {
+				return;
+			}
+			if (!g_pendingModules.empty()) {
+				modulePath = std::move(g_pendingModules.front());
+				g_pendingModules.pop_front();
+			}
 		}
 
-		for (const auto& modulePath : modulesToProcess) {
-			if (!g_scannerThreadShouldRun.load()) {
-				break;
+		if (!modulePath.empty()) {
+			std::string message = DescribeModule(modulePath);
+			if (!message.empty()) {
+				messages.push_back(std::move(message));
 			}
-			HandleQueuedModule(modulePath);
+		}
+
+		canLog = canLog || (GetJavaVM() != nullptr && HasWindow());
+		if (canLog) {
+			for (const std::string& message : messages) {
+				LogToMinecraft(message);
+			}
+			messages.clear();
 		}
 	}
-}
-
-static void ImageLoadCallback(const mach_header* header, intptr_t vmaddrSlide) {
-	(void)vmaddrSlide;
-
-	if (!g_scannerThreadShouldRun.load()) {
-		return;
-	}
-
-	Dl_info info = {};
-	if (header && dladdr(header, &info) != 0 && info.dli_fname != nullptr) {
-		EnqueueModulePath(info.dli_fname);
-	}
-}
-
-void InitialScanMain() {
-	SetCurrentThreadName("LibLogger");
-
-	JavaVM* jvm = WaitForJavaVM();
-	if (!jvm) {
-		LogStatusToMinecraft("JVM was not found before initialization stopped");
-		return;
-	}
-
-	for (int step = 0; step < 50 && g_scannerThreadShouldRun.load(); ++step) {
-		std::this_thread::sleep_for(std::chrono::milliseconds(100));
-	}
-	while (g_isJavaStarting.load() && g_scannerThreadShouldRun.load()) {
-		std::this_thread::sleep_for(std::chrono::milliseconds(100));
-	}
-	if (!g_scannerThreadShouldRun.load()) {
-		return;
-	}
-
-	LogToMinecraft(std::string("Running LibLogger v") + std::string(kLibLoggerVersion) + " for verification purposes");
-
-	g_scannerThread = std::thread(ScannerThreadMain);
-	RecordBaselineModules();
-
-	bool expected = false;
-	if (g_addImageCallbackRegistered.compare_exchange_strong(expected, true)) {
-		_dyld_register_func_for_add_image(ImageLoadCallback);
-	}
-}
-
-void EnsureInitialized() {
-	bool expected = false;
-	if (!g_initializationStarted.compare_exchange_strong(expected, true)) {
-		return;
-	}
-
-	g_scannerThreadShouldRun.store(true);
-	g_initializationThread = std::thread(InitialScanMain);
-}
-
-// Joins nothing: once Java exits, a thread that logs through JNI blocks until the process is gone.
-void Cleanup() {
-	g_scannerThreadShouldRun.store(false);
-	g_pendingModulesCondition.notify_all();
 }
 
 __attribute__((constructor)) void LibLoggerInitialize() {
-	EnsureInitialized();
+	g_shouldRun.store(true);
+	g_thread = std::thread(RunLibLogger);
 }
 
-static void JNICALL OnJavaStarted(jvmtiEnv*, JNIEnv*, jthread) {
-	g_isJavaStarting.store(false);
-}
-
-// For -agentpath. Java 8 says that the JVM exists while it still starts, and a call into it would crash then. So the first call
-// waits for this event. Any other return value than JNI_OK ends the game.
-JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* jvm, char*, void*) {
-	jvmtiEnv* jvmti = nullptr;
-	if (jvm->GetEnv(reinterpret_cast<void**>(&jvmti), JVMTI_VERSION_1_2) != JNI_OK || jvmti == nullptr) {
-		return JNI_OK;
-	}
-
-	jvmtiEventCallbacks callbacks = {};
-	callbacks.VMInit = OnJavaStarted;
-	g_isJavaStarting.store(true);
-	if (jvmti->SetEventCallbacks(&callbacks, sizeof(callbacks)) != JVMTI_ERROR_NONE ||
-		jvmti->SetEventNotificationMode(JVMTI_ENABLE, JVMTI_EVENT_VM_INIT, nullptr) != JVMTI_ERROR_NONE) {
-		g_isJavaStarting.store(false);
-	}
+// For -agentpath. The constructor has done the work. Any other return value ends the game.
+extern "C" JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM*, char*, void*) {
 	return JNI_OK;
 }
 
+// Joins nothing: once Java exits, a thread that logs through JNI blocks until the process is gone.
 __attribute__((destructor)) void LibLoggerShutdown() {
-	Cleanup();
+	g_shouldRun.store(false);
+	g_pendingModulesCondition.notify_all();
 }

@@ -19,7 +19,7 @@ detect_liblogger_version() {
   local patch
 
   if [[ ! -f "${version_file}" ]]; then
-    echo "1.1.2"
+    echo "1.1.3"
     return 0
   fi
 
@@ -30,7 +30,7 @@ detect_liblogger_version() {
   if [[ -n "${major}" && -n "${minor}" && -n "${patch}" ]]; then
     echo "${major}.${minor}.${patch}"
   else
-    echo "1.1.2"
+    echo "1.1.3"
   fi
 }
 
@@ -154,6 +154,7 @@ build_target() {
     -I"${JAVA_HOME_DETECTED}/include" \
     -I"${JAVA_HOME_DETECTED}/include/darwin" \
     -framework CoreFoundation \
+    -framework CoreGraphics \
     -framework Security
 
   "${STRIP_BIN}" -x "${output_file}"

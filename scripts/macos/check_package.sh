@@ -35,7 +35,30 @@ done
 
 work="$(mktemp -d "${TMPDIR:-/tmp}/toolscreen-check.XXXXXX")"
 trap 'rm -rf "$work"' EXIT
-printf 'public class Wait { public static void main(String[] a) throws Exception { Thread.sleep(8000); } }\n' >"$work/Wait.java"
+cat >"$work/Window.java" <<'JAVA'
+public class Window {
+    public static void main(String[] arguments) throws Exception {
+        Thread.sleep(2000);
+        System.out.println("Opening the window");
+        java.awt.Frame window = new java.awt.Frame("Toolscreen check");
+        window.setSize(300, 200);
+        window.setVisible(true);
+        Thread.sleep(3000);
+        System.exit(0);
+    }
+}
+JAVA
+
+# liblogger collects from the start and holds everything back until there is a window.
+check_liblogger() {
+  local first
+  first="$(grep -nE 'Opening the window|LibLogger|moduleLoaded' "$work/output.txt" | cut -d: -f2- | head -n 2 | cut -c1-17 | paste -sd'|' -)"
+  [[ "$first" == "Opening the windo|Running LibLogger" ]] || fail "liblogger did not wait for the window: $first"
+  [[ "$(grep -c 'Running LibLogger' "$work/output.txt")" == 1 ]] || fail "liblogger did not start exactly once."
+  for name in liblogger Toolscreen; do
+    grep -q "moduleLoaded $(printf '%s' "$files/$name.dylib" | base64 | tr -d '\n') " "$work/output.txt" || fail "liblogger did not report $name.dylib."
+  done
+}
 
 run_java() {   # <java arguments>..., in a folder with its own Toolscreen settings
   rm -rf "$work/game"
@@ -60,17 +83,15 @@ for java_home in "$@"; do
   [[ -s "$work/game/toolscreen/config.toml" ]] || fail "Toolscreen did not save the config at exit."
   if [[ "$log" == *"Toolscreen loads liblogger"* ]]; then fail "Java did not load liblogger before Toolscreen."; fi
 
-  # liblogger waits 5 seconds. The last program argument is the -version of run_java.
-  "$java_home/bin/javac" -d "$work" "$work/Wait.java"
-  run_java "$files/toolscreen-wrapper" "$java" -cp "$work" Wait
-  [[ "$(grep -c 'Running LibLogger' "$work/output.txt")" == 1 ]] || fail "liblogger did not start exactly once."
-  for name in liblogger Toolscreen; do
-    grep -q "moduleLoaded $(printf '%s' "$files/$name.dylib" | base64 | tr -d '\n') " "$work/output.txt" || fail "liblogger did not report $name.dylib."
-  done
+  "$java_home/bin/javac" -d "$work" "$work/Window.java"
+  # Java shows no window over SSH without this.
+  export AWT_FORCE_HEADFUL=true
+  run_java "$files/toolscreen-wrapper" "$java" -cp "$work" Window
+  check_liblogger
 
-  run_java "$java" "-agentpath:$files/Toolscreen.dylib" -cp "$work" Wait
+  run_java "$java" "-agentpath:$files/Toolscreen.dylib" -cp "$work" Window
   grep -q 'Toolscreen loads liblogger' "$work"/game/toolscreen/logs/*.log || fail "Toolscreen did not notice that Java left liblogger out."
-  [[ "$(grep -c 'Running LibLogger' "$work/output.txt")" == 1 ]] || fail "Toolscreen alone did not load liblogger."
+  check_liblogger
 
   run_java "$java" "-agentpath:$files/Toolscreen.dylib" "-agentpath:$files/Toolscreen.dylib"
   grep -q 'loads this copy of Toolscreen twice' "$work"/game/toolscreen/logs/*.log || fail "Loading it twice went unnoticed."
