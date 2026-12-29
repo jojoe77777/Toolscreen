@@ -212,6 +212,25 @@ add_custom_command(TARGET ${PROJECT_NAME} POST_BUILD
     COMMENT "Copying bundled fonts and Vulkan layer manifest to output directory"
 )
 
+# The wrapper command for launchers: it lets the game's Java load liblogger and Toolscreen.
+add_executable(toolscreen_wrapper WIN32
+    src/platform/windows/wrapper/toolscreen_wrapper.cpp
+    src/platform/windows/wrapper/toolscreen_wrapper.rc
+)
+target_include_directories(toolscreen_wrapper PRIVATE ${TOOLSCREEN_GENERATED_DIR})
+target_compile_definitions(toolscreen_wrapper PRIVATE UNICODE _UNICODE NOMINMAX)
+target_link_libraries(toolscreen_wrapper PRIVATE wintrust user32)
+set_target_properties(toolscreen_wrapper PROPERTIES
+    OUTPUT_NAME toolscreen-wrapper
+    MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>"
+)
+if(MSVC)
+    target_compile_options(toolscreen_wrapper PRIVATE /W4 /EHsc)
+endif()
+target_link_options(toolscreen_wrapper PRIVATE $<$<CONFIG:Release>:/OPT:REF> $<$<CONFIG:Release>:/OPT:ICF> $<$<CONFIG:Release>:/INCREMENTAL:NO>)
+toolscreen_configure_target_outputs(toolscreen_wrapper)
+toolscreen_enable_release_symbols(toolscreen_wrapper)
+
 source_group(TREE "${CMAKE_CURRENT_SOURCE_DIR}/src" PREFIX "Source Files" FILES
     ${TOOLSCREEN_SOURCES}
     ${TOOLSCREEN_HEADERS}

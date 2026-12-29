@@ -53,6 +53,9 @@ bool ShouldStayInertInProcess(const std::wstring& layerHostPid, DWORD ownPid, co
 
 static bool g_inertInThisProcess = false;
 
+// The wrapper lets Java load this DLL with -agentpath. DllMain has started everything by then. Any other result ends the game.
+extern "C" __declspec(dllexport) int __stdcall Agent_OnLoad(void*, char*, void*) { return 0; }
+
 // Tells a second copy that this one checks for other copies. Versions without this export start in any case.
 extern "C" __declspec(dllexport) void ToolscreenAllowsOneCopyPerProcess() {}
 
@@ -107,6 +110,9 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
     if (g_inertInThisProcess) return TRUE;
     if (ul_reason_for_call == DLL_PROCESS_ATTACH) {
         DisableThreadLibraryCalls(hModule);
+        // The wrapper only wants to know whether Java can load this file.
+        g_inertInThisProcess = GetEnvironmentVariableW(L"TOOLSCREEN_CHECK_ONLY", nullptr, 0) != 0;
+        if (g_inertInThisProcess) return TRUE;
         wchar_t exePath[MAX_PATH]{};
         GetModuleFileNameW(NULL, exePath, MAX_PATH);
         g_inertInThisProcess = ShouldStayInertInProcess(GetEnvironmentVariableWide(VulkanHooks::kLayerHostPidVariable), GetCurrentProcessId(),
