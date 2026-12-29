@@ -47,19 +47,21 @@ bool IsOtherCopyActive() {
     return false;
 }
 
-std::string FindOtherCopy(const std::string& ownPath) {
+// Empty when the game has no such library, apart from the one at ignoredPath.
+std::string FindLibrary(const char* name, const std::string& ignoredPath = "") {
     for (std::uint32_t i = 0; i < _dyld_image_count(); ++i) {
         const char* const path = _dyld_get_image_name(i);
-        if (path && ownPath != path && std::filesystem::path(path).filename() == "Toolscreen.dylib") return path;
+        if (path && ignoredPath != path && std::filesystem::path(path).filename() == name) return path;
     }
-    return "unknown path";
+    return "";
 }
 
 // The active copy writes latest.log, so this copy writes a log of its own next to it.
 void LogInactiveCopy(const std::string& ownPath) {
+    const std::string otherPath = FindLibrary("Toolscreen.dylib", ownPath);
     const std::string message = "[STARTUP] This copy of Toolscreen v" + GetToolscreenVersionString() + " (" + SanitizePathForDisplay(ownPath) +
                                 ") stays inactive, because another copy is already running in this game: " +
-                                SanitizePathForDisplay(FindOtherCopy(ownPath));
+                                (otherPath.empty() ? "unknown path" : SanitizePathForDisplay(otherPath));
     platform::WriteDebugOutput("Toolscreen: " + message + "\n");
     const std::wstring toolscreenPath = GetToolscreenPath();
     LogSession session;
@@ -68,9 +70,11 @@ void LogInactiveCopy(const std::string& ownPath) {
     ReleaseLatestLogSession(session);
 }
 
-// It records what is loaded into the game, for the moderators of speedrun.com, and finds Toolscreen in any order. Load it last:
+// The wrapper lets Java load liblogger before Toolscreen. This is for Java arguments that name only Toolscreen. Load it last:
 // it calls Java 5 seconds later, and Java 8 says that the JVM exists while Agent_OnLoad still runs.
 void LoadLibLogger() {
+    if (!FindLibrary("liblogger.dylib").empty()) return;
+    Log("[STARTUP] Toolscreen loads liblogger, because the Java arguments do not. Add -agentpath for it in front of the one for Toolscreen.");
     const std::filesystem::path path = std::filesystem::path(GetOwnPath()).parent_path() / "liblogger.dylib";
     if (!dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL)) {
         const char* const reason = dlerror();

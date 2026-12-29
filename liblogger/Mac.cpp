@@ -1,6 +1,7 @@
 #include "base64.h"
 
 #include <jni.h>
+#include <jvmti.h>
 
 #include <CoreFoundation/CoreFoundation.h>
 #include <Security/Security.h>
@@ -48,6 +49,7 @@ static constexpr uintmax_t kMaxAnalyzedModuleSize = 512ULL * 1024ULL * 1024ULL;
 static std::atomic<bool> g_initializationStarted(false);
 static std::atomic<bool> g_scannerThreadShouldRun(false);
 static std::atomic<bool> g_addImageCallbackRegistered(false);
+static std::atomic<bool> g_isJavaStarting(false);
 
 // The threads can outlive the exit handlers, so nothing here is destroyed.
 [[clang::no_destroy]] static std::unordered_set<std::string> g_knownModules;
@@ -693,6 +695,9 @@ void InitialScanMain() {
 	for (int step = 0; step < 50 && g_scannerThreadShouldRun.load(); ++step) {
 		std::this_thread::sleep_for(std::chrono::milliseconds(100));
 	}
+	while (g_isJavaStarting.load() && g_scannerThreadShouldRun.load()) {
+		std::this_thread::sleep_for(std::chrono::milliseconds(100));
+	}
 	if (!g_scannerThreadShouldRun.load()) {
 		return;
 	}
@@ -726,6 +731,28 @@ void Cleanup() {
 
 __attribute__((constructor)) void LibLoggerInitialize() {
 	EnsureInitialized();
+}
+
+static void JNICALL OnJavaStarted(jvmtiEnv*, JNIEnv*, jthread) {
+	g_isJavaStarting.store(false);
+}
+
+// For -agentpath. Java 8 says that the JVM exists while it still starts, and a call into it would crash then. So the first call
+// waits for this event. Any other return value than JNI_OK ends the game.
+JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM* jvm, char*, void*) {
+	jvmtiEnv* jvmti = nullptr;
+	if (jvm->GetEnv(reinterpret_cast<void**>(&jvmti), JVMTI_VERSION_1_2) != JNI_OK || jvmti == nullptr) {
+		return JNI_OK;
+	}
+
+	jvmtiEventCallbacks callbacks = {};
+	callbacks.VMInit = OnJavaStarted;
+	g_isJavaStarting.store(true);
+	if (jvmti->SetEventCallbacks(&callbacks, sizeof(callbacks)) != JVMTI_ERROR_NONE ||
+		jvmti->SetEventNotificationMode(JVMTI_ENABLE, JVMTI_EVENT_VM_INIT, nullptr) != JVMTI_ERROR_NONE) {
+		g_isJavaStarting.store(false);
+	}
+	return JNI_OK;
 }
 
 __attribute__((destructor)) void LibLoggerShutdown() {

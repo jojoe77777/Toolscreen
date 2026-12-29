@@ -18,10 +18,13 @@ start_without() {
 
 directory=$(CDPATH='' cd -- "$(dirname -- "$0")" 2>/dev/null && pwd -P) || start_without "Could not find the install folder." "$@"
 library="$directory/Toolscreen.dylib"
+logger="$directory/liblogger.dylib"
 
 [ "${TOOLSCREEN_DISABLE:-0}" = 1 ] && start_without "TOOLSCREEN_DISABLE is set." "$@"
 [ "${1##*/}" = java ] || start_without "The command after the wrapper is not java." "$@"
-[ -r "$library" ] || start_without "$library is missing. Install Toolscreen again." "$@"
+for file in "$library" "$logger"; do
+  [ -r "$file" ] || start_without "$file is missing. Install Toolscreen again." "$@"
+done
 
 # Asks the player when there is a newer version, and then replaces the files that are used below. Without a connection it gives up
 # after a few seconds.
@@ -49,7 +52,7 @@ if [ -n "$minimum" ] && [ -n "$current" ] && ! printf '%s %s\n' "$current" "$min
   start_without "Toolscreen needs macOS $minimum or newer, and this is $current." "$@"
 fi
 
-for file in "$library" "$directory/liblogger.dylib"; do
+for file in "$library" "$logger"; do
   if /usr/bin/xattr -p com.apple.quarantine "$file" </dev/null >/dev/null 2>&1; then
     start_without "macOS has ${file##*/} in quarantine. Install Toolscreen again." "$@"
   fi
@@ -58,4 +61,5 @@ done
 say "Loading Toolscreen $(cat "$directory/VERSION" 2>/dev/null)"
 java=$1
 shift
-exec "$java" "-agentpath:$library" "$@"
+# Java loads them in this order. liblogger records what is loaded into the game, for the moderators of speedrun.com.
+exec "$java" "-agentpath:$logger" "-agentpath:$library" "$@"

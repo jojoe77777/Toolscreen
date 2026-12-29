@@ -29,9 +29,13 @@ for name in Toolscreen liblogger; do
 done
 exports="$(xcrun nm -gUj -arch all "$files/Toolscreen.dylib" | grep '^_' | sort -u | paste -sd' ' -)"
 [[ "$exports" == "_Agent_OnLoad _Agent_OnUnload" ]] || fail "Toolscreen.dylib exports: $exports"
+for arch in arm64 x86_64; do
+  xcrun nm -gUj -arch "$arch" "$files/liblogger.dylib" | grep -qx _Agent_OnLoad || fail "Java cannot load liblogger.dylib for $arch."
+done
 
 work="$(mktemp -d "${TMPDIR:-/tmp}/toolscreen-check.XXXXXX")"
 trap 'rm -rf "$work"' EXIT
+printf 'public class Wait { public static void main(String[] a) throws Exception { Thread.sleep(8000); } }\n' >"$work/Wait.java"
 
 run_java() {   # <java arguments>..., in a folder with its own Toolscreen settings
   rm -rf "$work/game"
@@ -54,6 +58,19 @@ for java_home in "$@"; do
   [[ "$log" == *"[STARTUP] Loaded "* ]] || fail "Toolscreen did not start completely."
   if [[ "$log" == *"[STARTUP] ERROR"* || "$log" == *"Could not load liblogger"* ]]; then fail "The log has a startup error."; fi
   [[ -s "$work/game/toolscreen/config.toml" ]] || fail "Toolscreen did not save the config at exit."
+  if [[ "$log" == *"Toolscreen loads liblogger"* ]]; then fail "Java did not load liblogger before Toolscreen."; fi
+
+  # liblogger waits 5 seconds. The last program argument is the -version of run_java.
+  "$java_home/bin/javac" -d "$work" "$work/Wait.java"
+  run_java "$files/toolscreen-wrapper" "$java" -cp "$work" Wait
+  [[ "$(grep -c 'Running LibLogger' "$work/output.txt")" == 1 ]] || fail "liblogger did not start exactly once."
+  for name in liblogger Toolscreen; do
+    grep -q "moduleLoaded $(printf '%s' "$files/$name.dylib" | base64 | tr -d '\n') " "$work/output.txt" || fail "liblogger did not report $name.dylib."
+  done
+
+  run_java "$java" "-agentpath:$files/Toolscreen.dylib" -cp "$work" Wait
+  grep -q 'Toolscreen loads liblogger' "$work"/game/toolscreen/logs/*.log || fail "Toolscreen did not notice that Java left liblogger out."
+  [[ "$(grep -c 'Running LibLogger' "$work/output.txt")" == 1 ]] || fail "Toolscreen alone did not load liblogger."
 
   run_java "$java" "-agentpath:$files/Toolscreen.dylib" "-agentpath:$files/Toolscreen.dylib"
   grep -q 'loads this copy of Toolscreen twice' "$work"/game/toolscreen/logs/*.log || fail "Loading it twice went unnoticed."
@@ -63,8 +80,11 @@ for java_home in "$@"; do
   run_java "$java" "-agentpath:$files/Toolscreen.dylib" "-agentpath:$work/copy/Toolscreen.dylib"
   grep -q 'stays inactive' "$work"/game/toolscreen/logs/*.log || fail "A second copy did not notice the first."
 
-  rm "$work/copy/Toolscreen.dylib"
-  run_java "$work/copy/toolscreen-wrapper" "$java"
-  grep -q 'starts without Toolscreen' "$work/output.txt" || fail "The wrapper did not report the missing library."
+  for name in Toolscreen liblogger; do
+    mv "$work/copy/$name.dylib" "$work/$name.dylib"
+    run_java "$work/copy/toolscreen-wrapper" "$java"
+    grep -q "$name.dylib is missing.*starts without Toolscreen" "$work/output.txt" || fail "The wrapper did not report the missing $name.dylib."
+    mv "$work/$name.dylib" "$work/copy/$name.dylib"
+  done
 done
 printf 'The package works.\n'

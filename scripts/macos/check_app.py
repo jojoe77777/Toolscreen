@@ -390,7 +390,7 @@ class Check:
     def expect_game(self, launcher, arguments, version, message, seconds=30):
         started = self.wait_for(lambda: launcher.poll() is not None, seconds) and arguments.is_file()
         text = arguments.read_text() if started else ""
-        self.expect(text == f"-agentpath:{self.target}/Toolscreen.dylib\n-version\n" and self.installed_version() == version, message)
+        self.expect(text == f"-agentpath:{self.target}/liblogger.dylib\n-agentpath:{self.target}/Toolscreen.dylib\n-version\n" and self.installed_version() == version, message)
 
     def update(self):
         launcher, arguments = self.launch()

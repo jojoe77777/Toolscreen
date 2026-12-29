@@ -391,7 +391,7 @@ change_json() {   # <instance> <on|off> <mcsr|atlauncher>
     unchanged) ;;
     shell-command)
       if [[ "$2" == off ]]; then fail "The wrapper command of $1 is a script. Remove $wrapper from it yourself."; fi
-      fail "The wrapper command of $1 is a script. Add this to its Java arguments instead: -agentpath:$target/Toolscreen.dylib"
+      fail "The wrapper command of $1 is a script. Add this to its Java arguments instead: -agentpath:$target/liblogger.dylib -agentpath:$target/Toolscreen.dylib"
       ;;
     *) fail_file "$config" ;;
   esac

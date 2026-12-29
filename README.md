@@ -70,7 +70,7 @@ Before each start of the game, Toolscreen looks for a newer version on GitHub an
 The installer copies Toolscreen to `~/.config/toolscreen/macos` and adds a wrapper command to the instance. Your own commands stay. The old instance file stays next to the new one, with the ending `.before-toolscreen`.
 
 - **MCSRLauncher:** its own Toolscreen option is for Windows. On macOS, use the installer in the instance folder
-- **Another launcher:** install Toolscreen for any instance first, then add `-agentpath:/Users/<your name>/.config/toolscreen/macos/Toolscreen.dylib` to the Java arguments. Remove the argument before you uninstall Toolscreen, or the game does not start.
+- **Another launcher:** install Toolscreen for any instance first, then add `-agentpath:/Users/<your name>/.config/toolscreen/macos/liblogger.dylib -agentpath:/Users/<your name>/.config/toolscreen/macos/Toolscreen.dylib` to the Java arguments, in this order. Remove both before you uninstall Toolscreen, or the game does not start.
 - **One start without Toolscreen:** set the environment variable `TOOLSCREEN_DISABLE=1` in the instance settings.
 - **The popup does not appear:** look for lines with `[Toolscreen]` in the launcher's log. They say why the game started without it.
 - **Window overlays** need macOS 12.3 or newer and the Screen Recording permission in System Settings under Privacy & Security. macOS asks for it in the name of your launcher.
