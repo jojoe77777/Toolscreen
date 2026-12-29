@@ -5,11 +5,12 @@ Runs Toolscreen's in-game tests against a real Minecraft dev client.
 .DESCRIPTION
 1. Builds a Fabric dev-client project from FabricMC/fabric-example-mod (pinned) under out/game-tests/<version>.
 2. Launches it with `gradlew runClient` and TOOLSCREEN_GAME_TEST_* variables, which put Toolscreen in test mode.
-3. Injects liblogger and Toolscreen.dll into the game JVM as soon as it starts, the same way EasyInjectBundled does.
+3. Injects liblogger and Toolscreen.dll into the game JVM as soon as it starts, the same way EasyInjectBundled does, or lets
+   toolscreen-wrapper.exe load them (-Loader wrapper).
 4. Waits for the DLL to write its JSON-lines results, stops the game, and reports.
 
 Build the DLL and injector first:
-  cmake --build --preset debug --target Toolscreen toolscreen_game_test_injector toolscreen_game_test_overlay
+  cmake --build --preset debug --target Toolscreen toolscreen_game_test_injector toolscreen_game_test_overlay toolscreen_wrapper
 
 .EXAMPLE
 pwsh scripts/game_tests/run_game_tests.ps1 -MinecraftVersion 1.16.1
@@ -22,6 +23,10 @@ param(
     [string]$BuildDir = "",
     # Defaults to toolscreen_game_test_injector.exe beside the DLL, then in this repo's own build output.
     [string]$InjectorPath = "",
+    # How the DLLs get into the game: "injector" from outside, "wrapper" through toolscreen-wrapper.exe and Java agents, as a launcher
+    # with a wrapper command does it, or "both", as with an old pre-launch command beside the wrapper command and its own copy of the DLLs.
+    [ValidateSet("injector", "wrapper", "both")]
+    [string]$Loader = "injector",
     # JDK used to run Gradle and the game. Loom 1.18 needs Java 25+.
     [string]$JavaHome = "",
     # Renderer for 26.x clients (passed as --graphicsBackend). Versions before 26 always use OpenGL.
@@ -57,6 +62,9 @@ param(
     # Run the tests at monitor size: "borderless" uses Toolscreen's borderless toggle, "fullscreen" the game's F11.
     [ValidateSet("", "borderless", "fullscreen")]
     [string]$WindowMode = "",
+    # Run on an invisible desktop of its own, without sound: you can keep working, and several versions can run at the same time.
+    # The tests that need the keyboard, mouse or focus are skipped there.
+    [switch]$Hidden,
     [switch]$KeepGameOpen
 )
 
@@ -66,15 +74,78 @@ Set-StrictMode -Version Latest
 $FabricExampleModUrl = "https://github.com/FabricMC/fabric-example-mod"
 $FabricExampleModCommit = "44465cb0eb83932c72ece5934d32ddfc758802ed"
 
+# Starts this script again on the other desktop. Everything it starts ends with it.
+if ($Hidden -and -not $env:TOOLSCREEN_GAME_TEST_ON_HIDDEN_DESKTOP) {
+    if ($KeepGameOpen) { throw "-KeepGameOpen would leave a game open that you cannot see." }
+    Add-Type -TypeDefinition @'
+using System;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+public static class HiddenDesktop {
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    struct Startup {
+        public int Size; public string Reserved, Desktop, Title; public int X, Y, Width, Height, Columns, Rows, Fill, Flags;
+        public short Show, Reserved2Size; public IntPtr Reserved2, Input, Output, Error;
+    }
+    [StructLayout(LayoutKind.Sequential)] struct Started { public IntPtr Process, Thread; public int ProcessId, ThreadId; }
+    [StructLayout(LayoutKind.Sequential)]
+    struct Limits {
+        public long ProcessTime, JobTime; public uint Flags; public UIntPtr MinimumSet, MaximumSet; public uint Processes; public UIntPtr Affinity;
+        public uint Priority, Scheduling; public ulong Io1, Io2, Io3, Io4, Io5, Io6; public UIntPtr ProcessMemory, JobMemory, PeakProcess, PeakJob;
+    }
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern IntPtr CreateDesktop(string name, IntPtr device, IntPtr mode, int flags, uint access, IntPtr security);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern bool CreateProcess(string program, string command, IntPtr a, IntPtr b, bool inherit, uint flags, IntPtr environment, string folder,
+                                     ref Startup startup, out Started started);
+    [DllImport("kernel32.dll")] static extern IntPtr CreateJobObject(IntPtr security, IntPtr name);
+    [DllImport("kernel32.dll")] static extern bool SetInformationJobObject(IntPtr job, int kind, ref Limits limits, int size);
+    [DllImport("kernel32.dll")] static extern bool AssignProcessToJobObject(IntPtr job, IntPtr process);
+    [DllImport("kernel32.dll")] static extern uint ResumeThread(IntPtr thread);
+    [DllImport("kernel32.dll")] static extern uint WaitForSingleObject(IntPtr handle, uint milliseconds);
+    [DllImport("kernel32.dll")] static extern bool GetExitCodeProcess(IntPtr process, out int code);
+    [DllImport("kernel32.dll")] static extern IntPtr GetStdHandle(int which);
+
+    public static int Run(string desktop, string command) {
+        if (CreateDesktop(desktop, IntPtr.Zero, IntPtr.Zero, 0, 0x10000000, IntPtr.Zero) == IntPtr.Zero) throw new Win32Exception();
+        var limits = new Limits { Flags = 0x2000 }; // Kill on close
+        var job = CreateJobObject(IntPtr.Zero, IntPtr.Zero);
+        if (!SetInformationJobObject(job, 9, ref limits, Marshal.SizeOf(limits))) throw new Exception("No job object");
+        var startup = new Startup { Desktop = "WinSta0\\" + desktop, Flags = 0x100, Input = GetStdHandle(-10), Output = GetStdHandle(-11), Error = GetStdHandle(-12) };
+        startup.Size = Marshal.SizeOf(startup);
+        Started started; // Suspended, and with a lower priority than your own programs
+        if (!CreateProcess(null, command, IntPtr.Zero, IntPtr.Zero, true, 0x4004, IntPtr.Zero, null, ref startup, out started)) throw new Win32Exception();
+        AssignProcessToJobObject(job, started.Process);
+        ResumeThread(started.Thread);
+        while (WaitForSingleObject(started.Process, 200) != 0) {} // Lets Ctrl+C through
+        int code;
+        GetExitCodeProcess(started.Process, out code);
+        return code;
+    }
+}
+'@
+    $command = "`"$((Get-Process -Id $PID).Path)`" -NoProfile -ExecutionPolicy Bypass -File `"$PSCommandPath`""
+    foreach ($parameter in $PSBoundParameters.GetEnumerator()) {
+        if ($parameter.Value -is [switch]) {
+            if ($parameter.Value) { $command += " -$($parameter.Key)" }
+        } else {
+            $command += " -$($parameter.Key) `"$($parameter.Value -replace '\\$', '\\')`""
+        }
+    }
+    $env:TOOLSCREEN_GAME_TEST_ON_HIDDEN_DESKTOP = "1"
+    try { exit [HiddenDesktop]::Run("ToolscreenTest$PID", $command) }
+    finally { Remove-Item Env:TOOLSCREEN_GAME_TEST_ON_HIDDEN_DESKTOP }
+}
+
 $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
 if (-not $BuildDir) { $BuildDir = Join-Path $RepoRoot "out\build" }
 $BinDir = Join-Path $BuildDir "bin\$Configuration"
 $WorkRoot = Join-Path $RepoRoot "out\game-tests"
 $TemplateDir = Join-Path $RepoRoot "tests\game\fabric"
-$ProjectDir = Join-Path $WorkRoot $MinecraftVersion
+$ProjectDir = Join-Path $WorkRoot $(if (-not $Hidden) { $MinecraftVersion } elseif ($MinecraftVersion.StartsWith("1.")) { "$MinecraftVersion-hidden" } else { "$MinecraftVersion-$GraphicsBackend-hidden" })
 $RunDir = Join-Path $ProjectDir "run"
 $ToolscreenDir = Join-Path $RunDir "toolscreen"
-$StageDir = Join-Path $WorkRoot "dlls"
+$StageDir = if ($Hidden) { Join-Path $ProjectDir "dlls" } else { Join-Path $WorkRoot "dlls" }
 $ResultsPath = Join-Path $ProjectDir "results.jsonl"
 $GradleLog = Join-Path $ProjectDir "gradle-run.log"
 
@@ -153,9 +224,11 @@ if (-not $injectorExe) {
     $repoInjector = Join-Path $RepoRoot "out\build\bin\$Configuration\toolscreen_game_test_injector.exe"
     if (-not (Test-Path $injectorExe) -and (Test-Path $repoInjector)) { $injectorExe = $repoInjector }
 }
-foreach ($required in @($toolscreenDll, $loggerDll, $layerJson, $injectorExe)) {
+$wrapperExe = Join-Path $BinDir "toolscreen-wrapper.exe"
+$requiredFiles = @($toolscreenDll, $loggerDll, $layerJson, $injectorExe) + $(if ($Loader -ne "injector") { @($wrapperExe) } else { @() })
+foreach ($required in $requiredFiles) {
     if (-not (Test-Path $required)) {
-        throw "Missing $required. Build first: cmake --build --preset $($Configuration.ToLowerInvariant()) --target Toolscreen toolscreen_game_test_injector toolscreen_game_test_overlay"
+        throw "Missing $required. Build first: cmake --build --preset $($Configuration.ToLowerInvariant()) --target Toolscreen toolscreen_game_test_injector toolscreen_game_test_overlay toolscreen_wrapper"
     }
 }
 
@@ -222,6 +295,7 @@ New-Item -ItemType Directory -Force -Path $StageDir | Out-Null
 Copy-IfChanged $loggerDll (Join-Path $StageDir "liblogger_x64.dll")
 Copy-IfChanged $toolscreenDll (Join-Path $StageDir "Toolscreen.dll")
 Copy-IfChanged $layerJson (Join-Path $StageDir "VK_LAYER_TOOLSCREEN_obs_redirect.json")
+if ($Loader -ne "injector") { Copy-IfChanged $wrapperExe (Join-Path $StageDir "toolscreen-wrapper.exe") }
 # Two copies of the stand-in overlay, so the hook-chain test can unload one and chain behind a distinct second one.
 $overlayDll = Join-Path $BinDir "toolscreen_game_test_overlay.dll"
 if (Test-Path $overlayDll) {
@@ -245,6 +319,13 @@ if ($isModernVersion) {
     }
 }
 
+if ($Hidden) {
+    New-Item -ItemType Directory -Force -Path $RunDir | Out-Null
+    $optionsPath = Join-Path $RunDir "options.txt"
+    $options = @(if (Test-Path $optionsPath) { Get-Content $optionsPath | Where-Object { $_ -notmatch '^soundCategory_master:' } }) + "soundCategory_master:0.0"
+    [IO.File]::WriteAllLines($optionsPath, [string[]]$options)
+}
+
 # ---- Launch ------------------------------------------------------------------------------------------
 
 Write-Step "Launching dev client (first run downloads Minecraft; log: $GradleLog)"
@@ -262,7 +343,18 @@ $env:TOOLSCREEN_GAME_TEST_WAIT_FOR_TITLE = $(if ($QuickPlayWorld) { " - Singlepl
 $gradle = Start-Process -FilePath "cmd.exe" -WorkingDirectory $ProjectDir -PassThru -WindowStyle Hidden `
     -ArgumentList "/c", "`"`"$(Join-Path $ProjectDir 'gradlew.bat')`" $gradleArgs > `"$GradleLog`" 2>&1`""
 
+# Ends the game that Gradle started and starts the same command again through the wrapper. Returns the wrapper's process.
+function Start-GameWithWrapper($Game) {
+    if ($Game.CommandLine -notmatch '^("[^"]+"|\S+)\s') { throw "Unknown command line of the game." }
+    Stop-ProcessTree $gradle.Id
+    Stop-LeftoverGames
+    $script:wrapperLog = Join-Path $ProjectDir "wrapper-run.log"
+    Start-Process -FilePath (Join-Path $StageDir "toolscreen-wrapper.exe") -ArgumentList $Game.CommandLine -WorkingDirectory $RunDir -PassThru `
+        -RedirectStandardOutput (Join-Path $ProjectDir "wrapper-game.log") -RedirectStandardError $script:wrapperLog
+}
+
 $exitCode = 1
+$wrapper = $null
 try {
     $gamePid = $null
     $deadline = (Get-Date).AddSeconds($LaunchTimeoutSeconds)
@@ -273,16 +365,39 @@ try {
         if ($game) { $gamePid = [int]$game.ProcessId } else { Start-Sleep -Milliseconds 100 }
     }
 
-    # Inject straight away, before the window exists, like the launcher watcher (Vulkan capture depends on it).
-    Write-Step "Injecting into game process $gamePid"
-    & $injectorExe --pid $gamePid --dll (Join-Path $StageDir "liblogger_x64.dll") --dll (Join-Path $StageDir "Toolscreen.dll")
-    if ($LASTEXITCODE -ne 0) { throw "Injection failed (exit $LASTEXITCODE)" }
+    if ($Loader -ne "injector") {
+        Write-Step "Starting the game again through the wrapper"
+        $wrapper = Start-GameWithWrapper $game
+        $null = $wrapper.Handle # Without it, PowerShell forgets the exit code.
+        $gamePid = $null
+        $deadline = (Get-Date).AddSeconds(60)
+        while (-not $gamePid) {
+            if ($wrapper.HasExited -or (Get-Date) -gt $deadline) { throw "The wrapper did not start the game. See $wrapperLog" }
+            $game = @(Get-GameJavaProcesses) | Where-Object { $_.ParentProcessId -eq $wrapper.Id } | Select-Object -First 1
+            if ($game) { $gamePid = [int]$game.ProcessId } else { Start-Sleep -Milliseconds 100 }
+        }
+        if (-not (Select-String -Path $wrapperLog -Pattern "Loading Toolscreen" -SimpleMatch -Quiet)) {
+            throw "The wrapper started the game without Toolscreen: $(Get-Content -Raw $wrapperLog)"
+        }
+    }
+    if ($Loader -ne "wrapper") {
+        $injected = $StageDir
+        if ($Loader -eq "both") {
+            $injected = Join-Path $StageDir "second"
+            New-Item -ItemType Directory -Force -Path $injected | Out-Null
+            foreach ($name in "liblogger_x64.dll", "Toolscreen.dll") { Copy-IfChanged (Join-Path $StageDir $name) (Join-Path $injected $name) }
+        }
+        # Inject straight away, before the window exists, like the launcher watcher (Vulkan capture depends on it).
+        Write-Step "Injecting into game process $gamePid"
+        & $injectorExe --pid $gamePid --dll (Join-Path $injected "liblogger_x64.dll") --dll (Join-Path $injected "Toolscreen.dll")
+        if ($LASTEXITCODE -ne 0) { throw "Injection failed (exit $LASTEXITCODE)" }
+    }
 
     Write-Step "Waiting for in-game test results"
     $deadline = (Get-Date).AddSeconds($TestTimeoutSeconds)
     $done = $false
     while (-not $done) {
-        if (-not (Get-Process -Id $gamePid -ErrorAction SilentlyContinue)) { throw "The game exited before the tests finished. See $GradleLog" }
+        if (-not (Get-Process -Id $gamePid -ErrorAction SilentlyContinue)) { throw "The game exited before the tests finished. See $(if ($wrapper) { $wrapperLog } else { $GradleLog })" }
         if ((Get-Date) -gt $deadline) { throw "Tests did not finish within $TestTimeoutSeconds s." }
         if (Test-Path $ResultsPath) {
             $done = [bool](Select-String -Path $ResultsPath -Pattern '"event":"done"' -SimpleMatch -Quiet)
@@ -308,6 +423,8 @@ try {
         $problem = if (-not $exited) { "The game did not exit within $ExitTimeoutSeconds s after a normal close." }
                    elseif ($crashReports.Count -gt 0) { "The JVM wrote a fatal error report on exit: $($crashReports[0].FullName)" }
                    elseif ($aborted) { "Toolscreen called abort() on exit." }
+                   elseif ($wrapper -and -not $wrapper.WaitForExit(5000)) { "The wrapper did not end with the game." }
+                   elseif ($wrapper -and $wrapper.ExitCode -ne 0) { "The wrapper ended with code $($wrapper.ExitCode)." }
                    else { "" }
         # Not a failure: if ExitProcess killed a thread while it held a critical section the detaching thread then
         # needs (the process heap, a CRT stream), Windows ends the process at once by design.
@@ -324,6 +441,7 @@ catch {
 }
 finally {
     if (-not $KeepGameOpen) {
+        if ($wrapper -and -not $wrapper.HasExited) { Stop-ProcessTree $wrapper.Id }
         Stop-ProcessTree $gradle.Id
         Stop-LeftoverGames
     }

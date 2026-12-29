@@ -23,7 +23,7 @@ Toolscreen keeps its config and logs in `out/game-tests/<version>/run/toolscreen
 Build the DLL and the injector first:
 
 ```bash
-cmake --build --preset debug --target Toolscreen toolscreen_game_test_injector toolscreen_game_test_overlay
+cmake --build --preset debug --target Toolscreen toolscreen_game_test_injector toolscreen_game_test_overlay toolscreen_wrapper
 ```
 
 Then run one client:
@@ -40,12 +40,14 @@ ctest --preset debug -R toolscreen_integration_game --output-on-failure
 
 Gradle and the game need a JDK 25 or newer, because Loom and 26.x clients require it. The script uses
 `-JavaHome`, then `TOOLSCREEN_GAME_TEST_JAVA_HOME`, then `JAVA_HOME`. The first run of each version downloads Minecraft.
-The game window opens on your desktop while the tests run.
+The game window opens on your desktop while the tests run, unless you pass `-Hidden`.
 
 Useful options:
 
 | Option | Purpose |
 | --- | --- |
+| `-Hidden` | Runs on an invisible desktop without sound, so you can keep working and run several versions at the same time. Skips the tests that need the keyboard, mouse or focus. |
+| `-Loader wrapper\|both` | Starts the game through `toolscreen-wrapper.exe`, as a launcher with a wrapper command does. `both` also injects a second copy of the DLLs. |
 | `-GraphicsBackend opengl\|vulkan` | Renderer for 26.x clients (passed as `--graphicsBackend`). Older versions always use OpenGL. |
 | `-DxgiPresent` | 26.4+ with Vulkan: turn on Minecraft's "prefer DXGI present" option. |
 | `-LwjglVersion 3.3.3` | Versions before 26 only. Runs the game on this LWJGL version, like a launcher override. |

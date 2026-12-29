@@ -2020,6 +2020,9 @@ void TestSensitivityOverrideScalesSdlMotion() {
     };
 
     if (s_gameWindow) SetForegroundWindow(s_gameWindow);
+    if (!WaitUntil([] { return IsWindowInForegroundTree(g_subclassedHwnd.load(std::memory_order_acquire)); }, std::chrono::seconds(2))) {
+        Skip("The game window is not in the foreground, so mouse input would go elsewhere.");
+    }
     Require(RunOnRenderThread([&] { return setRelativeMouseMode(window, true); }), "SDL_SetWindowRelativeMouseMode(true) failed.");
     Require(addEventWatch(watch, nullptr), "SDL_AddEventWatch failed.");
     double baseline = 0.0;
