@@ -30,6 +30,10 @@ MCSR = {"displayName": "Ranked", "minecraftVersion": "1.16.1", "lwjglVersion": {
 MODRINTH = {"extra_launch_args": ["-Dtest=1"], "hooks": {"pre_launch": "echo hi"}}
 
 
+# The settings of a player who had Toolscreen before
+SETTINGS = "configVersion = 6\n"
+
+
 class Stop(Exception):
     """The rest cannot run."""
 
@@ -79,7 +83,7 @@ class Check:
         shutil.copytree(package, self.package, symlinks=True)
         self.app = self.package / "Toolscreen.app"
         self.home = output / "home"
-        self.target = self.home / ".config/toolscreen/macos"
+        self.target = self.home / ".config/toolscreen/dylibs"
         self.wrapper = f"{self.target}/toolscreen-wrapper"
         self.prism_data = self.home / "Library/Application Support/PrismLauncher"
         self.instances = self.prism_data / "instances"
@@ -136,8 +140,8 @@ class Check:
             self.pictures += 1
             subprocess.run(["/usr/sbin/screencapture", "-x", f"-l{window[0]}", self.output / f"{self.pictures}-{name}.png"], timeout=30, check=False)
 
-    def start(self, *command):
-        process = subprocess.Popen(list(map(str, command)), env=self.environment, stdin=subprocess.DEVNULL,
+    def start(self, *command, environment=None):
+        process = subprocess.Popen(list(map(str, command)), env=environment or self.environment, stdin=subprocess.DEVNULL,
                                    stdout=open(self.output / f"program-{len(self.processes) + 1}.log", "wb"), stderr=subprocess.STDOUT)
         self.processes.append(process)
         return process
@@ -186,6 +190,8 @@ class Check:
                                    "INSERT INTO instances VALUES ('one', 'Caf\u00e9'); INSERT INTO settings VALUES (NULL)")
             database.execute("INSERT INTO instance_launch_overrides VALUES ('one', ?)", (json.dumps(MODRINTH),))
         database.close()
+        self.target.parent.mkdir(parents=True)
+        (self.target.parent / "config.toml").write_text(SETTINGS)
         java = self.home / "java"  # Writes down how it was called
         java.write_text(f'#!/bin/sh\nprintf "%s\\n" "$@" >"{self.home}/java-arguments"\n')
         java.chmod(0o755)
@@ -298,6 +304,20 @@ class Check:
         self.uninstall_from(window)
         self.close(window)
         self.expect(json.loads(config.read_text()) == original, f"{launcher}: Uninstall brings the old settings back")
+
+    def refuse_home(self):
+        """MCSR Launcher cannot run a wrapper from a path with a space, and Java cannot load an agent from one with a ="""
+        app = self.instances / "Speedrun/Toolscreen.app/Contents/MacOS/Toolscreen"
+        before = self.config("Speedrun")
+        for name in ("my home", "home=1"):
+            home = self.output / name
+            home.mkdir(exist_ok=True)
+            window = self.start(app, environment={**self.environment, "HOME": str(home)})
+            self.need_text(window, "Something went wrong: The path of your home folder has a space or a special character")
+            self.capture(window, "home-folder")
+            self.press(window, "Close")
+            self.expect_end(window, 1)
+            self.expect(not (home / ".config").exists() and self.config("Speedrun") == before, f"nothing changes with the home folder {name}")
 
     def refuse_json(self):
         config = self.at_launcher / "instance.json"
@@ -452,6 +472,7 @@ class Check:
         self.expect(result.returncode == 0, f"install.sh --uninstall works: {result.stderr.strip()}")
         left = sorted(path.name for path in self.target.iterdir())
         self.expect(left == ["toolscreen-wrapper"], f"only the wrapper is left: {left}")
+        self.expect((self.target.parent / "config.toml").read_text() == SETTINGS, "and the settings")
         # Prism Launcher sorts the file and adds to it.
         text = self.config("Speedrun")
         self.expect("WrapperCommand" not in text and "OverrideCommands=false" in text, "the instance is as before")
@@ -463,6 +484,7 @@ class Check:
         try:
             self.prepare()
             self.install()
+            self.refuse_home()
             self.refuse_json()
             self.install_json(self.at_launcher, AT_LAUNCHER, "ATLauncher", "ATLauncher.jar", lambda config: config["launcher"]["wrapperCommand"], "atlauncher")
             self.install_json(self.mcsr, MCSR, "MCSR Launcher", "MCSRLauncher.jar", lambda config: config["options"]["wrapperCommand"], "mcsr")

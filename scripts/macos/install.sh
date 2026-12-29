@@ -32,9 +32,7 @@ fail_open() {   # <launcher>
 usage() { sed -n '4,8s/^# *//p' "${BASH_SOURCE[0]}"; }
 
 source_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
-target="$HOME/.config/toolscreen/macos"
-# MCSR Launcher splits its wrapper command at each space, and "=" ends a path in -agentpath.
-if printf '%s' "$target" | LC_ALL=C grep -q '[^A-Za-z0-9/._-]'; then target="/Users/Shared/Toolscreen-$(id -u)"; fi
+target="$HOME/.config/toolscreen/dylibs"
 wrapper="$target/toolscreen-wrapper"
 # For the database of Modrinth App
 helper="$source_dir/../MacOS/Toolscreen"
@@ -454,16 +452,16 @@ is_older() {   # <version> <minimum>
     awk '{ split($1, a, "."); split($2, b, "."); for (i = 1; i < 3 && a[i] + 0 == b[i] + 0; i++); exit !(a[i] + 0 < b[i] + 0) }'
 }
 
-# In /Users/Shared somebody else could have made the folder.
-target_is_ours() { [[ -d "$target" && -O "$target" && ! -L "$target" ]]; }
-
-require_own_target() {
-  if [[ -e "$target" || -L "$target" ]]; then target_is_ours || fail "$target is a link or belongs to another user."; fi
+# MCSR Launcher splits its wrapper command at each space, and "=" ends a path in -agentpath.
+require_usable_home() {
+  if printf '%s' "$target" | LC_ALL=C grep -q '[^A-Za-z0-9/._+@-]'; then
+    fail "The path of your home folder has a space or a special character, so Toolscreen cannot be installed there:"$'\n'"$HOME"
+  fi
 }
 
 # After an update, the app in the folder of an instance is older than the installed files, which all instances share.
 is_newer_installed() {
-  target_is_ours && [[ -f "$target/VERSION" && -f "$target/Toolscreen.dylib" && -f "$target/liblogger.dylib" && -x "$wrapper" ]] &&
+  [[ -f "$target/VERSION" && -f "$target/Toolscreen.dylib" && -f "$target/liblogger.dylib" && -x "$wrapper" ]] &&
     is_older "$(cat "$source_dir/files/VERSION")" "$(cat "$target/VERSION")"
 }
 
@@ -471,6 +469,7 @@ is_newer_installed() {
 # running game has loaded would end that game.
 install_files() {
   local file app minimum current
+  require_usable_home
   for file in Toolscreen.dylib liblogger.dylib toolscreen-wrapper min-macos VERSION; do
     [[ -f "$source_dir/files/$file" ]] || fail "files/$file is missing. Unpack the whole zip file and run install.sh from there."
   done
@@ -479,8 +478,6 @@ install_files() {
   if is_older "$current" "$minimum"; then fail "Toolscreen needs macOS $minimum or newer, and this is $current."; fi
 
   mkdir -p "$target"
-  require_own_target
-  chmod 700 "$target"
   # What a power cut left. A newer one can belong to an installation that runs now.
   find "$target" -maxdepth 1 -name '.new.*' -mmin +60 -exec rm -rf {} + || true
   staging="$(mktemp -d "$target/.new.XXXXXX")"
@@ -564,13 +561,14 @@ case "${1:-}" in
     ;;
   --uninstall) action=uninstall ;;
   --kind)   # The launcher and the folder of the instance, with a tab in between. Nothing when there is no instance.
+    require_usable_home # Here, so that the app says it before it closes a launcher.
     instance="$(instance_root "${2:-}")" || exit 1
     kind="$(instance_kind "$instance")" || exit "$?"
     if [[ -n "$kind" ]]; then printf '%s\t%s\n' "$kind" "$instance"; fi
     exit 0
     ;;
   --installed)
-    if target_is_ours; then cat "$target/VERSION" 2>/dev/null || true; fi
+    cat "$target/VERSION" 2>/dev/null || true
     exit 0
     ;;
   --update)
@@ -588,7 +586,6 @@ case "${1:-}" in
     ;;
 esac
 
-require_own_target
 if [[ "$action" == uninstall ]]; then
   for kind in cfg atlauncher mcsr; do require_closed_launcher "$kind" ""; done
   uninstall
