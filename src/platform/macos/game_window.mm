@@ -143,7 +143,8 @@ void HideDockAndMenuBar(bool hidden) {
 // Changing the style can clear the first responder, and with it the game's keyboard.
 void SetStyle(NSWindow* window, NSWindowStyleMask style) {
     NSResponder* const responder = window.firstResponder;
-    NSResponder* const next = window.contentView.nextResponder;
+    NSResponder* next = window.contentView.nextResponder;
+    if (next == window || next == window.contentView.superview) { next = nil; } // AppKit's own link. It deletes this frame view.
     window.styleMask = style;
     if (responder && window.firstResponder != responder) { [window makeFirstResponder:responder]; }
     // SDL gets its mouse events through this link.

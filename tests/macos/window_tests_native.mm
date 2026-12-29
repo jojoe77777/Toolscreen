@@ -89,6 +89,11 @@ void BorderlessWindow() {
     NSWindow* const window = ListPlainWindow();
     void* const handle = (__bridge void*)window;
     window.title = @"Minecraft";
+    // As in a game that was fullscreen before: AppKit then links the content to its frame, which the next change deletes.
+    const NSWindowStyleMask style = window.styleMask;
+    window.styleMask = NSWindowStyleMaskBorderless;
+    window.styleMask = style;
+    Check((__bridge void*)window.contentView.nextResponder == (__bridge void*)window.contentView.superview, "events go to the frame");
     Check(platform::HasWindowFrame(handle), "the window starts with a title bar");
     const NSApplicationPresentationOptions presentation = NSApp.presentationOptions;
 
@@ -99,6 +104,7 @@ void BorderlessWindow() {
     Check((window.styleMask & NSWindowStyleMaskTitled) == 0 && !platform::HasWindowFrame(handle), "borderless");
     Check(NSEqualRects(window.frame, window.screen.frame), "it covers the display");
     Check((window.styleMask & NSWindowStyleMaskMiniaturizable) != 0, "and can still be minimised");
+    Check((__bridge void*)window.contentView.nextResponder == (__bridge void*)window.contentView.superview, "events go to the new frame");
     ScreenRect client;
     ScreenRect display;
     Check(platform::GetClientRectOnScreen(handle, client) && platform::GetDisplayRect(handle, display), "the rectangles are known");
@@ -109,12 +115,17 @@ void BorderlessWindow() {
     DrainMainThreadTasks();
     RefreshWindowMetrics();
     Check(platform::HasWindowFrame(handle), "the title bar is back");
+    Check((__bridge void*)window.contentView.nextResponder == (__bridge void*)window.contentView.superview, "events go to the frame again");
     Check([window.title isEqualToString:@"Minecraft"], "with its title");
     Check(window.frame.size.width <= window.screen.frame.size.width / 2.0 + 1.0, "at half the size");
     Check(NSApp.presentationOptions == presentation, "with the menu bar and the Dock");
 
+    NSResponder* const listener = [[NSResponder alloc] init]; // As SDL does
+    window.contentView.nextResponder = listener;
     platform::ToggleBorderless(handle);
     DrainMainThreadTasks();
+    Check(window.contentView.nextResponder == listener, "a responder of the game stays");
+    window.contentView.nextResponder = window.contentView.superview;
     OnWindowDestroyed(handle);
     Check(NSApp.presentationOptions == presentation, "also when the window goes away");
 }
