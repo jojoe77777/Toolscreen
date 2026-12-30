@@ -120,7 +120,7 @@ void RecalculateModeDimensions(Config& config, int screenW, int screenH) {
         }
 
         const bool relativeAllowed = mode.id != "Preemptive";
-        const bool expressionAllowed = mode.id != "Fullscreen" && mode.id != "Preemptive";
+        const bool expressionAllowed = mode.id != "Preemptive";
         const bool widthIsRelative = relativeAllowed && mode.useRelativeSize && mode.relativeWidth >= 0.0f && mode.relativeWidth <= 1.0f;
         const bool heightIsRelative = relativeAllowed && mode.useRelativeSize && mode.relativeHeight >= 0.0f && mode.relativeHeight <= 1.0f;
         const bool widthUsesExpression = expressionAllowed && !widthIsRelative && !mode.widthExpr.empty();

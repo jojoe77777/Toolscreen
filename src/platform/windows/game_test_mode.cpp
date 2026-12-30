@@ -443,6 +443,63 @@ void TestModeSwitchResizesGame() {
     }
 }
 
+// A new profile keeps Fullscreen at the size of the window, not at that of the monitor, which is all there is when it is written.
+void TestFullscreenFollowsWindowSize() {
+    if (!IsResolutionChangeSupported(g_gameVersion)) Skip("Resolution changes are not supported on this game version.");
+    RunOnRenderThread([] { InstallTestFixtureOnRenderThread(); });
+    const HWND hwnd = g_subclassedHwnd.load(std::memory_order_acquire);
+    Require(hwnd != NULL, "No subclassed game window.");
+
+    const auto requireWindowSize = [&](const std::string& when) {
+        RECT client{};
+        int modeW = 0, modeH = 0, gameW = 0, gameH = 0;
+        const bool matches = WaitUntil(
+            [&] {
+                const auto config = GetConfigSnapshot();
+                const ModeConfig* mode = config ? GetModeFromSnapshotOrFallback(*config, "Fullscreen") : nullptr;
+                if (!mode || !GetClientRect(hwnd, &client)) return false;
+                modeW = mode->width;
+                modeH = mode->height;
+                GetLatestGameViewportSize(gameW, gameH);
+                if (modeW != client.right || modeH != client.bottom) return false;
+                if (GetRenderBackend() != RenderBackend::OpenGL) return true;
+                return gameW == client.right && gameH == client.bottom;
+            },
+            std::chrono::seconds(5));
+        Require(matches, "Fullscreen does not have the size of the window " + when + ": window " + std::to_string(client.right) + "x" +
+                             std::to_string(client.bottom) + ", mode " + std::to_string(modeW) + "x" + std::to_string(modeH) + ", game " +
+                             std::to_string(gameW) + "x" + std::to_string(gameH) + ".");
+    };
+
+    Require(SwitchModeOnRenderThread("Fullscreen"), "SwitchToMode refused Fullscreen.");
+    Require(WaitForPublishedMode("Fullscreen", std::chrono::seconds(5)), "Fullscreen was not published as current.");
+    requireWindowSize("at first");
+    Require(SwitchModeOnRenderThread("Wide"), "SwitchToMode refused Wide.");
+    Require(WaitForPublishedMode("Wide", std::chrono::seconds(5)), "Wide was not published as current.");
+    Require(WaitForFrames(10, std::chrono::seconds(5)), "Frames stopped in Wide.");
+    Require(SwitchModeOnRenderThread("Fullscreen"), "SwitchToMode refused Fullscreen after Wide.");
+    Require(WaitForPublishedMode("Fullscreen", std::chrono::seconds(5)), "Fullscreen was not published after Wide.");
+    requireWindowSize("after Wide");
+
+    struct RestoreSize {
+        HWND hwnd;
+        RECT rect{};
+        explicit RestoreSize(HWND window) : hwnd(window) { GetWindowRect(window, &rect); }
+        void Set(int width, int height) const {
+            SetWindowPos(hwnd, NULL, 0, 0, width, height, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
+        }
+        ~RestoreSize() { Set(rect.right - rect.left, rect.bottom - rect.top); }
+    } original(hwnd);
+    RECT before{};
+    GetClientRect(hwnd, &before);
+    original.Set(original.rect.right - original.rect.left - 90, original.rect.bottom - original.rect.top - 50);
+    RECT now{};
+    if (!WaitUntil([&] { return GetClientRect(hwnd, &now) && now.right != before.right; }, std::chrono::seconds(5))) {
+        Skip("The window keeps its size.");
+    }
+    requireWindowSize("after a resize");
+}
+
 void TestHotkeySwitchesMode() {
     if (!IsResolutionChangeSupported(g_gameVersion)) Skip("Resolution changes are not supported on this game version.");
     RunOnRenderThread([] { InstallTestFixtureOnRenderThread(); });
@@ -3366,6 +3423,7 @@ const TestCase kTests[] = {
     { "render.backend_latched", &TestRenderBackendLatched },
     { "render.frames_hooked", &TestFramesHooked },
     { "mode.switch_resizes_game", &TestModeSwitchResizesGame },
+    { "mode.fullscreen_follows_window_size", &TestFullscreenFollowsWindowSize },
     { "mode.eyezoom_renders_and_switches", &TestEyeZoomRendersAndSwitches },
     { "mode.eyezoom_slide_transitions", &TestEyeZoomSlideTransitions },
     { "mode.eyezoom_config_stable_when_lagging", &TestEyeZoomConfigStableWhenLagging },

@@ -287,6 +287,18 @@ void ModeConfigFromTomlInternal(const toml::table& tbl, ModeConfig& cfg, const s
     if (!cfg.widthExpr.empty()) { cfg.relativeWidth = -1.0f; }
     if (!cfg.heightExpr.empty()) { cfg.relativeHeight = -1.0f; }
 
+    // New profiles have these. As a percentage the settings show that Fullscreen has the size of the window.
+    if (EqualsIgnoreCase(cfg.id, "Fullscreen")) {
+        if (cfg.widthExpr == "screenWidth") {
+            cfg.widthExpr.clear();
+            cfg.relativeWidth = 1.0f;
+        }
+        if (cfg.heightExpr == "screenHeight") {
+            cfg.heightExpr.clear();
+            cfg.relativeHeight = 1.0f;
+        }
+    }
+
     RestoreModeDimensionsFromDefaults(tbl, defaultModes, cfg);
 
     const bool hasRelativeWidth = cfg.relativeWidth >= 0.0f && cfg.relativeWidth <= 1.0f;

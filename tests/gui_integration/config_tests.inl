@@ -1982,6 +1982,39 @@ void RunConfigLoadFullscreenStretchRepairedTest(TestRunMode runMode = TestRunMod
                      runMode);
         }
 
+        // A new profile is written before the game has a window, when the only size to know is that of the monitor.
+        void RunConfigLoadFullscreenFormulasFollowWindowTest(TestRunMode runMode = TestRunMode::Automated) {
+            RunConfigLoadCase("config_load_fullscreen_formulas_follow_window",
+                     []() {
+                         WriteRawConfigTomlToDisk(R"(configVersion = 4
+defaultMode = "Fullscreen"
+
+[[mode]]
+id = "Fullscreen"
+width = "screenWidth"
+height = "screenHeight"
+useRelativeSize = false
+)");
+                     },
+                     []() {
+                         ExpectConfigLoadSucceeded("config-load-fullscreen-formulas-follow-window");
+                         Config config = g_config;
+                         ModeConfig& mode = config.modes[static_cast<size_t>(&FindModeOrThrow("Fullscreen") - g_config.modes.data())];
+                         Expect(mode.useRelativeSize && mode.relativeWidth == 1.0f && mode.relativeHeight == 1.0f,
+                             "Expected the formulas for the whole window to become 100%.");
+                         RecalculateModeDimensions(config, 801, 603);
+                         Expect(mode.width == 801 && mode.height == 603, "Expected Fullscreen to get the size of the window.");
+
+                         toml::table table = toml::parse("id = 'Fullscreen'\nwidth = 'screenWidth / 2'\nheight = 'screenHeight - 3'");
+                         ModeConfigFromToml(table, mode);
+                         RecalculateModeDimensions(config, 800, 603);
+                         Expect(mode.width == 400 && mode.height == 600, "Expected other formulas of Fullscreen to follow the window too.");
+                         RecalculateModeDimensions(config, 400, 303);
+                         Expect(mode.width == 200 && mode.height == 300, "Expected them to follow it again after a resize.");
+                     },
+                     runMode);
+        }
+
         void RunConfigLoadFullscreenRelativeDimensionsPreservedTest(TestRunMode runMode = TestRunMode::Automated) {
             constexpr float kRelativeWidth = 0.625f;
             constexpr float kRelativeHeight = 0.4f;

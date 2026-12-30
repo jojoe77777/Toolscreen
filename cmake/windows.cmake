@@ -1287,6 +1287,7 @@ set(TOOLSCREEN_GUI_INTEGRATION_TEST_CASES
     key-rebind-gui-keyboard-layout-scan-picker-reset-to-default
     config-load-fullscreen-stretch-repaired
     config-load-fullscreen-manual-dimensions-preserved
+    config-load-fullscreen-formulas-follow-window
     config-load-fullscreen-relative-dimensions-preserved
     fullscreen-relative-external-resize-skips-stale-resend
     fullscreen-relative-os-wmsize-overrides-computed-dimensions

@@ -36,6 +36,21 @@ void RunUxModesPixelSizeTest(TestRunMode runMode = TestRunMode::Automated) {
     DragSettingsControl(window, tab, "", "modes.thin_manual_pixel_size");
     Expect(!thin.useRelativeSize && thin.width == 400 && thin.height == 16384,
            "Expected the old pixel size back, got " + std::to_string(thin.width) + "x" + std::to_string(thin.height));
+
+    // From before the window got its current size
+    thin.widthExpr = "screenWidth / 2";
+    thin.heightExpr = "screenHeight";
+    thin.width = 5000;
+    thin.height = 4000;
+    const int windowWidth = GetCachedWindowWidth();
+    const int windowHeight = GetCachedWindowHeight();
+    DragSettingsControl(window, tab, "", "modes.thin_manual_pixel_size");
+    Expect(std::abs(thin.relativeWidth - 0.5f) < 0.01f && thin.relativeHeight == 1.0f, "Expected the percentages of the current window.");
+    thin.width = 5000;
+    thin.height = 4000;
+    DragSettingsControl(window, tab, "", "modes.thin_manual_pixel_size");
+    Expect(thin.width == windowWidth / 2 && thin.height == windowHeight,
+           "Expected the pixel size in the current window, got " + std::to_string(thin.width) + "x" + std::to_string(thin.height));
 }
 
 void RunUxModesDuplicateTest(TestRunMode runMode = TestRunMode::Automated) {

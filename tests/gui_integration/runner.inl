@@ -282,6 +282,7 @@ const auto& GetTestCaseDefinitions() {
         {"key-rebind-gui-keyboard-layout-scan-picker-reset-to-default", &RunKeyRebindGuiKeyboardLayoutScanPickerResetToDefaultTest},
         {"config-load-fullscreen-stretch-repaired", &RunConfigLoadFullscreenStretchRepairedTest},
         {"config-load-fullscreen-manual-dimensions-preserved", &RunConfigLoadFullscreenManualDimensionsPreservedTest},
+        {"config-load-fullscreen-formulas-follow-window", &RunConfigLoadFullscreenFormulasFollowWindowTest},
         {"config-load-fullscreen-relative-dimensions-preserved", &RunConfigLoadFullscreenRelativeDimensionsPreservedTest},
         {"fullscreen-relative-external-resize-skips-stale-resend", &RunFullscreenRelativeExternalResizeSkipsStaleResendTest},
         {"fullscreen-relative-os-wmsize-overrides-computed-dimensions", &RunFullscreenRelativeOsWmSizeOverridesComputedDimensionsTest},

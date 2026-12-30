@@ -153,6 +153,15 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.modes"))) {
     };
     static std::unordered_map<std::string, ReplacedPixelSize> s_replacedPixelSizes;
 
+    // Call before Manual Pixel Size is toggled. The size in g_config can be from before the game had a window.
+    auto updatePixelSize = [](ModeConfig& mode) {
+        Config config;
+        config.modes = { mode };
+        RecalculateModeDimensions(config, GetCachedWindowWidth(), GetCachedWindowHeight());
+        mode.width = config.modes[0].width;
+        mode.height = config.modes[0].height;
+    };
+
     // Call after Manual Pixel Size was toggled. Turning it on again brings the old size back, unless the percentage was changed meanwhile.
     auto keepOrRestorePixelSize = [&](const ModeConfig& before, ModeConfig& mode) {
         const std::string key = g_profilesConfig.activeProfile + "/" + mode.id;
@@ -536,6 +545,7 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.modes"))) {
 
                 bool useManualPixelSize = !mode.useRelativeSize;
                 if (ImGui::Checkbox((tr("modes.label.manual_pixel_size") + "##Fullscreen").c_str(), &useManualPixelSize)) {
+                    updatePixelSize(mode);
                     const ModeConfig before = mode;
                     mode.useRelativeSize = !useManualPixelSize;
                     mode.widthExpr.clear();
@@ -1772,6 +1782,7 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.modes"))) {
                     ImGui::Checkbox((tr("modes.label.manual_pixel_size") + "##Thin").c_str(), &useManualPixelSizeThin);
                 RecordConfigSearchSectionInteractionRect("modes.thin_manual_pixel_size");
                 if (toggledManualPixelSizeThin) {
+                    updatePixelSize(mode);
                     const ModeConfig before = mode;
                     mode.useRelativeSize = !useManualPixelSizeThin;
                     mode.widthExpr.clear();
@@ -2112,6 +2123,7 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.modes"))) {
 
                 bool useManualPixelSizeWide = !mode.useRelativeSize;
                 if (ImGui::Checkbox((tr("modes.label.manual_pixel_size") + "##Wide").c_str(), &useManualPixelSizeWide)) {
+                    updatePixelSize(mode);
                     const ModeConfig before = mode;
                     mode.useRelativeSize = !useManualPixelSizeWide;
                     mode.widthExpr.clear();
@@ -2508,6 +2520,7 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.modes"))) {
 
                 bool useManualPixelSize = !mode.useRelativeSize;
                 if (ImGui::Checkbox((tr("modes.label.manual_pixel_size") + "##CustomMode").c_str(), &useManualPixelSize)) {
+                    updatePixelSize(mode);
                     const ModeConfig before = mode;
                     mode.useRelativeSize = !useManualPixelSize;
                     mode.widthExpr.clear();

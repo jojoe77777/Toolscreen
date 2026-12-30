@@ -676,6 +676,9 @@ void LoadConfig() {
         if (!modeExists("Fullscreen")) {
             ModeConfig fullscreenMode;
             fullscreenMode.id = "Fullscreen";
+            fullscreenMode.useRelativeSize = true;
+            fullscreenMode.relativeWidth = 1.0f;
+            fullscreenMode.relativeHeight = 1.0f;
             fullscreenMode.width = screenWidth;
             fullscreenMode.height = screenHeight;
             fullscreenMode.manualWidth = fullscreenMode.width;

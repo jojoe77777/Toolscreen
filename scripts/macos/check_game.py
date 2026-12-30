@@ -33,7 +33,7 @@ KEY_I, KEY_J, KEY_Q, KEY_F3 = "34", "38", "12", "99"
 MAGENTA, CYAN, GREEN = (255, 0, 255), (0, 255, 255), (0, 255, 0)
 IMAGE_SIZE = 48
 
-# The usual "screenWidth" is the width of the display in this mode, and then the places to click would depend on the display.
+# Fullscreen as in a new profile. The places to click are only right when it has the size of the window.
 # The settings are light, because the title screen is almost as dark as the dark ones.
 CONFIG = f"""
 configVersion = 6
@@ -52,11 +52,8 @@ logModeSwitch = true
 
 [[mode]]
 id = 'Fullscreen'
-width = {WIDTH}
-height = {HEIGHT}
-useRelativeSize = true
-relativeWidth = 1.0
-relativeHeight = 1.0
+width = 'screenWidth'
+height = 'screenHeight'
 sources = [ {{ type = 'Mirror', id = 'F3 text' }}, {{ type = 'Image', id = 'Square' }} ]
 
 [[mode]]
