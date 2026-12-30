@@ -1225,6 +1225,7 @@ set(TOOLSCREEN_GUI_INTEGRATION_TEST_CASES
     key-rebind-ux-layout-view-saved
     key-rebind-ux-layout-view-old-config
     settings-ux-modes-pixel-size
+    settings-ux-modes-eyezoom-custom-position
     settings-ux-modes-duplicate
     settings-ux-hotkeys-bind-and-delete
     settings-ux-hotkeys-old-game-version
@@ -1359,6 +1360,7 @@ set(TOOLSCREEN_GUI_INTEGRATION_TEST_CASES
     virtual-camera-timestamp
     editor-corner-drag
     editor-mirror-drag
+    mirror-relative-position-follows-window
     editor-selection-panel-position
     mode-mirror-capture-zone-resize
     mode-browser-overlay-render

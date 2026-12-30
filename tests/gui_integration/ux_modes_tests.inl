@@ -53,6 +53,59 @@ void RunUxModesPixelSizeTest(TestRunMode runMode = TestRunMode::Automated) {
            "Expected the pixel size in the current window, got " + std::to_string(thin.width) + "x" + std::to_string(thin.height));
 }
 
+void RunUxModesEyeZoomCustomPositionTest(TestRunMode runMode = TestRunMode::Automated) {
+    DummyWindow window(kWindowWidth, kWindowHeight, runMode == TestRunMode::Visual);
+    if (SkipIfNoModernGuiTestGL(window)) { return; }
+    PrepareDefaultConfigForGui("ux_modes_eyezoom_custom_position", false);
+    EyeZoomConfig& zoom = g_config.eyezoom;
+    const auto toggle = [&] { DragSettingsControl(window, tr("tabs.modes"), "", "modes.eyezoom_custom_position"); };
+    const auto expectPlacement = [&](int x, int y, int width, int height, const std::string& message) {
+        Expect(zoom.positionX == x && zoom.positionY == y && zoom.zoomAreaWidth == width && zoom.zoomAreaHeight == height,
+               message + " Got " + std::to_string(zoom.positionX) + "," + std::to_string(zoom.positionY) + " " +
+                   std::to_string(zoom.zoomAreaWidth) + "x" + std::to_string(zoom.zoomAreaHeight));
+    };
+
+    // What a new profile gets before the game has a window
+    int monitorW = 0, monitorH = 0;
+    GetScreenSizeWithoutWindow(monitorW, monitorH);
+    zoom.useCustomSizePosition = false;
+    SetAutomaticEyeZoomPlacement(zoom, 384, monitorW, monitorH);
+    const EyeZoomConfig written = zoom;
+    toggle();
+    const int left = (GetCachedWindowWidth() - FindModeOrThrow("EyeZoom").width) / 2;
+    const int height = GetCachedWindowHeight();
+    Expect(zoom.useCustomSizePosition, "Expected the click to turn the custom position on.");
+    expectPlacement(left / 10, height / 8, left - 2 * (left / 10), height - 2 * (height / 8),
+                    "Expected the custom position to start from the automatic one in this window.");
+
+    // From before 1.1
+    zoom = written;
+    zoom.positionX = zoom.positionY = 0;
+    toggle();
+    expectPlacement(left / 10, height / 8, left - 2 * (left / 10), height - 2 * (height / 8),
+                    "Expected an old profile without a position to start from the automatic one too.");
+
+    zoom.zoomAreaWidth -= 3;
+    const EyeZoomConfig typed = zoom;
+    toggle();
+    toggle();
+    expectPlacement(typed.positionX, typed.positionY, typed.zoomAreaWidth, typed.zoomAreaHeight,
+                    "Expected a size that was typed in to stay, even close to the automatic one.");
+
+    zoom.positionX = 11;
+    zoom.positionY = 22;
+    zoom.zoomAreaWidth = 333;
+    zoom.zoomAreaHeight = 444;
+    toggle();
+    toggle();
+    Expect(zoom.useCustomSizePosition, "Expected two clicks to leave the custom position on.");
+    expectPlacement(11, 22, 333, 444, "Expected a position that was set by hand to stay.");
+
+    zoom = GetDefaultEyeZoomConfig();
+    expectPlacement(left / 10, height / 8, left - 2 * (left / 10), height - 2 * (height / 8),
+                    "Expected the reset to use the automatic position too.");
+}
+
 void RunUxModesDuplicateTest(TestRunMode runMode = TestRunMode::Automated) {
     DummyWindow window(kWindowWidth, kWindowHeight, runMode == TestRunMode::Visual);
     if (SkipIfNoModernGuiTestGL(window)) { return; }

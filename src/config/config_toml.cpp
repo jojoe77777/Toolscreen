@@ -1,6 +1,7 @@
 #include "config_toml.h"
 #include "config_defaults.h"
 #include "common/expression_parser.h"
+#include "common/mode_dimensions.h"
 #include "common/number_text.h"
 #include "gui/gui.h"
 #include "input/hotkey_match.h"
@@ -839,10 +840,10 @@ void MirrorRenderConfigFromToml(const toml::table& tbl, MirrorRenderConfig& cfg)
         int screenH = GetCachedWindowHeight();
 
         if (screenW > 0 && (tbl.contains("relativeX") || xIsPercentage)) {
-            cfg.x = static_cast<int>(cfg.relativeX * static_cast<float>(screenW));
+            cfg.x = GetRelativeOffset(cfg.relativeX, screenW);
         }
         if (screenH > 0 && (tbl.contains("relativeY") || yIsPercentage)) {
-            cfg.y = static_cast<int>(cfg.relativeY * static_cast<float>(screenH));
+            cfg.y = GetRelativeOffset(cfg.relativeY, screenH);
         }
     }
 
@@ -4076,20 +4077,7 @@ EyeZoomConfig GetDefaultEyeZoomConfigFromEmbedded() {
 
         int eyezoomWindowWidth = eyezoom.windowWidth;
         if (eyezoomWindowWidth < 1) eyezoomWindowWidth = ConfigDefaults::EYEZOOM_WINDOW_WIDTH;
-        int eyezoomTargetFinalX = (screenWidth - eyezoomWindowWidth) / 2;
-        if (eyezoomTargetFinalX < 1) eyezoomTargetFinalX = 1;
-        int horizontalMargin = ((screenWidth / 2) - (eyezoomWindowWidth / 2)) / 20;
-        int verticalMargin = (screenHeight / 2) / 4;
-
-        int defaultZoomAreaWidth = eyezoomTargetFinalX - (2 * horizontalMargin);
-        int defaultZoomAreaHeight = screenHeight - (2 * verticalMargin);
-        if (defaultZoomAreaWidth < 1) defaultZoomAreaWidth = 1;
-        if (defaultZoomAreaHeight < 1) defaultZoomAreaHeight = 1;
-
-        eyezoom.zoomAreaWidth = defaultZoomAreaWidth;
-        eyezoom.zoomAreaHeight = defaultZoomAreaHeight;
-        eyezoom.positionX = horizontalMargin;
-        eyezoom.positionY = verticalMargin;
+        SetAutomaticEyeZoomPlacement(eyezoom, eyezoomWindowWidth, screenWidth, screenHeight);
 
     } catch (const std::exception& e) { Log("ERROR: Failed to parse embedded eyezoom: " + std::string(e.what())); }
 

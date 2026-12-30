@@ -183,3 +183,40 @@ void RunUxRawOutputDisablesMatchingTest(TestRunMode runMode = TestRunMode::Autom
     DragSettingsControl(window, overlays, mirrors, "mirrors.color_sensitivity");
     Expect(g_config.mirrors.front().colorSensitivity != before, "Expected the color sensitivity to work without Raw Output.");
 }
+
+// Pixel positions can be from before the game had a window.
+void RunMirrorRelativePositionFollowsWindowTest(TestRunMode runMode = TestRunMode::Automated) {
+    DummyWindow window(kWindowWidth, kWindowHeight, runMode == TestRunMode::Visual);
+    if (SkipIfNoModernGuiTestGL(window)) { return; }
+    PrepareDefaultConfigForGui("mirror_relative_position_follows_window", false);
+    const int expectedX = static_cast<int>(std::lround(GetCachedWindowWidth() * 0.25f));
+    const int expectedY = static_cast<int>(std::lround(GetCachedWindowHeight() * 0.5f));
+    MirrorConfig relative = MakeMirrorRenderTestConfig("Relative Mirror", 24, 16, "topLeftScreen", 1280, 720, 1.0f);
+    relative.output.useRelativePosition = true;
+    relative.output.relativeX = 0.25f;
+    relative.output.relativeY = 0.5f;
+    MirrorConfig fixed = MakeMirrorRenderTestConfig("Fixed Mirror", 24, 16, "topLeftScreen", 1280, 720, 1.0f);
+    g_config.mirrors = { relative, fixed };
+
+    PublishGuiConfigSnapshot();
+    const auto snapshot = GetConfigSnapshot();
+    Expect(snapshot->mirrors[0].output.x == expectedX && snapshot->mirrors[0].output.y == expectedY,
+           "Expected a relative position to follow the window, got " + std::to_string(snapshot->mirrors[0].output.x) + "," +
+               std::to_string(snapshot->mirrors[0].output.y));
+    Expect(snapshot->mirrors[1].output.x == 1280 && snapshot->mirrors[1].output.y == 720, "Expected a position in pixels to stay.");
+
+    // Dragging a mirror stores its pixel position as a percentage, which must lead back to the same pixel.
+    Config config = g_config;
+    for (int x = -300; x <= 2000; ++x) {
+        config.mirrors[0].output.relativeX = static_cast<float>(x) / 1707;
+        RecalculateModeDimensions(config, 1707, 960);
+        Expect(config.mirrors[0].output.x == x, "Expected pixel " + std::to_string(x) + ", got " + std::to_string(config.mirrors[0].output.x));
+    }
+
+    g_scrollToMirrorName = "Relative Mirror";
+    DragSettingsControl(window, tr("label.overlays"), tr("tabs.mirrors"), "mirrors.relative_position.Relative Mirror");
+    const MirrorRenderConfig& output = g_config.mirrors[0].output;
+    Expect(!output.useRelativePosition && output.x == expectedX && output.y == expectedY,
+           "Expected a mirror to stay in place when its position becomes pixels, got " + std::to_string(output.x) + "," +
+               std::to_string(output.y));
+}

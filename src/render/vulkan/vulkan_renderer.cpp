@@ -1,5 +1,6 @@
 #include "vulkan_renderer.h"
 
+#include "common/mode_dimensions.h"
 #include "common/profiler.h"
 #include "common/i18n.h"
 #include "common/utils.h"
@@ -4660,10 +4661,8 @@ void DrawMirrors(const VulkanRenderer::FinalBlitContext& context, SampledImage* 
         int configuredOutputX = mirror.output.x;
         int configuredOutputY = mirror.output.y;
         if (mirror.output.useRelativePosition && !mirror.runtimeGrouped) {
-            configuredOutputX = static_cast<int>(
-                mirror.output.relativeX * static_cast<float>(screenW));
-            configuredOutputY = static_cast<int>(
-                mirror.output.relativeY * static_cast<float>(screenH));
+            configuredOutputX = GetRelativeOffset(mirror.output.relativeX, screenW);
+            configuredOutputY = GetRelativeOffset(mirror.output.relativeY, screenH);
         }
         GetRelativeCoords(
             mirror.output.relativeTo, configuredOutputX, configuredOutputY,

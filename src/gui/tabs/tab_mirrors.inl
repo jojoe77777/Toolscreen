@@ -19,6 +19,8 @@ if (BeginSelectableSettingsNestedTabItem(trc("tabs.mirrors"))) {
     if (!newMirrorToOpen.empty()) { scrollToMirrorThisFrame = std::exchange(newMirrorToOpen, {}); }
     if (!newGroupToOpen.empty()) { scrollToMirrorGroupThisFrame = std::exchange(newGroupToOpen, {}); }
 
+    ResolveRelativePositions(g_config, GetCachedWindowWidth(), GetCachedWindowHeight());
+
     SliderCtrlClickTip();
     RenderOverlayDragHint();
     ImGui::Separator();
@@ -870,7 +872,9 @@ if (BeginSelectableSettingsNestedTabItem(trc("tabs.mirrors"))) {
                 }
 
                 mirrorSettingsRowLabel(trc("mirrors.relative_to_screen"), trc("mirrors.tooltip.relative_to_screen"));
-                if (ImGui::Checkbox("##MirrorPos", &mirror.output.useRelativePosition)) {
+                const bool toggledRelativePosition = ImGui::Checkbox("##MirrorPos", &mirror.output.useRelativePosition);
+                RecordConfigSearchSectionInteractionRect(("mirrors.relative_position." + mirror.name).c_str());
+                if (toggledRelativePosition) {
                     g_configIsDirty = true;
                     if (mirror.output.useRelativePosition) {
                         int screenWidth = GetCachedWindowWidth();
@@ -901,7 +905,7 @@ if (BeginSelectableSettingsNestedTabItem(trc("tabs.mirrors"))) {
                     float xPercent = mirror.output.relativeX * 100.0f;
                     if (ImGui::SliderFloat("##out_x_pct", &xPercent, -100.0f, 200.0f, "%.1f%%")) {
                         mirror.output.relativeX = xPercent / 100.0f;
-                        mirror.output.x = static_cast<int>(mirror.output.relativeX * screenWidth);
+                        mirror.output.x = GetRelativeOffset(mirror.output.relativeX, screenWidth);
                         g_configIsDirty = true;
                         syncMirrorOutputPosition();
                     }
@@ -910,7 +914,7 @@ if (BeginSelectableSettingsNestedTabItem(trc("tabs.mirrors"))) {
                     float yPercent = mirror.output.relativeY * 100.0f;
                     if (ImGui::SliderFloat("##out_y_pct", &yPercent, -100.0f, 200.0f, "%.1f%%")) {
                         mirror.output.relativeY = yPercent / 100.0f;
-                        mirror.output.y = static_cast<int>(mirror.output.relativeY * screenHeight);
+                        mirror.output.y = GetRelativeOffset(mirror.output.relativeY, screenHeight);
                         g_configIsDirty = true;
                         syncMirrorOutputPosition();
                     }
@@ -1270,7 +1274,7 @@ if (BeginSelectableSettingsNestedTabItem(trc("tabs.mirrors"))) {
                     float xPercent = group.output.relativeX * 100.0f;
                     if (ImGui::SliderFloat("##group_out_x_pct", &xPercent, -100.0f, 200.0f, "%.1f%%")) {
                         group.output.relativeX = xPercent / 100.0f;
-                        group.output.x = static_cast<int>(group.output.relativeX * screenWidth);
+                        group.output.x = GetRelativeOffset(group.output.relativeX, screenWidth);
                         g_configIsDirty = true;
                         syncGroupOutputPosition();
                     }
@@ -1279,7 +1283,7 @@ if (BeginSelectableSettingsNestedTabItem(trc("tabs.mirrors"))) {
                     float yPercent = group.output.relativeY * 100.0f;
                     if (ImGui::SliderFloat("##group_out_y_pct", &yPercent, -100.0f, 200.0f, "%.1f%%")) {
                         group.output.relativeY = yPercent / 100.0f;
-                        group.output.y = static_cast<int>(group.output.relativeY * screenHeight);
+                        group.output.y = GetRelativeOffset(group.output.relativeY, screenHeight);
                         g_configIsDirty = true;
                         syncGroupOutputPosition();
                     }

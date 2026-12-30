@@ -54,6 +54,10 @@ static std::atomic<std::uint64_t> s_lastScreenMetricsRefreshMs{ 0 };
 static std::atomic<std::uint64_t> s_lastLogicThreadScreenMetricsProbeMs{ 0 };
 static std::atomic<bool> s_startupMetricsResyncPending{ true };
 
+void GetScreenSizeWithoutWindow(int& outW, int& outH) {
+    if (!GetMonitorSizeForWindow({}, outW, outH)) { platform::GetMainDisplaySize(outW, outH); }
+}
+
 static void ComputeScreenMetricsForGameWindow(int& outW, int& outH) {
     constexpr int kInactiveTransientClientMin = 32;
     outW = 0;
@@ -82,9 +86,7 @@ static void ComputeScreenMetricsForGameWindow(int& outW, int& outH) {
 
     // Only when there is no valid game window yet, fall back to monitor/system size
     // so early startup code can still proceed.
-    if (!GetMonitorSizeForWindow(window, outW, outH)) {
-        platform::GetMainDisplaySize(outW, outH);
-    }
+    GetScreenSizeWithoutWindow(outW, outH);
 }
 
 static bool RefreshCachedScreenMetricsIfNeeded(bool requestRecalcOnChange) {

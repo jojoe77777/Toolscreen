@@ -2,9 +2,11 @@
 
 #include "expression_parser.h"
 
+#include "config/config_defaults.h"
 #include "gui/gui.h"
 #include "runtime/logic_thread.h"
 
+#include <algorithm>
 #include <cmath>
 
 bool SyncPreemptiveModeFromEyeZoom(Config& config) {
@@ -95,7 +97,40 @@ int ResolveModeDisplayHeight(const ModeConfig& mode, int screenW, int screenH) {
     return height;
 }
 
+int GetRelativeOffset(float relative, int screenSize) { return static_cast<int>(std::lround(relative * static_cast<float>(screenSize))); }
+
+void ResolveRelativePosition(MirrorRenderConfig& output, int screenW, int screenH) {
+    if (!output.useRelativePosition) { return; }
+    if (screenW > 0) { output.x = GetRelativeOffset(output.relativeX, screenW); }
+    if (screenH > 0) { output.y = GetRelativeOffset(output.relativeY, screenH); }
+}
+
+void ResolveRelativePositions(Config& config, int screenW, int screenH) {
+    for (auto& mirror : config.mirrors) { ResolveRelativePosition(mirror.output, screenW, screenH); }
+    for (auto& group : config.mirrorGroups) { ResolveRelativePosition(group.output, screenW, screenH); }
+}
+
+void SetAutomaticEyeZoomPlacement(EyeZoomConfig& zoom, int modeWidth, int screenW, int screenH) {
+    const int left = (std::max)(1, (screenW - modeWidth) / 2);
+    zoom.positionX = left / 10;
+    zoom.positionY = screenH / 8;
+    zoom.zoomAreaWidth = (std::max)(1, left - 2 * zoom.positionX);
+    zoom.zoomAreaHeight = (std::max)(1, screenH - 2 * zoom.positionY);
+}
+
+bool HasDefaultEyeZoomPlacement(const EyeZoomConfig& zoom) {
+    int screenW = 0, screenH = 0;
+    GetScreenSizeWithoutWindow(screenW, screenH);
+    EyeZoomConfig automatic;
+    SetAutomaticEyeZoomPlacement(automatic, ConfigDefaults::EYEZOOM_WINDOW_WIDTH, screenW, screenH);
+    if (zoom.zoomAreaWidth != automatic.zoomAreaWidth || zoom.zoomAreaHeight != automatic.zoomAreaHeight) { return false; }
+    // Profiles from before 1.1 have no position.
+    return (zoom.positionX == automatic.positionX && zoom.positionY == automatic.positionY) || (zoom.positionX == 0 && zoom.positionY == 0);
+}
+
 void RecalculateModeDimensions(Config& config, int screenW, int screenH) {
+    ResolveRelativePositions(config, screenW, screenH);
+
     if (screenW < 1) screenW = 1;
     if (screenH < 1) screenH = 1;
 

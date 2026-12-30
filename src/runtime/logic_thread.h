@@ -44,6 +44,8 @@ void ProcessPendingModeSwitch();
 void CheckGameStateReset();
 
 // Safe to call from any thread without locking
+// The only size to know before the game has a window
+void GetScreenSizeWithoutWindow(int& outW, int& outH);
 int GetCachedWindowWidth();
 int GetCachedWindowHeight();
 

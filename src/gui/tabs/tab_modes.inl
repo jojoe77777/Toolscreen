@@ -1002,7 +1002,9 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.modes"))) {
 
                 ImGui::Separator();
                 ImGui::Text(trc("label.placement"));
-                if (ImGui::Checkbox(trc("modes.eyezoom.use_custom_position"), &g_config.eyezoom.useCustomSizePosition)) { g_configIsDirty = true; }
+                const bool toggledCustomPosition =
+                    ImGui::Checkbox(trc("modes.eyezoom.use_custom_position"), &g_config.eyezoom.useCustomSizePosition);
+                RecordConfigSearchSectionInteractionRect("modes.eyezoom_custom_position");
                 ImGui::SameLine();
                 HelpMarker(trc("modes.eyezoom.tooltip.use_custom_position"));
 
@@ -1011,22 +1013,18 @@ if (BeginSelectableSettingsTopTabItem(trc("tabs.modes"))) {
                 int monitorWidth = screenWidth;
                 if (monitorWidth < 1) monitorWidth = 1;
 
+                if (toggledCustomPosition) {
+                    if (g_config.eyezoom.useCustomSizePosition && HasDefaultEyeZoomPlacement(g_config.eyezoom)) {
+                        SetAutomaticEyeZoomPlacement(g_config.eyezoom, mode.width, monitorWidth, monitorHeight);
+                    }
+                    g_configIsDirty = true;
+                }
+
                 if (!g_config.eyezoom.useCustomSizePosition) {
-                    int eyezoomModeWidth = mode.width;
-                    int eyezoomTargetFinalX = (monitorWidth - eyezoomModeWidth) / 2;
-                    if (eyezoomTargetFinalX < 1) eyezoomTargetFinalX = 1;
-
-                    int autoHorizontalMargin = eyezoomTargetFinalX / 10;
-                    int autoZoomAreaWidth = eyezoomTargetFinalX - (2 * autoHorizontalMargin);
-                    if (autoZoomAreaWidth < 1) autoZoomAreaWidth = 1;
-
-                    int autoVerticalMargin = monitorHeight / 8;
-                    int autoZoomAreaHeight = monitorHeight - (2 * autoVerticalMargin);
-                    if (autoZoomAreaHeight < 1) autoZoomAreaHeight = 1;
-
-                    int autoPosY = (monitorHeight - autoZoomAreaHeight) / 2;
-                    const std::string autoLayoutText =
-                        tr("label.auto_layout_format", autoHorizontalMargin, autoPosY, autoZoomAreaWidth, autoZoomAreaHeight);
+                    EyeZoomConfig automatic;
+                    SetAutomaticEyeZoomPlacement(automatic, mode.width, monitorWidth, monitorHeight);
+                    const std::string autoLayoutText = tr("label.auto_layout_format", automatic.positionX, automatic.positionY,
+                                                          automatic.zoomAreaWidth, automatic.zoomAreaHeight);
                     ImGui::TextDisabled("%s", autoLayoutText.c_str());
                 }
 

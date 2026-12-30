@@ -25,6 +25,7 @@
 #include "obs_publish.h"
 #include "animated_texture_playback.h"
 #include "common/i18n.h"
+#include "common/mode_dimensions.h"
 #include "common/ninjabrain_information_messages.h"
 #include "common/profiler.h"
 #include "common/font_assets.h"
@@ -319,8 +320,8 @@ MirrorConfig BuildGroupedMirrorConfig(const MirrorConfig& mirror, const MirrorGr
     int groupX = group.output.x;
     int groupY = group.output.y;
     if (group.output.useRelativePosition) {
-        if (screenW > 0) { groupX = static_cast<int>(group.output.relativeX * static_cast<float>(screenW)); }
-        if (screenH > 0) { groupY = static_cast<int>(group.output.relativeY * static_cast<float>(screenH)); }
+        if (screenW > 0) { groupX = GetRelativeOffset(group.output.relativeX, screenW); }
+        if (screenH > 0) { groupY = GetRelativeOffset(group.output.relativeY, screenH); }
     }
 
     groupedMirror.output.x = groupX + item.offsetX;
@@ -888,8 +889,8 @@ static void ComputeMirrorGroupAnchorScreen(const MirrorGroupConfig& group, const
     int groupX = group.output.x;
     int groupY = group.output.y;
     if (group.output.useRelativePosition) {
-        if (fullW > 0) groupX = static_cast<int>(group.output.relativeX * static_cast<float>(fullW));
-        if (fullH > 0) groupY = static_cast<int>(group.output.relativeY * static_cast<float>(fullH));
+        if (fullW > 0) groupX = GetRelativeOffset(group.output.relativeX, fullW);
+        if (fullH > 0) groupY = GetRelativeOffset(group.output.relativeY, fullH);
     }
     const std::string& anchor = group.output.relativeTo;
     const bool isScreen = anchor.size() > 6 && anchor.ends_with("Screen");
@@ -8424,6 +8425,7 @@ void RenderModeInternal(const ModeConfig* modeToRender, const GLState& s, int cu
 
     if (g_showGui.load(std::memory_order_relaxed) && g_mirrorDragMode.load(std::memory_order_relaxed) && hasMirrors && !InteractiveCreateActive()) {
         PROFILE_SCOPE_CAT("Mirror Drag Mode", "Input Handling");
+        ResolveRelativePositions(g_config, fullW, fullH);
         MirrorConfig* cachedMirror = nullptr;
         std::string cachedMirrorName;
         auto getMirror = [&](const std::string& name) -> MirrorConfig* {

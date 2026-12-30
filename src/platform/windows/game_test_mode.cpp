@@ -443,6 +443,34 @@ void TestModeSwitchResizesGame() {
     }
 }
 
+class SmallerWindow {
+public:
+    explicit SmallerWindow(HWND hwnd) : m_hwnd(hwnd) {
+        RECT before{};
+        GetWindowRect(hwnd, &m_rect);
+        GetClientRect(hwnd, &before);
+        SetSize(m_rect.right - m_rect.left - 90, m_rect.bottom - m_rect.top - 50);
+        const bool resized = WaitUntil(
+            [&] {
+                RECT now{};
+                return GetClientRect(hwnd, &now) && now.right != before.right;
+            },
+            std::chrono::seconds(5));
+        if (!resized) Skip("The window keeps its size.");
+    }
+    ~SmallerWindow() { SetSize(m_rect.right - m_rect.left, m_rect.bottom - m_rect.top); }
+    SmallerWindow(const SmallerWindow&) = delete;
+    SmallerWindow& operator=(const SmallerWindow&) = delete;
+
+private:
+    void SetSize(int width, int height) const {
+        SetWindowPos(m_hwnd, NULL, 0, 0, width, height, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
+    }
+
+    HWND m_hwnd;
+    RECT m_rect{};
+};
+
 // A new profile keeps Fullscreen at the size of the window, not at that of the monitor, which is all there is when it is written.
 void TestFullscreenFollowsWindowSize() {
     if (!IsResolutionChangeSupported(g_gameVersion)) Skip("Resolution changes are not supported on this game version.");
@@ -481,22 +509,7 @@ void TestFullscreenFollowsWindowSize() {
     Require(WaitForPublishedMode("Fullscreen", std::chrono::seconds(5)), "Fullscreen was not published after Wide.");
     requireWindowSize("after Wide");
 
-    struct RestoreSize {
-        HWND hwnd;
-        RECT rect{};
-        explicit RestoreSize(HWND window) : hwnd(window) { GetWindowRect(window, &rect); }
-        void Set(int width, int height) const {
-            SetWindowPos(hwnd, NULL, 0, 0, width, height, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
-        }
-        ~RestoreSize() { Set(rect.right - rect.left, rect.bottom - rect.top); }
-    } original(hwnd);
-    RECT before{};
-    GetClientRect(hwnd, &before);
-    original.Set(original.rect.right - original.rect.left - 90, original.rect.bottom - original.rect.top - 50);
-    RECT now{};
-    if (!WaitUntil([&] { return GetClientRect(hwnd, &now) && now.right != before.right; }, std::chrono::seconds(5))) {
-        Skip("The window keeps its size.");
-    }
+    const SmallerWindow smaller(hwnd);
     requireWindowSize("after a resize");
 }
 
@@ -1494,6 +1507,67 @@ void TestAddMirrorToCurrentMode() {
     SwitchModeOnRenderThread(DefaultModeId());
 
     Require(created, "The added mirror was never created or rendered by the active backend.");
+}
+
+// The pixel position in the config can be from before the game had a window, and from before a resize.
+void TestRelativeMirrorFollowsWindowSize() {
+    Require(WaitUntil([] { return GetRenderBackend() != RenderBackend::Unknown; }, std::chrono::seconds(20)),
+            "The render backend never latched.");
+    if (!IsResolutionChangeSupported(g_gameVersion)) Skip("Resolution changes are not supported on this game version.");
+    const HWND hwnd = g_subclassedHwnd.load(std::memory_order_acquire);
+    Require(hwnd != NULL, "No subclassed game window.");
+
+    RunOnRenderThread([] { InstallTestFixtureOnRenderThread(); });
+    struct Cleanup {
+        ~Cleanup() {
+            try {
+                RunOnRenderThread([] { RemoveTestFixtureOnRenderThread(); });
+                SwitchModeOnRenderThread(DefaultModeId());
+            } catch (...) {}
+        }
+    } cleanup;
+    Require(SwitchModeOnRenderThread(kTestModeId), "SwitchToMode refused the test mode.");
+    Require(WaitForPublishedMode(kTestModeId, std::chrono::seconds(5)), "The test mode was not published as current.");
+    RunOnRenderThread([] {
+        MirrorConfig mirror;
+        mirror.name = kTestMirrorAdded;
+        mirror.output.relativeTo = "topLeftScreen";
+        mirror.output.useRelativePosition = true;
+        mirror.output.relativeX = 0.5f;
+        mirror.output.relativeY = 0.25f;
+        mirror.output.x = 7;
+        mirror.output.y = 9;
+        mirror.rawOutput = true;
+        mirror.border.type = MirrorBorderType::Static;
+        MirrorCaptureConfig zone;
+        zone.relativeTo = "topLeftScreen";
+        mirror.input.push_back(zone);
+        AddMirrorToCurrentMode(std::move(mirror));
+        PublishGuiConfigSnapshot();
+    });
+
+    const auto requirePosition = [&](const std::string& when) {
+        RECT client{};
+        int x = -1, y = -1;
+        const bool matches = WaitUntil(
+            [&] {
+                if (!GetClientRect(hwnd, &client)) return false;
+                RunOnRenderThread([&] {
+                    std::shared_lock<std::shared_mutex> lock(g_mirrorInstancesMutex);
+                    const auto it = g_mirrorInstances.find(kTestMirrorAdded);
+                    if (it == g_mirrorInstances.end() || !it->second.cachedRenderState.isValid) return;
+                    x = it->second.cachedRenderState.mirrorScreenX;
+                    y = it->second.cachedRenderState.mirrorScreenY;
+                });
+                return std::abs(x - client.right / 2) <= 1 && std::abs(y - client.bottom / 4) <= 1;
+            },
+            std::chrono::seconds(5));
+        Require(matches, "A mirror at 50%, 25% is in the wrong place " + when + ": window " + std::to_string(client.right) + "x" +
+                             std::to_string(client.bottom) + ", mirror at " + std::to_string(x) + "," + std::to_string(y) + ".");
+    };
+    requirePosition("at first");
+    const SmallerWindow smaller(hwnd);
+    requirePosition("after a resize");
 }
 
 // Minecraft leaves partial alpha in its frame where it blends translucent geometry (and in the sky with Fabulous
@@ -3446,6 +3520,7 @@ const TestCase kTests[] = {
     { "vulkan.streaming_texture_lifetime", &TestVulkanStreamingTextureLifetime },
     { "vulkan.mirror_content_detection", &TestVulkanMirrorContentDetection },
     { "mirror.add_to_current_mode", &TestAddMirrorToCurrentMode },
+    { "mirror.relative_position_follows_window_size", &TestRelativeMirrorFollowsWindowSize },
     { "vulkan.mirrors_draw_game_opaque", &TestVulkanMirrorsDrawGameOpaque },
     { "vulkan.toolscreen_pipeline_draws", &TestVulkanToolscreenPipelineDraws },
     { "manual.eyezoom_screenshots", &TestEyeZoomScreenshots },
