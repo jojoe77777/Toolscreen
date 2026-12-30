@@ -1526,6 +1526,12 @@ foreach(test_case IN LISTS TOOLSCREEN_GUI_INTEGRATION_TEST_CASES)
     endif()
 endforeach()
 
+# Fails when a case is in no group. The GitHub build runs only the groups.
+add_test(
+    NAME toolscreen_gui_test_groups_have_every_case
+    COMMAND $<TARGET_FILE:toolscreen_gui_integration_tests> --list-groups
+)
+
 set(TOOLSCREEN_GUI_INTEGRATION_TEST_GROUPS
     config
     rebind

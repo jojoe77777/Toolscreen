@@ -539,7 +539,7 @@ const auto& GetTestGroupDefinitions() {
              "fullscreen-relative-display-dimensions-follow-window-resize",
              "fullscreen-relative-gui-publish-preserves-recalculated-size"}},
         {"rebind", {"key-rebind-", "key-repeat-", "hotkey-runtime-"}, {}},
-        {"render", {"mode-", "hook-", "vulkan-", "editor-"}, {"rebind-indicator-renders-below-settings-gui", "gl-state-restores-pixel-store", "gl-texture-grid-restores-state", "gl-scoped-unpack-state", "render-ninjabrain-information-message-translation-spans",
+        {"render", {"mode-", "mirror-", "hook-", "vulkan-", "editor-"}, {"rebind-indicator-renders-below-settings-gui", "gl-state-restores-pixel-store", "gl-texture-grid-restores-state", "gl-scoped-unpack-state", "render-ninjabrain-information-message-translation-spans",
                                   "gl-scoped-state-unbinds-sampler", "render-ninjabrain-translated-glyphs",
                                   "ninjabrain-extreme-prediction-payload", "ninjabrain-offline-keeps-data-stale",
                                   "cursor-trail-stamp-spacing", "cursor-trail-sprite-upright", "image-load-bottom-row-first", "image-load-outdated-decode-dropped", "gradient-stop-sort",
