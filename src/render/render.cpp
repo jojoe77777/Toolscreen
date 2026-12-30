@@ -1827,6 +1827,7 @@ const char* render_frag_shader = R"(#version 330 core
     uniform vec4 u_outputColor;
     uniform vec4 u_borderColor;
     uniform vec2 u_screenPixel;
+    uniform vec2 u_borderStep;
 
     bool hasBorderSample(vec2 coord, vec2 pixel) {
         return texture(filterTexture, coord + vec2(-pixel.x, -pixel.y)).a > 0.001 ||
@@ -1855,16 +1856,13 @@ const char* render_frag_shader = R"(#version 330 core
             discard;
         }
 
-        
-        for (int x = -u_borderWidth; x <= u_borderWidth; x++) {
-            for (int y = -u_borderWidth; y <= u_borderWidth; y++) {
-                
-                if (x == 0 && y == 0) continue;
-
-                vec2 offset = vec2(float(x), float(y)) * u_screenPixel;
-                float alpha = texture(filterTexture, TexCoord + offset).a;
-
-                if (alpha > 0.001) {
+        // Steps no wider than a captured pixel is drawn, so that none is missed.
+        float width = float(u_borderWidth);
+        ivec2 steps = ivec2(ceil(2.0 * width / u_borderStep));
+        for (int x = 0; x <= steps.x; x++) {
+            for (int y = 0; y <= steps.y; y++) {
+                vec2 offset = min(vec2(float(x), float(y)) * u_borderStep - width, width) * u_screenPixel;
+                if (texture(filterTexture, TexCoord + offset).a > 0.001) {
                     FragColor = u_borderColor;
                     return;
                 }
@@ -1882,6 +1880,7 @@ const char* render_passthrough_frag_shader = R"(#version 330 core
     uniform int u_borderWidth;
     uniform vec4 u_borderColor;
     uniform vec2 u_screenPixel;
+    uniform vec2 u_borderStep;
     uniform float u_opacity;
 
     bool hasBorderSample(vec2 coord, vec2 pixel) {
@@ -1911,14 +1910,13 @@ const char* render_passthrough_frag_shader = R"(#version 330 core
             discard;
         }
 
-        for (int x = -u_borderWidth; x <= u_borderWidth; x++) {
-            for (int y = -u_borderWidth; y <= u_borderWidth; y++) {
-                if (x == 0 && y == 0) continue;
-
-                vec2 offset = vec2(float(x), float(y)) * u_screenPixel;
-                float alpha = texture(filterTexture, TexCoord + offset).a;
-
-                if (alpha > 0.001) {
+        // Steps no wider than a captured pixel is drawn, so that none is missed.
+        float width = float(u_borderWidth);
+        ivec2 steps = ivec2(ceil(2.0 * width / u_borderStep));
+        for (int x = 0; x <= steps.x; x++) {
+            for (int y = 0; y <= steps.y; y++) {
+                vec2 offset = min(vec2(float(x), float(y)) * u_borderStep - width, width) * u_screenPixel;
+                if (texture(filterTexture, TexCoord + offset).a > 0.001) {
                     FragColor = u_borderColor;
                     return;
                 }
@@ -2297,11 +2295,13 @@ void InitializeShaders() {
     g_renderShaderLocs.outputColor = glGetUniformLocation(g_renderProgram, "u_outputColor");
     g_renderShaderLocs.borderColor = glGetUniformLocation(g_renderProgram, "u_borderColor");
     g_renderShaderLocs.screenPixel = glGetUniformLocation(g_renderProgram, "u_screenPixel");
+    g_renderShaderLocs.borderStep = glGetUniformLocation(g_renderProgram, "u_borderStep");
 
     g_renderPassthroughShaderLocs.filterTexture = glGetUniformLocation(g_renderPassthroughProgram, "filterTexture");
     g_renderPassthroughShaderLocs.borderWidth = glGetUniformLocation(g_renderPassthroughProgram, "u_borderWidth");
     g_renderPassthroughShaderLocs.borderColor = glGetUniformLocation(g_renderPassthroughProgram, "u_borderColor");
     g_renderPassthroughShaderLocs.screenPixel = glGetUniformLocation(g_renderPassthroughProgram, "u_screenPixel");
+    g_renderPassthroughShaderLocs.borderStep = glGetUniformLocation(g_renderPassthroughProgram, "u_borderStep");
     g_renderPassthroughShaderLocs.opacity = glGetUniformLocation(g_renderPassthroughProgram, "u_opacity");
 
     g_backgroundShaderLocs.backgroundTexture = glGetUniformLocation(g_backgroundProgram, "backgroundTexture");
@@ -4208,9 +4208,7 @@ static void RenderMirrorsDirect(const std::vector<MirrorConfig>& activeMirrors, 
             if (it == g_mirrorInstances.end()) continue;
             const MirrorInstance& inst = it->second;
             if (!inst.hasValidContent) continue;
-            const bool useDynamicBorderComposite =
-                conf.border.type == MirrorBorderType::Dynamic && conf.border.dynamicThickness == 1 && !conf.gradientOutput &&
-                !inst.capturedAsRawOutput;
+            const bool useDynamicBorderComposite = inst.drawsBorderOnScreen && !inst.capturedAsRawOutput;
 
             MirrorRenderData data{};
             data.config = &conf;
@@ -4329,9 +4327,12 @@ static void RenderMirrorsDirect(const std::vector<MirrorConfig>& activeMirrors, 
             if (renderData.useDynamicBorderComposite) {
                 const float screenPixelX = 1.0f / static_cast<float>((std::max)(1, renderData.outW));
                 const float screenPixelY = 1.0f / static_cast<float>((std::max)(1, renderData.outH));
+                const float borderStepX = static_cast<float>(GetMirrorBorderStep(conf.output.separateScale ? conf.output.scaleX : conf.output.scale));
+                const float borderStepY = static_cast<float>(GetMirrorBorderStep(conf.output.separateScale ? conf.output.scaleY : conf.output.scale));
 
                 if (conf.colorPassthrough) {
                     bindMirrorProgram(g_renderPassthroughProgram);
+                    glUniform2f(g_renderPassthroughShaderLocs.borderStep, borderStepX, borderStepY);
                     const float borderColor[4] = { conf.colors.border.r, conf.colors.border.g, conf.colors.border.b,
                                                    conf.colors.border.a * effectiveOpacity };
                     if (!renderPassthroughUniformsValid || lastRenderPassthroughBorderWidth != conf.border.dynamicThickness) {
@@ -4359,6 +4360,7 @@ static void RenderMirrorsDirect(const std::vector<MirrorConfig>& activeMirrors, 
                     renderPassthroughUniformsValid = true;
                 } else {
                     bindMirrorProgram(g_renderProgram);
+                    glUniform2f(g_renderShaderLocs.borderStep, borderStepX, borderStepY);
                     const float outputColor[4] = { conf.colors.output.r, conf.colors.output.g, conf.colors.output.b,
                                                    conf.colors.output.a * effectiveOpacity };
                     const float borderColor[4] = { conf.colors.border.r, conf.colors.border.g, conf.colors.border.b,
@@ -4548,6 +4550,12 @@ static void RenderMirrorsDirect(const std::vector<MirrorConfig>& activeMirrors, 
             glBufferSubData(GL_ARRAY_BUFFER, 0, sizeof(verts), verts);
             glDrawArrays(GL_TRIANGLES, 0, 6);
         }
+    }
+
+    for (const auto& renderData : mirrorsToRender) {
+        const MirrorConfig& conf = *renderData.config;
+        if (conf.border.type != MirrorBorderType::Static) { continue; }
+        QueryMirrorContent(conf.name, renderData.texture, conf.captureWidth, conf.captureHeight, fullW, fullH);
     }
 
     glDisable(GL_BLEND);

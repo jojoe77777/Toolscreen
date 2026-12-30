@@ -61,11 +61,11 @@ struct FilterShaderLocs {
 };
 
 struct RenderShaderLocs {
-    GLint filterTexture, borderWidth, outputColor, borderColor, screenPixel;
+    GLint filterTexture, borderWidth, outputColor, borderColor, screenPixel, borderStep;
 };
 
 struct RenderPassthroughShaderLocs {
-    GLint filterTexture, borderWidth, borderColor, screenPixel, opacity;
+    GLint filterTexture, borderWidth, borderColor, screenPixel, borderStep, opacity;
 };
 
 struct BackgroundShaderLocs {

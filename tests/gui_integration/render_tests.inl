@@ -717,6 +717,169 @@ void RunModeMirrorRenderTransparentOutputBorderTest(TestRunMode runMode = TestRu
     CleanupShaders();
 }
 
+// Compares each pixel of a mirror with a slow and simple calculation: a pixel belongs to the border when a matched one is within its width.
+void RunModeMirrorRenderBorderVariantsTest(TestRunMode runMode = TestRunMode::Automated) {
+    DummyWindow window(kWindowWidth, kWindowHeight, runMode == TestRunMode::Visual);
+    if (!g_hasModernGL) { std::cout << "SKIP (no GL 3.3+)" << std::endl; return; }
+    ResetGlobalTestState(PrepareCaseDirectory("mode_mirror_render_border_variants"));
+
+    constexpr int kCaptureW = 13, kCaptureH = 9;
+    const SimulatedOverlayGeometry geometry{ "border-variants", 420, 300, 0, 0, 420, 300 };
+    std::vector<unsigned char> pixels = MakeSolidRgbaPixels(geometry.fullW, geometry.fullH, 0, 0, 255);
+    const auto matches = [](int x, int y) { // From the top left of the capture area
+        return x >= 0 && y >= 0 && x < kCaptureW && y < kCaptureH && (x * 7 + y * 5 + x * y) % 11 == 0;
+    };
+    for (int y = 0; y < kCaptureH; ++y) {
+        for (int x = 0; x < kCaptureW; ++x) {
+            if (!matches(x, y)) { continue; }
+            unsigned char* const pixel = &pixels[(static_cast<size_t>(geometry.fullH - 1 - y) * geometry.fullW + x) * 4];
+            pixel[1] = 255;
+            pixel[2] = 0;
+        }
+    }
+    ScopedTexture2D source(geometry.fullW, geometry.fullH, pixels);
+
+    struct Variant { int thickness; float scaleX, scaleY; };
+    const Variant variants[] = { { 1, 1, 1 }, { 1, 4, 4 }, { 2, 1, 1 }, { 2, 2, 2 }, { 2, 3, 2 }, { 2, 2.3f, 1.7f }, { 2, 8, 8 }, { 3, 1, 4 },
+                                 { 3, 4.4f, 3.3f }, { 5, 2, 2 }, { 5, 5, 5 }, { 6, 4, 4 }, { 7, 3, 3 }, { 9, 1, 1 }, { 12, 4, 4 } };
+    int number = 0;
+    for (const Variant& variant : variants) {
+        for (const bool passthrough : { false, true }) {
+            MirrorConfig mirror = MakeMirrorRenderTestConfig("Variant " + std::to_string(++number), kCaptureW, kCaptureH, "topLeftScreen", 20, 30, 1.0f);
+            mirror.rawOutput = false;
+            mirror.colorPassthrough = passthrough;
+            mirror.output.separateScale = true;
+            mirror.output.scaleX = variant.scaleX;
+            mirror.output.scaleY = variant.scaleY;
+            mirror.border.dynamicThickness = variant.thickness;
+            mirror.colors.targetColors = { { 0.0f, 1.0f, 0.0f, 1.0f } };
+            mirror.colors.output = { 1.0f, 1.0f, 0.0f, 1.0f };
+            mirror.colors.border = { 1.0f, 0.0f, 0.0f, 1.0f };
+            mirror.colorSensitivity = 0.2f;
+            ModeConfig mode;
+            mode.id = "Border " + std::to_string(number);
+            mode.width = geometry.fullW;
+            mode.height = geometry.fullH;
+            mode.sources = { { ModeSourceType::Mirror, mirror.name } };
+            g_config.defaultMode = mode.id;
+            g_config.mirrors = { mirror };
+            g_config.modes = { mode };
+            g_configLoaded.store(true, std::memory_order_release);
+            InitializeMirrorRenderTestResources();
+
+            const std::string name = "thickness " + std::to_string(variant.thickness) + ", scale " + std::to_string(variant.scaleX) + " x " +
+                                     std::to_string(variant.scaleY) + (passthrough ? ", own colors" : "");
+            RenderModeOverlayFrameToSimulatedSurface(window, g_config, mode, geometry, source.id(), [&](const SurfaceSize& surface) {
+                std::vector<unsigned char> shown(static_cast<size_t>(surface.width) * surface.height * 4);
+                glReadPixels(0, 0, surface.width, surface.height, GL_RGBA, GL_UNSIGNED_BYTE, shown.data());
+                const int n = variant.thickness;
+                const int textureW = kCaptureW + 2 * n, textureH = kCaptureH + 2 * n;
+                const int width = static_cast<int>(textureW * variant.scaleX), height = static_cast<int>(textureH * variant.scaleY);
+                const ExpectedMirrorRect rect = GetCachedMirrorRect(mirror.name);
+                Expect(rect.width == width && rect.height == height, name + ": unexpected size.");
+
+                // The place in the texture. Exactly between two of its pixels, a graphics card may choose either.
+                bool unclear = false;
+                const auto toTexture = [&](int position, int size, int textureSize) {
+                    const double place = (position + 0.5) * textureSize / size;
+                    if (std::abs(place - std::round(place)) < 1e-3) { unclear = true; }
+                    return static_cast<int>(std::floor(place)) - n;
+                };
+                int compared = 0;
+                for (int y = 0; y < height; ++y) {
+                    for (int x = 0; x < width; ++x) {
+                        unclear = false;
+                        const bool inside = matches(toTexture(x, width, textureW), toTexture(y, height, textureH));
+                        bool border = false;
+                        for (int dy = -n; dy <= n && !border; ++dy) {
+                            for (int dx = -n; dx <= n && !border; ++dx) {
+                                border = matches(toTexture(x + dx, width, textureW), toTexture(y + dy, height, textureH));
+                            }
+                        }
+                        if (unclear) { continue; }
+                        ++compared;
+                        const unsigned char* const pixel =
+                            &shown[(static_cast<size_t>(surface.height - 1 - (rect.y + y)) * surface.width + rect.x + x) * 4];
+                        const Color expected = inside   ? (passthrough ? Color{ 0.0f, 1.0f, 0.0f, 1.0f } : mirror.colors.output)
+                                               : border ? mirror.colors.border
+                                                        : kExpectedRenderSurfaceClear;
+                        const Color actual{ pixel[0] / 255.0f, pixel[1] / 255.0f, pixel[2] / 255.0f, 1.0f };
+                        Expect(IsColorNear(actual, expected, 0.02f),
+                               name + ": wrong color at " + std::to_string(x) + "," + std::to_string(y) + (inside ? " inside." : border ? " in the border." : " outside."));
+                    }
+                }
+                Expect(compared > width * height / 2, name + ": too few pixels were compared.");
+            });
+        }
+    }
+    CleanupGPUResources();
+    CleanupShaders();
+}
+
+// A static border shows only while the mirror has a matched pixel.
+void RunModeMirrorRenderStaticBorderContentTest(TestRunMode runMode = TestRunMode::Automated) {
+    DummyWindow window(kWindowWidth, kWindowHeight, runMode == TestRunMode::Visual);
+    if (!g_hasModernGL) { std::cout << "SKIP (no GL 3.3+)" << std::endl; return; }
+    ResetGlobalTestState(PrepareCaseDirectory("mode_mirror_render_static_border_content"));
+
+    const SimulatedOverlayGeometry geometry{ "static-border", 320, 200, 0, 0, 320, 200 };
+    std::vector<unsigned char> onePixel = MakeSolidRgbaPixels(geometry.fullW, geometry.fullH, 0, 0, 255);
+    unsigned char* const matched = &onePixel[(static_cast<size_t>(geometry.fullH - 1 - 5) * geometry.fullW + 13) * 4];
+    matched[1] = 255;
+    matched[2] = 0;
+    ScopedTexture2D withContent(geometry.fullW, geometry.fullH, onePixel);
+    ScopedTexture2D withoutContent(geometry.fullW, geometry.fullH, MakeSolidRgbaPixels(geometry.fullW, geometry.fullH, 0, 0, 255));
+
+    int number = 0;
+    for (const bool passthrough : { false, true }) {
+        for (const float outputAlpha : { 1.0f, 0.0f }) {
+            for (const bool hide : { false, true }) {
+                MirrorConfig mirror = MakeMirrorRenderTestConfig("Static " + std::to_string(++number), 20, 10, "topLeftScreen", 60, 60, 4.0f);
+                mirror.rawOutput = false;
+                mirror.colorPassthrough = passthrough;
+                mirror.hideWhenOutputTransparent = hide;
+                mirror.border.type = MirrorBorderType::Static;
+                mirror.border.staticShape = MirrorBorderShape::Rectangle;
+                mirror.border.staticThickness = 6;
+                mirror.border.staticColor = { 1.0f, 0.0f, 0.0f, 1.0f };
+                mirror.colors.targetColors = { { 0.0f, 1.0f, 0.0f, 1.0f } };
+                mirror.colors.output = { 1.0f, 1.0f, 0.0f, outputAlpha };
+                mirror.colorSensitivity = 0.2f;
+                ModeConfig mode;
+                mode.id = "Static " + std::to_string(number);
+                mode.width = geometry.fullW;
+                mode.height = geometry.fullH;
+                mode.sources = { { ModeSourceType::Mirror, mirror.name } };
+                g_config.defaultMode = mode.id;
+                g_config.mirrors = { mirror };
+                g_config.modes = { mode };
+                g_configLoaded.store(true, std::memory_order_release);
+                InitializeMirrorRenderTestResources();
+
+                const auto showsBorder = [&](GLuint texture) {
+                    bool shown = false;
+                    for (int frame = 0; frame < 5; ++frame) { // The answer of the graphics card comes some frames later.
+                        RenderModeOverlayFrameToSimulatedSurface(window, g_config, mode, geometry, texture, [&](const SurfaceSize& surface) {
+                            const ExpectedMirrorRect rect = GetCachedMirrorRect(mirror.name);
+                            shown = IsColorNear(ReadFramebufferPixelColor(rect.x - 3, rect.y + rect.height / 2, surface.height),
+                                                mirror.border.staticColor, 0.05f);
+                            glFinish();
+                        });
+                    }
+                    return shown;
+                };
+                const std::string name = "Static border " + std::to_string(number);
+                const bool visible = passthrough || outputAlpha > 0.0f || !hide;
+                Expect(!showsBorder(withoutContent.id()), name + ": expected none without a matched pixel.");
+                Expect(showsBorder(withContent.id()) == visible, name + ": expected it for a single matched pixel, unless the color hides it.");
+                Expect(!showsBorder(withoutContent.id()), name + ": expected it to go away again.");
+            }
+        }
+    }
+    CleanupGPUResources();
+    CleanupShaders();
+}
+
 void RunModeEyeZoomSlideZoomInTest(TestRunMode runMode = TestRunMode::Automated) {
     DummyWindow window(kWindowWidth, kWindowHeight, runMode == TestRunMode::Visual);
     if (!g_hasModernGL) { std::cout << "SKIP (no GL 3.3+)" << std::endl; return; }

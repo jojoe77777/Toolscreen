@@ -92,41 +92,42 @@ foreach(test_case IN LISTS TOOLSCREEN_BACKGROUND_FIT_TEST_CASES)
     )
 endforeach()
 
-add_executable(toolscreen_mirror_content_scan_tests
-    tests/mirror_content_scan_tests.cpp
+add_executable(toolscreen_mirror_schedule_tests
+    tests/mirror_schedule_tests.cpp
 )
 
-target_include_directories(toolscreen_mirror_content_scan_tests PRIVATE
+target_include_directories(toolscreen_mirror_schedule_tests PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src
 )
 
-target_compile_definitions(toolscreen_mirror_content_scan_tests PRIVATE
+target_compile_definitions(toolscreen_mirror_schedule_tests PRIVATE
     NOMINMAX
     UNICODE
     _UNICODE
 )
 
 if(MSVC)
-    target_compile_options(toolscreen_mirror_content_scan_tests PRIVATE
+    target_compile_options(toolscreen_mirror_schedule_tests PRIVATE
         /W3
         /MP
         /EHsc
     )
 endif()
 
-toolscreen_configure_target_outputs(toolscreen_mirror_content_scan_tests)
-toolscreen_enable_release_symbols(toolscreen_mirror_content_scan_tests)
+toolscreen_configure_target_outputs(toolscreen_mirror_schedule_tests)
+toolscreen_enable_release_symbols(toolscreen_mirror_schedule_tests)
 
-set(TOOLSCREEN_MIRROR_CONTENT_SCAN_TEST_CASES
-    empty_and_transparent_have_no_content
-    single_alpha_pixel_found_at_block_boundaries
-    only_alpha_counts_within_requested_pixels
+set(TOOLSCREEN_MIRROR_SCHEDULE_TEST_CASES
+    few_mirrors_never_wait
+    longest_overdue_goes_first
+    some_mirrors_cannot_wait
+    slow_frames_recover
 )
 
-foreach(test_case IN LISTS TOOLSCREEN_MIRROR_CONTENT_SCAN_TEST_CASES)
+foreach(test_case IN LISTS TOOLSCREEN_MIRROR_SCHEDULE_TEST_CASES)
     add_test(
-        NAME toolscreen_mirror_content_scan_${test_case}
-        COMMAND $<TARGET_FILE:toolscreen_mirror_content_scan_tests> --run ${test_case}
+        NAME toolscreen_mirror_schedule_${test_case}
+        COMMAND $<TARGET_FILE:toolscreen_mirror_schedule_tests> --run ${test_case}
     )
 endforeach()
 

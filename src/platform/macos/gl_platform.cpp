@@ -225,6 +225,12 @@ void OnImGuiInitialized() { ClearGlErrors(); }
 
 bool SupportsWideLines() { return s_legacyContext; }
 
+// With 12 of them in one frame, Apple's driver sends the unfinished frame to the GPU, and Minecraft 1.16.1 falls from 300 to 110 FPS.
+// 10 were fine, and the game's own passes count too.
+int GetMirrorPassesPerFrame() { return 8; }
+
+int GetMaxMirrorBorderSamples() { return 25; }
+
 } // namespace platform::gl
 
 GLuint CreateShaderProgram(const char* vert, const char* frag, const char* compileErrorText, const char* linkErrorText) {

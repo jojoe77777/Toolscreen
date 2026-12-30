@@ -1333,6 +1333,8 @@ set(TOOLSCREEN_GUI_INTEGRATION_TEST_CASES
     mode-mirror-render-viewport-anchor-size-matrix
     mode-mirror-render-raw-output-dynamic-border-size
     mode-mirror-render-low-alpha-visibility
+    mode-mirror-render-border-variants
+    mode-mirror-render-static-border-content
     mode-mirror-render-relative-stretching
     mode-mirror-render-transparent-output-border
     mode-eyezoom-slide-zoom-in

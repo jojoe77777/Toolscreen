@@ -5,6 +5,7 @@
 #include "platform/windows/opengl_hooks.h"
 
 #include <Windows.h>
+#include <climits>
 
 namespace platform::gl {
 
@@ -24,6 +25,11 @@ const char* GetImGuiGlslVersion() { return "#version 330"; }
 void OnImGuiInitialized() {}
 
 bool SupportsWideLines() { return true; }
+
+int GetMirrorPassesPerFrame() { return INT_MAX; }
+
+// More would cost weak graphics cards more than the passes do.
+int GetMaxMirrorBorderSamples() { return 9; }
 
 } // namespace platform::gl
 

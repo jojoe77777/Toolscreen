@@ -34,7 +34,6 @@ struct MirrorInstance {
     int fbo_h = 0;
     std::chrono::steady_clock::time_point lastUpdateTime{};
     int forceUpdateFrames = 0;
-    std::vector<unsigned char> pixelBuffer;
     GLuint tempCaptureTexture = 0;
     int tempCaptureTextureW = 0;
     int tempCaptureTextureH = 0;
@@ -48,6 +47,7 @@ struct MirrorInstance {
     // This prevents race conditions when rawOutput setting changes mid-frame
     bool capturedAsRawOutput = false;
     bool capturedAsRawOutputBack = false;
+    bool drawsBorderOnScreen = false; // The last capture has no border yet
 
     // Desired rawOutput state - written by main thread, read by capture thread
     // This ensures capture thread always uses the latest value
@@ -105,7 +105,6 @@ struct MirrorInstance {
           fbo_h(other.fbo_h),
           lastUpdateTime(other.lastUpdateTime),
           forceUpdateFrames(other.forceUpdateFrames),
-          pixelBuffer(other.pixelBuffer),
           tempCaptureTexture(other.tempCaptureTexture),
           tempCaptureTextureW(other.tempCaptureTextureW),
           tempCaptureTextureH(other.tempCaptureTextureH),
@@ -115,6 +114,7 @@ struct MirrorInstance {
           hasValidContent(other.hasValidContent),
           capturedAsRawOutput(other.capturedAsRawOutput),
           capturedAsRawOutputBack(other.capturedAsRawOutputBack),
+          drawsBorderOnScreen(other.drawsBorderOnScreen),
           desiredRawOutput(other.desiredRawOutput.load(std::memory_order_relaxed)),
           finalFbo(other.finalFbo),
           finalTexture(other.finalTexture),
@@ -138,7 +138,6 @@ struct MirrorInstance {
           fbo_h(other.fbo_h),
           lastUpdateTime(other.lastUpdateTime),
           forceUpdateFrames(other.forceUpdateFrames),
-          pixelBuffer(std::move(other.pixelBuffer)),
           tempCaptureTexture(other.tempCaptureTexture),
           tempCaptureTextureW(other.tempCaptureTextureW),
           tempCaptureTextureH(other.tempCaptureTextureH),
@@ -148,6 +147,7 @@ struct MirrorInstance {
           hasValidContent(other.hasValidContent),
           capturedAsRawOutput(other.capturedAsRawOutput),
           capturedAsRawOutputBack(other.capturedAsRawOutputBack),
+          drawsBorderOnScreen(other.drawsBorderOnScreen),
           desiredRawOutput(other.desiredRawOutput.load(std::memory_order_relaxed)),
           finalFbo(other.finalFbo),
           finalTexture(other.finalTexture),
@@ -176,7 +176,6 @@ struct MirrorInstance {
             fbo_h = other.fbo_h;
             lastUpdateTime = other.lastUpdateTime;
             forceUpdateFrames = other.forceUpdateFrames;
-            pixelBuffer = other.pixelBuffer;
             tempCaptureTexture = other.tempCaptureTexture;
             tempCaptureTextureW = other.tempCaptureTextureW;
             tempCaptureTextureH = other.tempCaptureTextureH;
@@ -186,6 +185,7 @@ struct MirrorInstance {
             hasValidContent = other.hasValidContent;
             capturedAsRawOutput = other.capturedAsRawOutput;
             capturedAsRawOutputBack = other.capturedAsRawOutputBack;
+            drawsBorderOnScreen = other.drawsBorderOnScreen;
             desiredRawOutput.store(other.desiredRawOutput.load(std::memory_order_relaxed), std::memory_order_relaxed);
             finalFbo = other.finalFbo;
             finalTexture = other.finalTexture;
@@ -214,7 +214,6 @@ struct MirrorInstance {
             fbo_h = other.fbo_h;
             lastUpdateTime = other.lastUpdateTime;
             forceUpdateFrames = other.forceUpdateFrames;
-            pixelBuffer = std::move(other.pixelBuffer);
             tempCaptureTexture = other.tempCaptureTexture;
             tempCaptureTextureW = other.tempCaptureTextureW;
             tempCaptureTextureH = other.tempCaptureTextureH;
@@ -224,6 +223,7 @@ struct MirrorInstance {
             hasValidContent = other.hasValidContent;
             capturedAsRawOutput = other.capturedAsRawOutput;
             capturedAsRawOutputBack = other.capturedAsRawOutputBack;
+            drawsBorderOnScreen = other.drawsBorderOnScreen;
             desiredRawOutput.store(other.desiredRawOutput.load(std::memory_order_relaxed), std::memory_order_relaxed);
             finalFbo = other.finalFbo;
             finalTexture = other.finalTexture;

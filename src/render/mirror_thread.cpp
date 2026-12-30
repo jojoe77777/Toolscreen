@@ -1,5 +1,5 @@
 #include "mirror_thread.h"
-#include "mirror_content_scan.h"
+#include "mirror_schedule.h"
 #include "gui/gui.h"
 #include "runtime/logic_thread.h"
 #include "common/profiler.h"
@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <chrono>
 #include <unordered_map>
+#include <unordered_set>
 
 // Updated by UpdateMirrorCaptureConfigs (logic thread) and read by SwapBuffers hook.
 std::atomic<int> g_activeMirrorCaptureCount{ 0 };
@@ -624,6 +625,15 @@ void main() {
     }
 })";
 
+static const char* mt_content_frag_shader = R"(#version 330 core
+out vec4 FragColor;
+in vec2 TexCoord;
+uniform sampler2D mirrorTexture;
+void main() {
+    if (texture(mirrorTexture, TexCoord).a < 0.001) { discard; }
+    FragColor = vec4(1.0);
+})";
+
 static const char* mt_static_border_frag_shader = R"(#version 330 core
 out vec4 FragColor;
 in vec2 TexCoord;
@@ -705,6 +715,7 @@ static GLuint mt_dilateHorizontalProgram = 0;
 static GLuint mt_dilateVerticalProgram = 0;
 static GLuint mt_dilateVerticalPassthroughProgram = 0;
 static GLuint mt_staticBorderProgram = 0;
+static GLuint mt_contentProgram = 0;
 
 struct MT_FilterShaderLocs {
     GLint screenTexture = -1, sourceRect = -1;
@@ -780,11 +791,12 @@ static bool MT_InitializeShaders() {
     mt_dilateHorizontalProgram = MT_CreateShaderProgram(mt_passthrough_vert_shader, mt_dilate_horizontal_frag_shader);
     mt_dilateVerticalProgram = MT_CreateShaderProgram(mt_passthrough_vert_shader, mt_dilate_vertical_frag_shader);
     mt_dilateVerticalPassthroughProgram = MT_CreateShaderProgram(mt_passthrough_vert_shader, mt_dilate_vertical_passthrough_frag_shader);
+    mt_contentProgram = MT_CreateShaderProgram(mt_passthrough_vert_shader, mt_content_frag_shader);
     mt_staticBorderProgram = MT_CreateShaderProgram(mt_passthrough_vert_shader, mt_static_border_frag_shader);
 
     if (!mt_filterProgram || !mt_filterPassthroughProgram || !mt_passthroughProgram || !mt_backgroundProgram || !mt_renderProgram ||
         !mt_renderPassthroughProgram || !mt_maskedGradientProgram || !mt_dilateHorizontalProgram || !mt_dilateVerticalProgram ||
-        !mt_dilateVerticalPassthroughProgram || !mt_staticBorderProgram) {
+        !mt_dilateVerticalPassthroughProgram || !mt_staticBorderProgram || !mt_contentProgram) {
         Log("Mirror Thread: FATAL - Failed to create basic shader programs");
         return false;
     }
@@ -880,6 +892,9 @@ static bool MT_InitializeShaders() {
     glUseProgram(mt_maskedGradientProgram);
     glUniform1i(mt_maskedGradientShaderLocs.filterTexture, 0);
 
+    glUseProgram(mt_contentProgram);
+    glUniform1i(glGetUniformLocation(mt_contentProgram, "mirrorTexture"), 0);
+
     glUseProgram(mt_dilateHorizontalProgram);
     glUniform1i(mt_dilateHorizontalShaderLocs.sourceTexture, 0);
 
@@ -925,6 +940,10 @@ static void MT_CleanupShaders() {
     if (mt_maskedGradientProgram) {
         glDeleteProgram(mt_maskedGradientProgram);
         mt_maskedGradientProgram = 0;
+    }
+    if (mt_contentProgram) {
+        glDeleteProgram(mt_contentProgram);
+        mt_contentProgram = 0;
     }
     if (mt_dilateHorizontalProgram) {
         glDeleteProgram(mt_dilateHorizontalProgram);
@@ -1574,8 +1593,10 @@ static bool MT_CanRenderMirrorDirectToFinal(const ThreadedMirrorConfig& conf, bo
 }
 
 static bool MT_CanCompositeDynamicBorderOnScreen(const ThreadedMirrorConfig& conf, bool useRawOutput, bool writeToBack) {
-    return !writeToBack && !useRawOutput && !conf.gradientOutput && conf.borderType == MirrorBorderType::Dynamic &&
-           conf.dynamicBorderThickness == 1;
+    return !writeToBack && !useRawOutput && !conf.gradientOutput &&
+           CanDrawMirrorBorderOnScreen(conf.borderType, conf.dynamicBorderThickness, conf.outputSeparateScale ? conf.outputScaleX : conf.outputScale,
+                                       conf.outputSeparateScale ? conf.outputScaleY : conf.outputScale,
+                                       platform::gl::GetMaxMirrorBorderSamples());
 }
 
 static bool MT_ShouldUseSeparableDynamicBorder(const ThreadedMirrorConfig& conf, bool useRawOutput) {
@@ -2093,29 +2114,17 @@ struct MT_MirrorFbos {
     GLuint lastTempTex = 0;
     GLuint lastFinalBackTex = 0;
 
-    // Async PBO for content detection (replaces synchronous glReadPixels)
-    // Frame N+1: read back results from PBO (non-blocking) before starting new readback
-    GLuint contentDetectionPBO = 0;
-    int contentPBOWidth = 0;
-    int contentPBOHeight = 0;
-    bool contentReadbackPending = false;
-    GLsync contentReadbackFence = nullptr; // Fence for the async readback
-    int contentAsyncFailures = 0;
+    // Tells some frames later whether the capture has a matched pixel
+    GLuint contentQuery = 0;
+    bool contentQueryPending = false;
+    bool contentIsNew = false;
 };
 
-static constexpr int kMaxAsyncContentFailures = 3;
-
-static void MT_ReleaseContentDetectionResources(MT_MirrorFbos& fb) {
-    if (fb.contentReadbackFence && glIsSync(fb.contentReadbackFence)) { glDeleteSync(fb.contentReadbackFence); }
-    fb.contentReadbackFence = nullptr;
-    fb.contentReadbackPending = false;
-
-    if (fb.contentDetectionPBO) {
-        glDeleteBuffers(1, &fb.contentDetectionPBO);
-        fb.contentDetectionPBO = 0;
-    }
-    fb.contentPBOWidth = 0;
-    fb.contentPBOHeight = 0;
+static void MT_ReleaseContentQuery(MT_MirrorFbos& fb) {
+    if (fb.contentQuery) { glDeleteQueries(1, &fb.contentQuery); }
+    fb.contentQuery = 0;
+    fb.contentQueryPending = false;
+    fb.contentIsNew = false;
 }
 
 static void MT_DeleteMirrorFbos(MT_MirrorFbos& fb) {
@@ -2129,103 +2138,32 @@ static void MT_DeleteMirrorFbos(MT_MirrorFbos& fb) {
     fb.lastTempTex = 0;
     fb.lastFinalBackTex = 0;
 
-    MT_ReleaseContentDetectionResources(fb);
+    MT_ReleaseContentQuery(fb);
 }
 
 static bool MT_MirrorNeedsContentDetection(const ThreadedMirrorConfig& conf, bool useRawOutput) {
     return !useRawOutput && conf.borderType == MirrorBorderType::Static && conf.staticBorderThickness > 0;
 }
 
-static bool MT_HarvestContentReadback(MT_MirrorFbos& fb, bool& outHasContent) {
-    if (!fb.contentReadbackPending || !fb.contentReadbackFence) { return false; }
+static GLenum MT_GetContentQueryTarget() {
+    return GLEW_VERSION_3_3 || GLEW_ARB_occlusion_query2 ? GL_ANY_SAMPLES_PASSED : GL_SAMPLES_PASSED;
+}
 
-    const GLenum fenceStatus = glClientWaitSync(fb.contentReadbackFence, 0, 0);
-    if (fenceStatus == GL_WAIT_FAILED) {
-        ++fb.contentAsyncFailures;
-        MT_ReleaseContentDetectionResources(fb);
-        return false;
-    }
-    if (fenceStatus != GL_ALREADY_SIGNALED && fenceStatus != GL_CONDITION_SATISFIED) { return false; }
-
-    bool resultValid = false;
-    bool hasContent = false;
-    glBindBuffer(GL_PIXEL_PACK_BUFFER, fb.contentDetectionPBO);
-    const size_t pixelCount = static_cast<size_t>(fb.contentPBOWidth) * static_cast<size_t>(fb.contentPBOHeight);
-    const unsigned char* mapped = static_cast<const unsigned char*>(
-        glMapBufferRange(GL_PIXEL_PACK_BUFFER, 0, static_cast<GLsizeiptr>(pixelCount * 4), GL_MAP_READ_BIT));
-    if (mapped) {
-        hasContent = MirrorPixelsHaveNonZeroAlpha(mapped, pixelCount);
-        resultValid = glUnmapBuffer(GL_PIXEL_PACK_BUFFER) == GL_TRUE;
-    }
-    glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
-
-    if (glIsSync(fb.contentReadbackFence)) { glDeleteSync(fb.contentReadbackFence); }
-    fb.contentReadbackFence = nullptr;
-    fb.contentReadbackPending = false;
-
-    if (!resultValid) {
-        ++fb.contentAsyncFailures;
-        return false;
-    }
-    fb.contentAsyncFailures = 0;
-    outHasContent = hasContent;
+// False while the graphics card has not answered yet
+static bool MT_ReadContentQuery(MT_MirrorFbos& fb, bool& outHasContent) {
+    if (!fb.contentQueryPending) { return false; }
+    GLuint result = 0;
+    glGetQueryObjectuiv(fb.contentQuery, GL_QUERY_RESULT_AVAILABLE, &result);
+    if (result == 0) { return false; }
+    glGetQueryObjectuiv(fb.contentQuery, GL_QUERY_RESULT, &result);
+    fb.contentQueryPending = false;
+    outHasContent = result != 0;
     return true;
 }
 
-static bool MT_DetectContentSynchronously(MirrorInstance* inst, GLuint sourceFbo, int sourceW, int sourceH) {
-    if (!inst || sourceFbo == 0 || sourceW <= 0 || sourceH <= 0) { return false; }
-
-    const size_t requiredBytes = static_cast<size_t>(sourceW) * static_cast<size_t>(sourceH) * 4;
-    if (inst->pixelBuffer.size() < requiredBytes) {
-        inst->pixelBuffer.resize(requiredBytes);
-    }
-
-    GLint previousReadFramebuffer = 0;
-    GLint previousPackRowLength = 0;
-    glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &previousReadFramebuffer);
-    glGetIntegerv(GL_PACK_ROW_LENGTH, &previousPackRowLength);
-    glBindFramebuffer(GL_READ_FRAMEBUFFER, sourceFbo);
-    glPixelStorei(GL_PACK_ROW_LENGTH, 0);
-    glReadPixels(0, 0, sourceW, sourceH, GL_RGBA, GL_UNSIGNED_BYTE, inst->pixelBuffer.data());
-    glPixelStorei(GL_PACK_ROW_LENGTH, previousPackRowLength);
-    glBindFramebuffer(GL_READ_FRAMEBUFFER, static_cast<GLuint>(previousReadFramebuffer));
-
-    return MirrorPixelsHaveNonZeroAlpha(inst->pixelBuffer.data(), requiredBytes / 4);
-}
-
-static void MT_QueueContentReadback(MT_MirrorFbos& fb, GLuint sourceFbo, int sourceW, int sourceH) {
-    if (sourceFbo == 0 || sourceW <= 0 || sourceH <= 0) {
-        MT_ReleaseContentDetectionResources(fb);
-        return;
-    }
-
-    if (fb.contentDetectionPBO == 0 || fb.contentPBOWidth != sourceW || fb.contentPBOHeight != sourceH) {
-        if (fb.contentDetectionPBO == 0) { glGenBuffers(1, &fb.contentDetectionPBO); }
-        glBindBuffer(GL_PIXEL_PACK_BUFFER, fb.contentDetectionPBO);
-        glBufferData(GL_PIXEL_PACK_BUFFER, static_cast<GLsizeiptr>(sourceW) * static_cast<GLsizeiptr>(sourceH) * 4, nullptr,
-                     GL_STREAM_READ);
-        glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
-        fb.contentPBOWidth = sourceW;
-        fb.contentPBOHeight = sourceH;
-    }
-
-    if (fb.contentReadbackFence && glIsSync(fb.contentReadbackFence)) { glDeleteSync(fb.contentReadbackFence); }
-    fb.contentReadbackFence = nullptr;
-
-    GLint previousReadFramebuffer = 0;
-    GLint previousPackRowLength = 0;
-    glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &previousReadFramebuffer);
-    glGetIntegerv(GL_PACK_ROW_LENGTH, &previousPackRowLength);
-    glBindFramebuffer(GL_READ_FRAMEBUFFER, sourceFbo);
-    glBindBuffer(GL_PIXEL_PACK_BUFFER, fb.contentDetectionPBO);
-    glPixelStorei(GL_PACK_ROW_LENGTH, 0);
-    glReadPixels(0, 0, sourceW, sourceH, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
-    glPixelStorei(GL_PACK_ROW_LENGTH, previousPackRowLength);
-    glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
-    glBindFramebuffer(GL_READ_FRAMEBUFFER, static_cast<GLuint>(previousReadFramebuffer));
-
-    fb.contentReadbackFence = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
-    fb.contentReadbackPending = (fb.contentReadbackFence != nullptr);
+// An old config hides the border as well when the output color is transparent.
+static bool MT_CanMirrorContentShow(const ThreadedMirrorConfig& conf) {
+    return conf.colorPassthrough || !conf.hideWhenOutputTransparent || conf.outputColor.a >= 0.5f / 255.0f;
 }
 
 static std::unordered_map<std::string, MT_MirrorFbos> g_sameThreadMirrorFbos;
@@ -2444,6 +2382,46 @@ void SwapMirrorBuffers() {
     }
 }
 
+static bool MT_HasCaptureArea(const ThreadedMirrorConfig& conf) {
+    return !conf.input.empty() && conf.captureWidth > 0 && conf.captureHeight > 0;
+}
+
+static int MT_CountCapturePasses(const ThreadedMirrorConfig& conf) {
+    if (!MT_HasCaptureArea(conf)) { return 0; }
+    if (conf.rawOutput || MT_CanRenderMirrorDirectToFinal(conf, false, false) || MT_CanCompositeDynamicBorderOnScreen(conf, false, false)) {
+        return 1;
+    }
+    return MT_ShouldUseSeparableDynamicBorder(conf, false) ? 3 : 2;
+}
+
+// Needs g_mirrorInstancesMutex.
+static std::unordered_set<std::string> MT_FindWaitingMirrors(const std::vector<ThreadedMirrorConfig>& configs,
+                                                             std::chrono::steady_clock::time_point now) {
+    const int passesPerFrame = platform::gl::GetMirrorPassesPerFrame();
+    int passes = 0;
+    for (const auto& conf : configs) { passes += MT_CountCapturePasses(conf); }
+    if (passes <= passesPerFrame) { return {}; }
+
+    std::vector<MirrorUpdate> updates;
+    std::vector<const std::string*> names;
+    for (const auto& conf : configs) {
+        const auto instance = g_mirrorInstances.find(conf.name);
+        if (instance == g_mirrorInstances.end() || !MT_HasCaptureArea(conf)) { continue; }
+        auto overdue = std::chrono::duration_cast<std::chrono::microseconds>(now - instance->second.lastUpdateTime);
+        if (!MirrorUsesEveryFrameUpdates(conf.fps)) { overdue -= std::chrono::milliseconds(1000 / conf.fps); }
+        const bool canWait = instance->second.forceUpdateFrames <= 0 && instance->second.hasValidContent;
+        if (canWait && overdue.count() < 0) { continue; }
+        updates.push_back({ overdue, MT_CountCapturePasses(conf), canWait });
+        names.push_back(&conf.name);
+    }
+    std::unordered_set<std::string> waiting;
+    const std::vector<bool> waits = ChooseWaitingMirrors(updates, passesPerFrame);
+    for (size_t i = 0; i < waits.size(); ++i) {
+        if (waits[i]) { waiting.insert(*names[i]); }
+    }
+    return waiting;
+}
+
 bool RenderMirrorCapturesOnCurrentThread(const std::vector<ThreadedMirrorConfig>& activeMirrorConfigs, GLuint sourceTexture, int gameW,
                                          int gameH, int screenW, int screenH, int finalX, int finalY, int finalW, int finalH,
                                          bool stretchWithViewport) {
@@ -2471,8 +2449,9 @@ bool RenderMirrorCapturesOnCurrentThread(const std::vector<ThreadedMirrorConfig>
     auto now = std::chrono::steady_clock::now();
     std::unique_lock<std::shared_mutex> lock(g_mirrorInstancesMutex);
 
+    const std::unordered_set<std::string> waitingMirrors = MT_FindWaitingMirrors(activeMirrorConfigs, now);
     for (const auto& conf : activeMirrorConfigs) {
-        if (conf.input.empty() || conf.captureWidth <= 0 || conf.captureHeight <= 0) { continue; }
+        if (!MT_HasCaptureArea(conf)) { continue; }
 
         auto it = g_mirrorInstances.find(conf.name);
         if (it == g_mirrorInstances.end()) { continue; }
@@ -2481,8 +2460,8 @@ bool RenderMirrorCapturesOnCurrentThread(const std::vector<ThreadedMirrorConfig>
         if (MT_MirrorNeedsContentDetection(conf, conf.rawOutput)) {
             const auto pendingFbIt = g_sameThreadMirrorFbos.find(conf.name);
             bool detectedContent = false;
-            if (pendingFbIt != g_sameThreadMirrorFbos.end() && MT_HarvestContentReadback(pendingFbIt->second, detectedContent)) {
-                inst->hasFrameContent = detectedContent;
+            if (pendingFbIt != g_sameThreadMirrorFbos.end() && MT_ReadContentQuery(pendingFbIt->second, detectedContent)) {
+                inst->hasFrameContent = detectedContent && MT_CanMirrorContentShow(conf);
             }
         }
 
@@ -2490,6 +2469,7 @@ bool RenderMirrorCapturesOnCurrentThread(const std::vector<ThreadedMirrorConfig>
             auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(now - inst->lastUpdateTime).count();
             if (elapsed < (1000 / conf.fps)) { continue; }
         }
+        if (waitingMirrors.contains(conf.name)) { continue; }
 
         inst->desiredRawOutput.store(conf.rawOutput, std::memory_order_relaxed);
 
@@ -2543,7 +2523,7 @@ bool RenderMirrorCapturesOnCurrentThread(const std::vector<ThreadedMirrorConfig>
         const bool needsContentDetection = MT_MirrorNeedsContentDetection(conf, conf.rawOutput);
         if (!needsContentDetection) {
             PROFILE_SCOPE_CAT("Mirror Content Detection", "Rendering");
-            MT_ReleaseContentDetectionResources(fb);
+            MT_ReleaseContentQuery(fb);
             inst->hasFrameContent = true;
         }
 
@@ -2567,32 +2547,15 @@ bool RenderMirrorCapturesOnCurrentThread(const std::vector<ThreadedMirrorConfig>
             RenderMirrorToBuffer(inst, conf, sourceTexture, g_sameThreadCaptureVAO, g_sameThreadCaptureVBO,
                                  g_sameThreadSourceRectGpuCaches[conf.name], fb.backFbo, fb.tempBackFbo, &fb.lastTempTex,
                                  captureFinalFbo, gammaMode, gameW, gameH, false, &stateCache, true);
+            fb.contentIsNew = needsContentDetection;
         }
 
         {
             PROFILE_SCOPE_CAT("Finalize Mirror Capture", "Rendering");
-            if (needsContentDetection) {
-                GLuint contentSourceFbo = fb.backFbo;
-                int contentSourceW = inst->fbo_w;
-                int contentSourceH = inst->fbo_h;
-                if (MT_CanRenderMirrorDirectToFinal(conf, conf.rawOutput, false) && fb.finalBackFbo != 0 && inst->final_w > 0 &&
-                    inst->final_h > 0) {
-                    contentSourceFbo = fb.finalBackFbo;
-                    contentSourceW = inst->final_w;
-                    contentSourceH = inst->final_h;
-                }
-                if (!fb.contentReadbackPending) {
-                    if (fb.contentAsyncFailures < kMaxAsyncContentFailures) {
-                        MT_QueueContentReadback(fb, contentSourceFbo, contentSourceW, contentSourceH);
-                    }
-                    if (!fb.contentReadbackPending) {
-                        inst->hasFrameContent = MT_DetectContentSynchronously(inst, contentSourceFbo, contentSourceW, contentSourceH);
-                    }
-                }
-            }
             ComputeMirrorRenderCache(inst, conf, gameW, gameH, screenW, screenH, finalX, finalY, finalW, finalH, false,
                                      stretchWithViewport);
             inst->capturedAsRawOutput = conf.rawOutput;
+            inst->drawsBorderOnScreen = !needsFinalTarget;
             if (inst->gpuFence && glIsSync(inst->gpuFence)) { glDeleteSync(inst->gpuFence); }
             inst->gpuFence = nullptr;
             inst->hasValidContent = true;
@@ -2604,6 +2567,37 @@ bool RenderMirrorCapturesOnCurrentThread(const std::vector<ThreadedMirrorConfig>
     }
 
     return renderedAny;
+}
+
+void QueryMirrorContent(const std::string& mirrorName, GLuint texture, int captureWidth, int captureHeight, int screenW, int screenH) {
+    // A mode switch on the logic thread can remove the entry.
+    std::unique_lock<std::shared_mutex> lock(g_mirrorInstancesMutex);
+    const auto entry = g_sameThreadMirrorFbos.find(mirrorName);
+    if (entry == g_sameThreadMirrorFbos.end() || !entry->second.contentIsNew || entry->second.contentQueryPending ||
+        screenW <= 0 || screenH <= 0) {
+        return;
+    }
+    MT_MirrorFbos& fb = entry->second;
+    if (fb.contentQuery == 0) { glGenQueries(1, &fb.contentQuery); }
+
+    // Looks once at each captured pixel, in a corner of the screen, and changes nothing there.
+    glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
+    glUseProgram(mt_contentProgram);
+    glBindVertexArray(g_sameThreadCaptureVAO);
+    glActiveTexture(GL_TEXTURE0);
+    BindTextureDirect(GL_TEXTURE_2D, texture);
+    glBeginQuery(MT_GetContentQueryTarget(), fb.contentQuery);
+    for (int y = 0; y < captureHeight; y += screenH) { // More than once when the capture is larger than the screen
+        for (int x = 0; x < captureWidth; x += screenW) {
+            ViewportDirect(-x, -y, captureWidth, captureHeight);
+            glDrawArrays(GL_TRIANGLES, 0, 6);
+        }
+    }
+    glEndQuery(MT_GetContentQueryTarget());
+    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+    ViewportDirect(0, 0, screenW, screenH);
+    fb.contentQueryPending = true;
+    fb.contentIsNew = false;
 }
 
 // Update capture configs from main thread (call when active mirrors change)

@@ -328,6 +328,8 @@ const auto& GetTestCaseDefinitions() {
         {"mode-mirror-render-viewport-anchor-size-matrix", &RunModeMirrorRenderViewportAnchorSizeMatrixTest},
         {"mode-mirror-render-raw-output-dynamic-border-size", &RunModeMirrorRenderRawOutputDynamicBorderSizeTest},
         {"mode-mirror-render-low-alpha-visibility", &RunModeMirrorRenderLowAlphaVisibilityTest},
+        {"mode-mirror-render-border-variants", &RunModeMirrorRenderBorderVariantsTest},
+        {"mode-mirror-render-static-border-content", &RunModeMirrorRenderStaticBorderContentTest},
         {"mode-mirror-render-relative-stretching", &RunModeMirrorRenderRelativeStretchingTest},
         {"mode-mirror-render-transparent-output-border", &RunModeMirrorRenderTransparentOutputBorderTest},
         {"mode-eyezoom-slide-zoom-in", &RunModeEyeZoomSlideZoomInTest},

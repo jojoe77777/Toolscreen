@@ -186,7 +186,7 @@ if "%RUN_TESTS%"=="1" (
         toolscreen_game_state_source_tests ^
         toolscreen_path_sanitize_tests ^
         toolscreen_background_fit_layout_tests ^
-        toolscreen_mirror_content_scan_tests ^
+        toolscreen_mirror_schedule_tests ^
         toolscreen_startup_lifecycle_tests ^
         toolscreen_expression_parser_tests ^
         toolscreen_base64_tests ^

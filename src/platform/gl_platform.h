@@ -24,6 +24,10 @@ const char* GetImGuiGlslVersion();
 void OnImGuiInitialized();
 // False where glLineWidth accepts nothing but 1.
 bool SupportsWideLines();
+// How many render passes the captures of mirrors may take in one frame before mirrors take turns
+int GetMirrorPassesPerFrame();
+// How many texture samples per pixel drawing a mirror's border on the screen may take instead of separate render passes
+int GetMaxMirrorBorderSamples();
 
 } // namespace platform::gl
 

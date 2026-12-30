@@ -4,8 +4,10 @@
 #define GLEW_STATIC
 #endif
 #include <GL/glew.h>
+#include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <mutex>
 #include <shared_mutex>
@@ -37,6 +39,16 @@ inline bool IsMirrorRealtimeFps(int fps) {
 
 inline bool MirrorUsesEveryFrameUpdates(int fps) {
     return fps <= 0 || IsMirrorRealtimeFps(fps);
+}
+
+// How far apart the border shader may look for matched pixels, in pixels of the screen, without missing one.
+inline int GetMirrorBorderStep(float scale) { return (std::max)(1, static_cast<int>(scale)); }
+
+// Drawing the border together with the mirror saves two render passes. A wide border at a small scale would need too many samples.
+inline bool CanDrawMirrorBorderOnScreen(MirrorBorderType type, int thickness, float scaleX, float scaleY, int maxSamples) {
+    if (type != MirrorBorderType::Dynamic || thickness < 1) { return false; }
+    const auto samples = [thickness](float scale) { return std::ceil(2.0 * thickness / GetMirrorBorderStep(scale)) + 1.0; };
+    return samples(scaleX) * samples(scaleY) <= maxSamples;
 }
 
 // Named ThreadedMirrorConfig to avoid conflict with MirrorCaptureConfig in gui.h
@@ -90,6 +102,10 @@ void SwapMirrorBuffers();
 bool RenderMirrorCapturesOnCurrentThread(const std::vector<ThreadedMirrorConfig>& activeMirrorConfigs, GLuint sourceTexture, int gameW,
                                          int gameH, int screenW, int screenH, int finalX, int finalY, int finalW, int finalH,
                                          bool stretchWithViewport = false);
+
+// Takes g_mirrorInstancesMutex. Asks the graphics card whether a new capture has a matched pixel, which decides about a static border. Call it while drawing to the
+// screen: Apple's driver sends the unfinished frame to the GPU when a render pass with a query ends, and the last pass ends anyway.
+void QueryMirrorContent(const std::string& mirrorName, GLuint texture, int captureWidth, int captureHeight, int screenW, int screenH);
 
 void BuildThreadedMirrorConfigs(const std::vector<MirrorConfig>& activeMirrors, std::vector<ThreadedMirrorConfig>& outConfigs);
 
