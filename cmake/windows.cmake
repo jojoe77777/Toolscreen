@@ -516,7 +516,7 @@ if(TOOLSCREEN_ENABLE_JAR_PACKAGING OR TOOLSCREEN_ENABLE_EXE_PACKAGING)
         endif()
     endif()
 
-    set(TOOLSCREEN_EASYINJECT_COMMIT 4ab14ea018231c9d4ee3e348aefd79eaf38a0d55)
+    set(TOOLSCREEN_EASYINJECT_COMMIT 8ebefcbb8c8129515707223350eeb949e33040a3)
     FetchContent_Declare(
         easyinjectbundled
         GIT_REPOSITORY https://github.com/jojoe77777/EasyInjectBundled.git
