@@ -175,6 +175,9 @@ target_compile_definitions(toolscreen_sqlite PRIVATE SQLITE_THREADSAFE=0 SQLITE_
 # The installer. build-macos.sh puts install.sh, the libraries, the fonts and the icon into it.
 file(GLOB TOOLSCREEN_APP_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/platform/macos/app/*.mm")
 add_executable(toolscreen_app MACOSX_BUNDLE ${TOOLSCREEN_APP_SOURCES})
+# The installer has no need for speed.
+target_compile_options(toolscreen_app PRIVATE $<$<CONFIG:Release>:-Os>)
+target_compile_options(toolscreen_sqlite PRIVATE $<$<CONFIG:Release>:-Os>)
 target_link_libraries(toolscreen_app PRIVATE toolscreen_macos_options toolscreen_sqlite "-framework AppKit" "-framework CoreText" "-framework Foundation" "-framework Security")
 set_target_properties(toolscreen_app PROPERTIES
     OUTPUT_NAME Toolscreen

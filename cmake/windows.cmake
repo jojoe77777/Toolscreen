@@ -228,7 +228,7 @@ set_target_properties(toolscreen_wrapper PROPERTIES
 if(MSVC)
     target_compile_options(toolscreen_wrapper PRIVATE /W4 /EHsc)
 endif()
-target_link_options(toolscreen_wrapper PRIVATE $<$<CONFIG:Release>:/OPT:REF> $<$<CONFIG:Release>:/OPT:ICF> $<$<CONFIG:Release>:/INCREMENTAL:NO>)
+target_link_options(toolscreen_wrapper PRIVATE $<$<CONFIG:Release>:/INCREMENTAL:NO>)
 toolscreen_configure_target_outputs(toolscreen_wrapper)
 toolscreen_enable_release_symbols(toolscreen_wrapper)
 
@@ -516,7 +516,7 @@ if(TOOLSCREEN_ENABLE_JAR_PACKAGING OR TOOLSCREEN_ENABLE_EXE_PACKAGING)
         endif()
     endif()
 
-    set(TOOLSCREEN_EASYINJECT_COMMIT 8ebefcbb8c8129515707223350eeb949e33040a3)
+    set(TOOLSCREEN_EASYINJECT_COMMIT 64cd5cf5c6051a9fb25526757e77addb383be7a7)
     FetchContent_Declare(
         easyinjectbundled
         GIT_REPOSITORY https://github.com/jojoe77777/EasyInjectBundled.git
@@ -738,9 +738,9 @@ END
             "${easyinjectbundled_exe_SOURCE_DIR}/src/main/resources/dlls/liblogger_arm64.dll"
             "${easyinjectbundled_exe_SOURCE_DIR}/custom-wrapper/toolscreen-wrapper.exe"
         )
-        set_source_files_properties("${CMAKE_CURRENT_BINARY_DIR}/easyinjectbundled-exe/embedded_resources.rc"
+        set_property(SOURCE "${CMAKE_CURRENT_BINARY_DIR}/easyinjectbundled-exe/embedded_resources.rc"
             TARGET_DIRECTORY EasyInjectExe
-            PROPERTIES OBJECT_DEPENDS "${TOOLSCREEN_EXE_EMBEDDED_FILES}")
+            APPEND PROPERTY OBJECT_DEPENDS "${TOOLSCREEN_EXE_EMBEDDED_FILES}")
 
         add_custom_target(toolscreen_prepare_easyinject_exe_inputs
             COMMAND ${CMAKE_COMMAND} -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/check_agents.cmake" "${TOOLSCREEN_PACKAGING_X64_DLL_PATH}" "${TOOLSCREEN_PACKAGING_ARM64_DLL_PATH}"
@@ -763,6 +763,7 @@ END
         )
 
         add_dependencies(EasyInjectExe toolscreen_prepare_easyinject_exe_inputs)
+        add_dependencies(easyinject_packed_dlls toolscreen_prepare_easyinject_exe_inputs)
 
         add_custom_target(installer_exe ALL
             DEPENDS EasyInjectExe
@@ -798,6 +799,15 @@ END
                 "if(WRAPPER_TYPE_INDEX LESS 0 OR WRAPPER_HASH_INDEX LESS WRAPPER_TYPE_INDEX)\n"
                 "  message(FATAL_ERROR \"EasyInject EXE did not report the packaged wrapper as a support resource:\\n\${INFO_OUTPUT}\")\n"
                 "endif()\n"
+                # The EXE unpacks its DLLs for this.
+                "string(TOLOWER \"\${INFO_OUTPUT}\" INFO_OUTPUT_LOWER)\n"
+                "foreach(DLL \"${TOOLSCREEN_PACKAGING_X64_DLL_PATH}\" \"${TOOLSCREEN_PACKAGING_ARM64_DLL_PATH}\"\n"
+                "        \"${TOOLSCREEN_PACKAGING_X64_LIBLOGGER_PATH}\" \"${TOOLSCREEN_PACKAGING_ARM64_LIBLOGGER_PATH}\")\n"
+                "  file(SHA512 \"\${DLL}\" DLL_SHA512)\n"
+                "  if(NOT INFO_OUTPUT_LOWER MATCHES \"sha512: \${DLL_SHA512}\")\n"
+                "    message(FATAL_ERROR \"EasyInject EXE does not contain \${DLL}:\\n\${INFO_OUTPUT}\")\n"
+                "  endif()\n"
+                "endforeach()\n"
             )
             file(GENERATE
                 OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/cmake/check_toolscreen_exe_resources_$<CONFIG>.cmake"

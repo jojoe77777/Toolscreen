@@ -29,6 +29,9 @@ function(toolscreen_enable_release_symbols target_name)
             target_link_options(${target_name} PRIVATE
                 $<$<CONFIG:Release>:/DEBUG:FULL>
                 $<$<CONFIG:MinSizeRel>:/DEBUG:FULL>
+                # With /DEBUG the linker keeps code that nothing uses. ICF would put wrong names into stack traces.
+                $<$<CONFIG:Release>:/OPT:REF,NOICF>
+                $<$<CONFIG:MinSizeRel>:/OPT:REF,NOICF>
             )
         endif()
     endif()
