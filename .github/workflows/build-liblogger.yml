@@ -123,7 +123,8 @@ jobs:
             out/build-liblogger/windows-${{ matrix.artifact_arch }}/bin/Release/liblogger_${{ matrix.artifact_arch }}.pdb
 
   build-liblogger-linux:
-    runs-on: ubuntu-latest
+    # The package sources below are the ones of this version (noble). A newer one would also make the libraries need a newer glibc.
+    runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
       matrix:
