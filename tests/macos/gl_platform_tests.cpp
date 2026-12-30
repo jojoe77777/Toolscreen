@@ -166,6 +166,53 @@ void main() { FragColor = Color; })");
     CheckNoGlError("Reading");
 }
 
+// What several overlays do in one frame: each draw replaces the corners in the same buffer.
+void ReplaceBufferBetweenDraws() {
+    GLuint texture = 0;
+    glGenTextures(1, &texture);
+    BindTextureDirect(GL_TEXTURE_2D, texture);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 2, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+    GLuint framebuffer = 0;
+    glGenFramebuffers(1, &framebuffer);
+    glBindFramebuffer(GL_FRAMEBUFFER, framebuffer);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, texture, 0);
+    const GLuint program = CreateShaderProgram("#version 330 core\nlayout(location = 0) in vec2 aPos;\nvoid main() { gl_Position = vec4(aPos, 0.0, 1.0); }",
+                                               "#version 330 core\nuniform vec4 color;\nout vec4 FragColor;\nvoid main() { FragColor = color; }");
+    GLuint vertexArray = 0;
+    GLuint buffer = 0;
+    glGenVertexArrays(1, &vertexArray);
+    glBindVertexArray(vertexArray);
+    glGenBuffers(1, &buffer);
+    glBindBuffer(GL_ARRAY_BUFFER, buffer);
+    constexpr GLint kCapacity = 192 * sizeof(float);
+    glBufferData(GL_ARRAY_BUFFER, kCapacity, nullptr, GL_DYNAMIC_DRAW);
+    glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, nullptr);
+    glEnableVertexAttribArray(0);
+    ViewportDirect(0, 0, 2, 1);
+    glUseProgram(program);
+    static const float left[] = { -1, -1, 0, -1, 0, 1, -1, -1, 0, 1, -1, 1 };
+    static const float right[] = { 0, -1, 1, -1, 1, 1, 0, -1, 1, 1, 0, 1 };
+    glBufferSubData(GL_ARRAY_BUFFER, 0, sizeof(left), left);
+    glUniform4f(glGetUniformLocation(program, "color"), 1, 0, 0, 1);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+    glBufferSubData(GL_ARRAY_BUFFER, 0, sizeof(right), right);
+    glUniform4f(glGetUniformLocation(program, "color"), 0, 0, 1, 1);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+
+    std::uint8_t pixels[8] = {};
+    glReadPixels(0, 0, 2, 1, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+    Check(std::memcmp(pixels, "\xff\x00\x00\xff\x00\x00\xff\xff", 8) == 0, "each draw has its own corners");
+    GLint size = 0;
+    GLint usage = 0;
+    glGetBufferParameteriv(GL_ARRAY_BUFFER, GL_BUFFER_SIZE, &size);
+    glGetBufferParameteriv(GL_ARRAY_BUFFER, GL_BUFFER_USAGE, &usage);
+    Check(size == kCapacity, "the buffer keeps its size");
+    Check(usage == GL_STREAM_DRAW, "the buffer has new storage, so that the driver does not split the frame");
+    glUseProgram(0);
+    glBindVertexArray(0);
+    CheckNoGlError("Replacing a buffer");
+}
+
 void TestContext(CGLOpenGLProfile profile) {
     const bool legacy = profile == kCGLOGLPVersion_Legacy;
     Check(!platform::gl::HasCurrentContext() && !platform::gl::LoadFunctions(), "nothing works without a context");
@@ -181,6 +228,7 @@ void TestContext(CGLOpenGLProfile profile) {
     Check(!!GLEW_VERSION_3_2 == !legacy, "GLEW reports the version of the context, not of the library");
     LinkAllPrograms();
     DrawInstancesAndReadBack(legacy);
+    ReplaceBufferBetweenDraws();
 }
 
 void LegacyContext() { TestContext(kCGLOGLPVersion_Legacy); }

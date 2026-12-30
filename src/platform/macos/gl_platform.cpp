@@ -137,6 +137,17 @@ const char* UseCoreFunctions() {
     return nullptr;
 }
 
+// When a buffer changes that the current frame has already drawn from, Apple's driver sends the unfinished frame to the GPU and the
+// next one waits for it. New storage avoids that. The old contents are lost, so callers replace everything that they draw.
+PFNGLBUFFERSUBDATAPROC s_bufferSubData = nullptr;
+
+void BufferSubDataWithNewStorage(GLenum target, GLintptr offset, GLsizeiptr size, const void* data) {
+    GLint capacity = 0;
+    glGetBufferParameteriv(target, GL_BUFFER_SIZE, &capacity);
+    if (offset == 0 && size > 0 && size <= capacity) { glBufferData(target, capacity, nullptr, GL_STREAM_DRAW); }
+    s_bufferSubData(target, offset, size, data);
+}
+
 std::string GetGlText(GLenum name) {
     const GLubyte* const text = glGetString(name);
     return text ? reinterpret_cast<const char*>(text) : "unknown";
@@ -198,6 +209,9 @@ bool LoadFunctions() {
         s_refusedContext = context;
         return false;
     }
+
+    s_bufferSubData = __glewBufferSubData;
+    __glewBufferSubData = &BufferSubDataWithNewStorage;
 
     Log("[RENDER] " + description + (s_legacyContext ? ", shaders translated to GLSL 1.20." : "."));
     return true;
