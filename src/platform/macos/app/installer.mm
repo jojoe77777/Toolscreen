@@ -23,7 +23,7 @@ NSString* GetLauncherName(NSString* kind) { return [kind isEqualToString:@"mcsr"
 enum class Action { Install, Uninstall };
 
 struct Problem {
-    enum class Kind { None, Cancelled, LauncherStaysOpen, FileIsLocked, NoDatabase, Other };
+    enum class Kind { None, Cancelled, LauncherStaysOpen, FileIsLocked, NoDatabase, Sandbox, Other };
     Kind kind = Kind::None;
     NSString* detail = @""; // The launcher, the file or the reason
 };
@@ -34,6 +34,7 @@ Problem GetProblem(const Result& result) {
         // A program that the script runs can have said something before.
         return { Problem::Kind::FileIsLocked, [result.error componentsSeparatedByString:@"\n"].lastObject };
     }
+    if (result.status == kModrinthSandbox) { return { Problem::Kind::Sandbox, @"" }; }
     return { result.status == kNoDatabase ? Problem::Kind::NoDatabase : Problem::Kind::Other, result.error };
 }
 
@@ -52,6 +53,9 @@ void ShowProblem(const Problem& problem, Action action) {
         break;
     case Problem::Kind::NoDatabase:
         blocks = { { .text = @"Toolscreen could not read this instance from Modrinth App." }, { .kind = Block::Kind::Path, .text = problem.detail } };
+        break;
+    case Problem::Kind::Sandbox:
+        blocks = { { .text = @"Modrinth App runs this instance in a sandbox, and Toolscreen can’t load there. Turn off sandboxing for this instance, then try again." } };
         break;
     case Problem::Kind::Other: blocks = { { .text = [@"Something went wrong: " stringByAppendingString:problem.detail] } }; break;
     }

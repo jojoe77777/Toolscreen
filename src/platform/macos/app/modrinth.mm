@@ -1,5 +1,7 @@
 #include "modrinth.h"
 
+#include "install_script.h"
+
 #include <cstdio>
 #include <cstdlib>
 #include <optional>
@@ -88,8 +90,9 @@ NSString* FindDatabase(NSString* instance, NSString** error) {
     return nil;
 }
 
+// Also that of an installation on a PC
 NSString* RemoveWrapper(NSString* command) {
-    NSRegularExpression* const pattern = [NSRegularExpression regularExpressionWithPattern:@"(^|\\s)[\"']?[^\\s\"']*/toolscreen-wrapper[\"']?(?=\\s|$)"
+    NSRegularExpression* const pattern = [NSRegularExpression regularExpressionWithPattern:@"(^|\\s)(\"[^\"]*|'[^']*|[^\\s\"']*)/toolscreen-wrapper(\\.exe)?[\"']?(?=\\s|$)"
                                                                                    options:0
                                                                                      error:nil];
     NSString* const rest = [pattern stringByReplacingMatchesInString:command options:0 range:NSMakeRange(0, command.length) withTemplate:@""];
@@ -102,14 +105,23 @@ NSString* ReadGeneralWrapper(Database& database) {
     return RemoveWrapper(database.Read("SELECT hook_wrapper FROM settings LIMIT 1", @[]) ?: @"");
 }
 
-// nil removes it.
+// Older versions for Windows started the installer before the game. The game does not start with that here.
+bool IsOldCommand(NSString* command) {
+    NSString* const pattern = @"(?i)(^|-jar\\s+)([\"']([^\"']*[/\\\\])?toolscreen[^/\\\\\"']*\\.(exe|jar)[\"']|([^\"'\\s]*[/\\\\])?toolscreen[^/\\\\\"'\\s]*\\.(exe|jar)(\\s|$))";
+    return command && [command rangeOfString:pattern options:NSRegularExpressionSearch].location != NSNotFound;
+}
+
+// nil removes it. An empty command of an instance hides the one in the settings of the app. A space before ours stands for it, because it
+// has to come back.
 NSString* GetNewWrapper(NSString* current, NSString* general, NSString* wrapper) {
+    const bool wasEmpty = current && (current.length == 0 || [current hasPrefix:@" "]);
     if (wrapper) {
         NSString* const own = RemoveWrapper(current ?: general);
-        return own.length > 0 ? [NSString stringWithFormat:@"%@ %@", own, wrapper] : wrapper;
+        return own.length > 0 ? [NSString stringWithFormat:@"%@ %@", own, wrapper] : wasEmpty ? [@" " stringByAppendingString:wrapper] : wrapper;
     }
     NSString* const own = RemoveWrapper(current ?: @"");
-    return own.length > 0 && ![own isEqualToString:general] ? own : nil;
+    if (own.length == 0) { return wasEmpty ? @"" : nil; }
+    return [own isEqualToString:general] ? nil : own;
 }
 
 void ChangeInstance(Database& database, NSString* name, NSString* wrapper) {
@@ -121,15 +133,21 @@ void ChangeInstance(Database& database, NSString* name, NSString* wrapper) {
         } else {
             database.Write("UPDATE profiles SET override_hook_wrapper = NULL WHERE path = ?1", @[ name ]);
         }
+        if (database.HasColumn("profiles", "override_hook_pre_launch") &&
+            IsOldCommand(database.Read("SELECT override_hook_pre_launch FROM profiles WHERE path = ?1", @[ name ]))) {
+            database.Write("UPDATE profiles SET override_hook_pre_launch = NULL WHERE path = ?1", @[ name ]);
+        }
         return;
     }
     // The column holds SQLite's binary form of JSON. All other settings in it stay.
     NSString* const id = database.Read("SELECT id FROM instances WHERE path = ?1", @[ name ]);
-    NSString* const settings =
+    NSString* settings =
         database.Read("SELECT json(overrides) FROM instance_launch_overrides WHERE instance_id = ?1 AND json_type(overrides) = 'object'", @[ id ?: @"" ]) ?: @"{}";
     NSString* const current = database.Read("SELECT json_extract(?1, '$.hooks.wrapper')", @[ settings ]);
     NSString* const changed = GetNewWrapper(current, general, wrapper);
-    if (!changed && !current) { return; }
+    const bool hasOldCommand = IsOldCommand(database.Read("SELECT json_extract(?1, '$.hooks.pre_launch')", @[ settings ]));
+    if (!changed && !current && !hasOldCommand) { return; }
+    if (hasOldCommand) { settings = database.Read("SELECT json_remove(?1, '$.hooks.pre_launch')", @[ settings ]) ?: settings; }
     NSString* result = nil;
     if (changed) {
         // The step in between is for "hooks": null.
@@ -145,6 +163,18 @@ void ChangeInstance(Database& database, NSString* name, NSString* wrapper) {
     database.Write("INSERT INTO instance_launch_overrides (instance_id, overrides) VALUES (?1, jsonb(?2)) "
                    "ON CONFLICT(instance_id) DO UPDATE SET overrides = excluded.overrides",
                    @[ id, result ]);
+}
+
+// Modrinth App does not start an instance with a wrapper command in its sandbox.
+bool IsSandboxed(Database& database, NSString* name) {
+    NSString* mode = nil;
+    if (database.HasColumn("instance_launch_overrides", "overrides")) {
+        mode = database.Read("SELECT json_extract(json(o.overrides), '$.sandbox.mode') FROM instance_launch_overrides o JOIN instances i ON i.id = o.instance_id "
+                             "WHERE i.path = ?1",
+                             @[ name ]);
+    }
+    if (!mode && database.HasColumn("settings", "sandbox")) { mode = database.Read("SELECT json_extract(json(sandbox), '$.mode') FROM settings LIMIT 1", @[]); }
+    return mode.length > 0 && ![mode isEqualToString:@"never"];
 }
 
 int Fail(NSString* error) {
@@ -164,9 +194,16 @@ int RunModrinthCommand(NSArray<NSString*>* arguments) {
         return path || !error ? 0 : Fail(error);
     }
     if (!path) { return Fail(error ?: @"No database has this instance."); }
-    if (arguments.count < 3) { return 64; }
-    Database database(path, true);
+    const bool isCheck = [arguments[0] isEqualToString:@"check"];
+    if (!isCheck && arguments.count < 3) { return 64; }
+    Database database(path, !isCheck);
     if (NSString* const name = FindName(database, instance.lastPathComponent)) {
+        if (![arguments[0] isEqualToString:@"off"] && IsSandboxed(database, name)) {
+            std::fputs("Error: Modrinth App runs this instance in a sandbox, and Toolscreen can\u2019t load there. Turn off sandboxing for this instance, then try again.\n",
+                       stderr);
+            return kModrinthSandbox;
+        }
+        if (isCheck) { return database.GetError() ? Fail(database.GetError()) : 0; }
         ChangeInstance(database, name, [arguments[0] isEqualToString:@"on"] ? arguments[2] : nil);
     }
     return database.GetError() ? Fail(database.GetError()) : 0;

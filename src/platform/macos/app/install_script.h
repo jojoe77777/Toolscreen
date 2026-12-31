@@ -8,7 +8,8 @@ namespace installer {
 // How install.sh ends
 constexpr int kLauncherIsOpen = 75;
 constexpr int kFileIsLocked = 76; // The last line of the error is the path of the file.
-constexpr int kNoDatabase = 77;   // Of Modrinth App
+constexpr int kNoDatabase = 77;      // Of Modrinth App
+constexpr int kModrinthSandbox = 78; // It starts the instance in its sandbox, where a wrapper command does not work.
 
 struct Result {
     bool ok = false;

@@ -81,11 +81,29 @@ launcher_settings_file() {   # <data folder>
   done
 }
 
+# Qt writes other letters than those of English as \x and the number of the character, or of its two halves.
+decode_letters() {   # <value>
+  local text="$1" out="" code low=0 octets
+  while [[ "$text" =~ ^(.*)\\x([0-9a-fA-F]{1,4})(.*)$ ]]; do
+    text="${BASH_REMATCH[1]}"
+    code=$((16#${BASH_REMATCH[2]}))
+    out="${BASH_REMATCH[3]}$out"
+    if ((code >= 0xdc00 && code < 0xe000)); then low=$code; continue; fi
+    if ((code >= 0xd800 && code < 0xdc00)); then code=$((0x10000 + ((code - 0xd800) << 10) + (low - 0xdc00))); fi
+    if ((code < 0x80)); then octets="$(printf '\\%03o' "$code")"
+    elif ((code < 0x800)); then octets="$(printf '\\%03o' $((0xc0 | code >> 6)) $((0x80 | (code & 63))))"
+    elif ((code < 0x10000)); then octets="$(printf '\\%03o' $((0xe0 | code >> 12)) $((0x80 | (code >> 6 & 63))) $((0x80 | (code & 63))))"
+    else octets="$(printf '\\%03o' $((0xf0 | code >> 18)) $((0x80 | (code >> 12 & 63))) $((0x80 | (code >> 6 & 63))) $((0x80 | (code & 63))))"; fi
+    out="$(printf "$octets")$out"
+  done
+  printf '%s' "$text$out"
+}
+
 instances_folder() {   # <data folder>
   local settings folder=""
   settings="$(launcher_settings_file "$1")"
   if [[ -n "$settings" ]]; then
-    folder="$(cfg_get InstanceDir <"$settings" | sed -E 's/^"(.*)"$/\1/; s/\\(["\\])/\1/g')"
+    folder="$(decode_letters "$(cfg_get InstanceDir <"$settings" | sed -E 's/^"(.*)"$/\1/')" | sed -E 's/\\(["\\])/\1/g')"
   fi
   case "${folder:=instances}" in
     /*) printf '%s' "$folder" ;;
@@ -121,35 +139,40 @@ global_settings_for() {   # <instance>
 # Prism writes it with Qt: sections, and quotes around some values. MultiMC writes plain lines. Our keys belong to the general
 # section, which is [General] or whatever stands before the first section. Values are kept as they are in the file.
 
+# People edit these files too: there can be spaces around "=", and the last of two lines counts.
+cfg_awk='
+  function name_of(line,   name) {
+    if (!index(line, "=")) return ""
+    name = substr(line, 1, index(line, "=") - 1)
+    gsub(/^[ \t]+|[ \t]+$/, "", name)
+    return name
+  }
+  function is_ours(line) { return !outside && name_of(line) == ENVIRON["KEY"] }
+  /^\[/ { outside = ($0 !~ /^\[General\]/) }'
+
 cfg_get() {   # <key>, file on stdin
-  KEY="$1" awk '
+  KEY="$1" awk "$cfg_awk"'
     { sub(/\r$/, "") }
-    /^\[/ { outside = ($0 != "[General]"); next }
-    !outside && index($0, ENVIRON["KEY"] "=") == 1 && !found { print substr($0, length(ENVIRON["KEY"]) + 2); found = 1 }'
+    is_ours($0) { value = substr($0, index($0, "=") + 1); gsub(/^[ \t]+|[ \t]+$/, "", value); found = 1 }
+    END { if (found) print value }'
 }
 
 cfg_has() {   # <key>, file on stdin
-  [[ "$(KEY="$1" awk '/^\[/ { outside = ($0 !~ /^\[General\]/); next } !outside && index($0, ENVIRON["KEY"] "=") == 1 { n++ } END { print n + 0 }')" != 0 ]]
+  [[ "$(KEY="$1" awk "$cfg_awk"' is_ours($0) { n++ } END { print n + 0 }')" != 0 ]]
 }
 
 cfg_set() {   # <key> <value>, file on stdin, new file on stdout
-  KEY="$1" VALUE="$2" awk '
+  KEY="$1" VALUE="$2" awk "$cfg_awk"'
     function put() { print ENVIRON["KEY"] "=" ENVIRON["VALUE"]; done = 1 }
-    /^\[/ {
-      if ($0 ~ /^\[General\]/) outside = 0
-      else { if (!done && general) put(); outside = 1 }
-      if (!outside) general = 1
-      print
-      next
-    }
+    /^\[/ { if (outside && !done && general) put() }
     !outside { general = 1 }
-    !outside && index($0, ENVIRON["KEY"] "=") == 1 { if (!done) put(); next }
+    is_ours($0) { if (!done) put(); next }
     { print }
     END { if (!done && outside) { print "[General]" } if (!done) put() }'
 }
 
 cfg_unset() {   # <key>, file on stdin, new file on stdout
-  KEY="$1" awk '/^\[/ { outside = ($0 !~ /^\[General\]/) } !outside && index($0, ENVIRON["KEY"] "=") == 1 { next } { print }'
+  KEY="$1" awk "$cfg_awk"' is_ours($0) { next } { print }'
 }
 
 command_keys="PreLoadCommand PreLaunchCommand WrapperCommand PostExitCommand"
@@ -159,7 +182,13 @@ overrides_commands() {   # file on stdin
   text="$(cat)"
   value="$(printf '%s\n' "$text" | cfg_get OverrideCommands)"
   if [[ -z "$value" ]]; then value="$(printf '%s\n' "$text" | cfg_get OverrideLaunchCmd)"; fi
-  [[ "$value" == true ]]
+  case "$value" in "" | 0 | [Ff][Aa][Ll][Ss][Ee]) return 1 ;; esac
+}
+
+# Whether a pre-launch command starts the installer, as older versions for Windows set it up. The game would not start with it here.
+is_old_command() {   # <value>
+  local quoted='\\?"([^"]*[/\\])?toolscreen[^/\\"]*\.(exe|jar)\\?"' plain='([^"[:space:]]*[/\\])?toolscreen[^/\\"[:space:]]*\.(exe|jar)([[:space:]"]|$)'
+  printf '%s' "$1" | grep -qiE "(^\"?|-jar[[:space:]]+)($quoted|$plain)"
 }
 
 # A wrapper command without ours, also when it names an older install folder or, in an instance from a PC, the wrapper of Windows.
@@ -185,51 +214,73 @@ with_wrapper() {   # <value> <true when the file is Qt's, where quotes around th
 }
 
 change_cfg() {   # <instance> <on|off>
-  local config="$1/instance.cfg" global old text value key qt=false same
+  local config="$1/instance.cfg" global old text value key qt=false same general="" before=""
   old="$(cat "$config")"
   text="$old"
   global="$(global_settings_for "$1")"
-  if printf '%s\n' "$text" | cfg_has ConfigVersion; then qt=true; fi
+  # MultiMC keeps the ConfigVersion of an instance that Prism had, but not the format.
+  if printf '%s\n' "$text" | cfg_has ConfigVersion && [[ "$global" != */multimc.cfg ]]; then qt=true; fi
+  if [[ -n "$global" ]]; then general="$(general_command WrapperCommand)"; fi
+  if [[ -f "$config$backup_suffix" ]]; then before="$config$backup_suffix"; fi
 
   if [[ "$2" == on ]]; then
     if ! printf '%s\n' "$text" | overrides_commands; then
-      # The instance stops using the launcher-wide commands, so copy them.
-      if [[ -n "$global" ]]; then
-        for key in $command_keys; do
-          if cfg_has "$key" <"$global"; then text="$(printf '%s\n' "$text" | cfg_set "$key" "$(cfg_get "$key" <"$global")")"
-          else text="$(printf '%s\n' "$text" | cfg_unset "$key")"; fi
-        done
-      else
-        printf 'Note: commands from the launcher settings no longer apply to this instance.\n'
-      fi
+      # The instance stops using the launcher-wide commands, so copy them. Its own were off.
+      for key in $command_keys; do
+        if [[ -n "$global" ]] && cfg_has "$key" <"$global"; then text="$(printf '%s\n' "$text" | cfg_set "$key" "$(general_command "$key")")"
+        else text="$(printf '%s\n' "$text" | cfg_unset "$key")"; fi
+      done
+      if [[ -z "$global" ]]; then printf 'Note: commands from the launcher settings no longer apply to this instance.\n'; fi
     fi
-    value="$(printf '%s\n' "$text" | cfg_get WrapperCommand)"
+    # Without a line of its own, an instance has the command of the launcher, whatever the other lines are.
+    if printf '%s\n' "$text" | cfg_has WrapperCommand; then value="$(printf '%s\n' "$text" | cfg_get WrapperCommand)"; else value="$general"; fi
     text="$(printf '%s\n' "$text" | cfg_set WrapperCommand "$(with_wrapper "$value" "$qt")" | cfg_set OverrideCommands true)"
+    if ! printf '%s\n' "$text" | cfg_has PreLaunchCommand && [[ -n "$global" ]] && is_old_command "$(general_command PreLaunchCommand)"; then
+      text="$(printf '%s\n' "$text" | cfg_set PreLaunchCommand "")"
+    fi
   else
     value="$(without_wrapper "$(printf '%s\n' "$text" | cfg_get WrapperCommand)")"
-    if printf '%s\n' "$text" | cfg_has WrapperCommand; then text="$(printf '%s\n' "$text" | cfg_set WrapperCommand "$value")"; fi
+    if [[ -n "$before" && ( -z "$value" || "$value" == "$(without_wrapper "$general")" ) ]] && overrides_commands <"$before" && ! cfg_has WrapperCommand <"$before"; then
+      text="$(printf '%s\n' "$text" | cfg_unset WrapperCommand)"
+    elif printf '%s\n' "$text" | cfg_has WrapperCommand; then
+      text="$(printf '%s\n' "$text" | cfg_set WrapperCommand "$value")"
+    fi
     # Go back to the launcher-wide commands when they applied before and nobody changed the copies.
-    if [[ -f "$config$backup_suffix" ]] && ! overrides_commands <"$config$backup_suffix"; then
-      # Where the settings of the launcher were not found, nothing was copied.
-      if [[ -z "$global" ]]; then global="$config$backup_suffix"; fi
+    if [[ -n "$before" ]] && ! overrides_commands <"$before"; then
       same=true
       for key in $command_keys; do
-        if [[ "$(printf '%s\n' "$text" | cfg_get "$key")" != "$(cfg_get "$key" <"$global")" ]]; then same=false; fi
+        value="$(printf '%s\n' "$text" | cfg_get "$key")"
+        # Where the settings of the launcher were not found, older versions left the commands of the instance.
+        if [[ -n "$global" ]]; then [[ "$value" == "$(general_command "$key")" ]] || same=false
+        else [[ -z "$value" || "$value" == "$(cfg_get "$key" <"$before")" ]] || same=false; fi
       done
       if [[ "$same" == true ]]; then
-        text="$(printf '%s\n' "$text" | cfg_set OverrideCommands false)"
-        for key in $command_keys; do
-          if cfg_has "$key" <"$config$backup_suffix"; then text="$(printf '%s\n' "$text" | cfg_set "$key" "$(cfg_get "$key" <"$config$backup_suffix")")"
+        for key in OverrideCommands $command_keys; do
+          if cfg_has "$key" <"$before"; then text="$(printf '%s\n' "$text" | cfg_set "$key" "$(cfg_get "$key" <"$before")")"
           else text="$(printf '%s\n' "$text" | cfg_unset "$key")"; fi
         done
       fi
     fi
   fi
 
+  if is_old_command "$(printf '%s\n' "$text" | cfg_get PreLaunchCommand)"; then
+    if [[ -n "$global" ]] && is_old_command "$(general_command PreLaunchCommand)"; then text="$(printf '%s\n' "$text" | cfg_set PreLaunchCommand "")"
+    else text="$(printf '%s\n' "$text" | cfg_unset PreLaunchCommand)"; fi
+  fi
+
   if [[ "$text" == "$old" ]]; then return 0; fi
   clear_new_file "$config"
   { cp -p "$config" "$config.new" && printf '%s\n' "$text" >"$config.new"; } || fail_file "$config"
   replace_file "$config" "$2"
+}
+
+# A command from the settings of the launcher, as the file of the instance has to have it. Prism still reads instances in the old
+# format, which has no quotes around a whole value. Uses the variables of change_cfg.
+general_command() {   # <key>
+  local value
+  value="$(cfg_get "$1" <"$global")"
+  if [[ "$qt" == false && "$value" == \"*\" ]] && cfg_has ConfigVersion <"$global"; then value="${value#\"}"; value="$(decode_letters "${value%\"}")"; fi
+  printf '%s' "$value"
 }
 
 # A locked file would leave a locked copy behind, which would be in the way next time.
@@ -242,8 +293,8 @@ clear_new_file() {   # <file>
 }
 
 # Puts <file>.new in place of <file>. Before Toolscreen is turned on, the old file becomes the backup.
-replace_file() {   # <file> <on|off>
-  if [[ "$2" == on ]] && ! grep -q '/toolscreen-wrapper' "$1"; then cp -p "$1" "$1$backup_suffix" || fail_file "$1"; fi
+replace_file() {   # <file> <on|off> <true to make the backup even when the file has our command>
+  if [[ "$2" == on ]] && { [[ "${3:-}" == true ]] || ! grep -q '/toolscreen-wrapper' "$1"; }; then cp -p "$1" "$1$backup_suffix" || fail_file "$1"; fi
   mv -f "$1.new" "$1" || fail_file "$1"
 }
 
@@ -262,6 +313,8 @@ function read(path) {
   const text = ObjC.unwrap($.NSString.stringWithContentsOfFileEncodingError(path, $.NSUTF8StringEncoding, null));
   return text === undefined || text === null ? null : JSON.parse(text);
 }
+
+const COMMANDS = ['preLaunchCommand', 'wrapperCommand', 'postExitCommand'];
 
 const isObject = value => typeof value === 'object' && value !== null && !Array.isArray(value);
 
@@ -293,51 +346,99 @@ function sameValue(a, b) {
   return (empty(a) && empty(b)) || JSON.stringify(a) === JSON.stringify(b);
 }
 
-// It takes a command from its own settings while the instance has none.
+// Older versions for Windows started the installer before the game.
+const isOldCommand = command =>
+  /(^|-jar\s+)("([^"]*[/\\])?toolscreen[^/\\"]*\.(exe|jar)"|([^"\s]*[/\\])?toolscreen[^/\\"\s]*\.(exe|jar)(\s|$))/i.test(command || '');
+const NO_COMMAND = 'true'; // Hides a command of the launcher. It cannot start an instance whose command is empty.
+
+// Each setting comes from the launcher while the instance has none.
+const isAtLauncherOn = (own, shared) => [own.enableCommands, shared.enableCommands].find(value => typeof value === 'boolean') === true;
+
+// Returns false when it is not possible.
+function turnAtLauncherOn(launcher, shared, wrapper) {
+  const commands = ['preLaunchCommand', 'postExitCommand'];
+  let own = '';
+  if (isAtLauncherOn(launcher, shared)) {
+    own = (typeof launcher.wrapperCommand === 'string' ? launcher.wrapperCommand : shared.wrapperCommand) || '';
+    if (own.includes('%"command"%')) return false;
+    if (isOldCommand(launcher.preLaunchCommand)) delete launcher.preLaunchCommand;
+    if (!launcher.preLaunchCommand && isOldCommand(shared.preLaunchCommand)) launcher.preLaunchCommand = NO_COMMAND;
+  } else {
+    // Commands that the player has turned off must not start to work. The backup has them.
+    for (const key of commands) {
+      delete launcher[key];
+      if (shared[key]) launcher[key] = NO_COMMAND;
+    }
+  }
+  launcher.wrapperCommand = withWrapper(own, wrapper);
+  launcher.enableCommands = true;
+  return true;
+}
+
 function changeAtLauncher(instance, shared, backupPath, wrapper, mode) {
+  const hadLauncher = 'launcher' in instance;
   const launcher = instance.launcher = instance.launcher || {};
-  const general = (shared && shared.enableCommands && shared.wrapperCommand) || '';
-  const getWrapper = from => from.enableCommands === false ? '' : typeof from.wrapperCommand === 'string' ? from.wrapperCommand : general;
-  if (mode === 'on') {
-    const own = getWrapper(launcher);
-    if (own.includes('%"command"%')) return 'shell-command';
-    launcher.wrapperCommand = withWrapper(own, wrapper);
-    launcher.enableCommands = true;
+  shared = shared || {};
+  if (mode === 'on') return turnAtLauncherOn(launcher, shared, wrapper) ? '' : 'shell-command';
+
+  if (!(launcher.wrapperCommand || '').includes('/toolscreen-wrapper')) {
+    if (!hadLauncher) delete instance.launcher;
     return '';
   }
-  if (!(launcher.wrapperCommand || '').includes('/toolscreen-wrapper')) return '';
   launcher.wrapperCommand = withoutWrapper(launcher.wrapperCommand);
   const backup = read(backupPath);
-  const old = backup ? backup.launcher || {} : null;
-  if (old && launcher.wrapperCommand === withoutWrapper(getWrapper(old)) &&
-      ['preLaunchCommand', 'postExitCommand'].every(key => sameValue(launcher[key], old[key]))) {
-    // Nobody changed the commands since.
-    for (const key of ['wrapperCommand', 'enableCommands']) {
-      delete launcher[key];
-      if (key in old) launcher[key] = old[key];
+  if (backup) {
+    const old = backup.launcher || {};
+    const installed = JSON.parse(JSON.stringify(old));
+    // What an installation makes of the backup. Older versions left commands there that were off.
+    const wasOn = () => isAtLauncherOn(old, shared) && turnAtLauncherOn(installed, shared, wrapper) &&
+      COMMANDS.every(key => sameValue(launcher[key], installed[key]));
+    const wasOff = () => old.enableCommands !== true &&
+      COMMANDS.every(key => !launcher[key] || launcher[key] === NO_COMMAND || sameValue(launcher[key], old[key]));
+    const isUnchanged = wasOn() || wasOff();
+    if (isUnchanged) {
+      for (const key of [...COMMANDS, 'enableCommands']) {
+        delete launcher[key];
+        if (key in old) launcher[key] = old[key];
+      }
+      if (isOldCommand(launcher.preLaunchCommand)) delete launcher.preLaunchCommand;
+      if ((launcher.wrapperCommand || '').includes('/toolscreen-wrapper')) {
+        launcher.wrapperCommand = withoutWrapper(launcher.wrapperCommand);
+        if (!launcher.wrapperCommand) delete launcher.wrapperCommand;
+      }
+      if (!backup.launcher && Object.keys(launcher).length === 0) delete instance.launcher;
+      return '';
     }
-    if (!backup.launcher && Object.keys(launcher).length === 0) delete instance.launcher;
-    return '';
   }
-  if (!launcher.wrapperCommand || launcher.wrapperCommand === withoutWrapper(general)) delete launcher.wrapperCommand;
+  if (!launcher.wrapperCommand || launcher.wrapperCommand === withoutWrapper(shared.wrapperCommand)) delete launcher.wrapperCommand;
   // Without commands, this would hide those in the settings of the launcher.
-  if (!['preLaunchCommand', 'wrapperCommand', 'postExitCommand'].some(key => launcher[key])) delete launcher.enableCommands;
+  if (!COMMANDS.some(key => launcher[key] && launcher[key] !== NO_COMMAND)) {
+    delete launcher.enableCommands;
+    for (const key of COMMANDS) if (launcher[key] === NO_COMMAND) delete launcher[key];
+  }
   return '';
 }
 
 function run([path, sharedPath, backupPath, newPath, wrapper, mode]) {
   let instance = null;
-  try { instance = read(path); } catch (error) { }
+  try { instance = read(path); } catch (error) { return 'damaged'; }
   const kind = getKind(instance);
   if (!sharedPath) return kind;
   const before = JSON.stringify(instance);
   const shared = read(sharedPath);
+  // The installation removes commands that are off, so the backup has to have them. One without any would replace a better one.
+  const isFromOff = kind === 'atlauncher' && mode === 'on' && !isAtLauncherOn(instance.launcher || {}, shared || {}) &&
+    (!read(backupPath) || COMMANDS.some(key => {
+      const command = (instance.launcher || {})[key];
+      return command && command !== NO_COMMAND && withoutWrapper(command);
+    }));
   const problem = kind === 'mcsr' ? changeMcsr(instance, shared, backupPath, wrapper, mode) : changeAtLauncher(instance, shared, backupPath, wrapper, mode);
   if (problem) return problem;
   if (JSON.stringify(instance) === before) return 'unchanged';
   // Not atomically: that would lose the permissions of the prepared file.
   const written = $(JSON.stringify(instance, null, kind === 'mcsr' ? 4 : 2)).writeToFileAtomicallyEncodingError(newPath, false, $.NSUTF8StringEncoding, null);
-  return written ? 'changed' : 'not-written';
+  if (!written) return 'not-written';
+  return isFromOff ? 'changed-from-off' : 'changed';
 }
 
 function changeMcsr(instance, shared, backupPath, wrapper, mode) {
@@ -385,10 +486,10 @@ change_json() {   # <instance> <on|off> <mcsr|atlauncher>
     rm -f "$config.new"
     fail "Could not change $config."
   fi
-  if [[ "$result" == changed ]]; then
-    replace_file "$config" "$2"
-    return 0
-  fi
+  case "$result" in
+    changed) replace_file "$config" "$2"; return 0 ;;
+    changed-from-off) replace_file "$config" "$2" true; return 0 ;;
+  esac
   rm -f "$config.new"
   case "$result" in
     unchanged) ;;
@@ -425,17 +526,24 @@ instance_root() {   # <folder>
 
 # cfg, mcsr, atlauncher, modrinth, gdlauncher (not supported), or nothing when it is none of them
 instance_kind() {   # <instance>
-  local kind="" parent="${1%/*}"
+  local kind="" parent="${1%/*}" file
+  for file in "$1/instance.cfg" "$1/instance.json"; do
+    if [[ -f "$file" && ! -r "$file" ]]; then fail_file "$file"; fi
+  done
   if [[ -f "$1/instance.cfg" ]]; then
     kind=cfg
   elif [[ -f "$1/instance.json" ]]; then
     kind="$(json_script | osascript -l JavaScript - "$1/instance.json" "")" || fail "Could not read $1/instance.json."
+    if [[ "$kind" == damaged ]]; then fail "The settings of this instance are damaged:"$'\n'"$1/instance.json"; fi
     if [[ "$kind" == other ]]; then kind=""; fi
   elif [[ "${parent##*/}" == profiles && -x "$helper" ]]; then
     kind="$("$helper" --modrinth find "$1")" || exit 77 # No database
   fi
   printf '%s' "$kind"
 }
+
+# 77 for a problem with the database, and 78 for an instance in a sandbox, where a wrapper command does not work. The app has texts for both.
+modrinth_status() { if [[ "$1" == 78 ]]; then printf 78; else printf 77; fi; }
 
 change_instance() {   # <folder> <on|off>
   local instance kind
@@ -445,7 +553,7 @@ change_instance() {   # <folder> <on|off>
   require_closed_launcher "$kind" "$instance"
   case "$kind" in
     cfg) change_cfg "$instance" "$2" ;;
-    modrinth) "$helper" --modrinth "$2" "$instance" "$wrapper" || exit 77 ;;
+    modrinth) "$helper" --modrinth "$2" "$instance" "$wrapper" || exit "$(modrinth_status "$?")" ;;
     *) change_json "$instance" "$2" "$kind" ;;
   esac
   if [[ -d "$target" ]]; then remember_instance "$instance" "$2"; fi
@@ -500,6 +608,7 @@ install_files() {
     codesign --verify --strict "$staging/$file" || fail "$file is damaged. Download Toolscreen again."
   done
 
+  chflags -R nouchg "$target" 2>/dev/null || true # Locked in the Finder
   for file in liblogger.dylib Toolscreen.dylib min-macos toolscreen-wrapper; do mv -f "$staging/$file" "$target/$file"; done
   if [[ -e "$staging/Toolscreen.app" ]]; then
     if [[ -e "$target/Toolscreen.app" ]]; then mv "$target/Toolscreen.app" "$staging/old.app"; fi
@@ -605,6 +714,7 @@ if [[ "$action" == on ]]; then
     instance="$(instance_root "$folder")" || exit 1
     kind="$(instance_kind "$instance")" || exit "$?"
     if [[ -z "$kind" || "$kind" == gdlauncher ]]; then fail "$instance is not an instance of a launcher that Toolscreen supports."; fi
+    if [[ "$kind" == modrinth ]]; then "$helper" --modrinth check "$instance" || exit "$(modrinth_status "$?")"; fi
     require_closed_launcher "$kind" "$instance"
   done
   if ! is_newer_installed; then install_files; fi
