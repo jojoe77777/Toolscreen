@@ -69,7 +69,7 @@ If you share an instance, the other player has to run the installer in it too, o
 
 Before each start of the game, Toolscreen looks for a newer version on GitHub and asks whether you want it. To turn that off, set the environment variable `TOOLSCREEN_NO_UPDATE=1` in the instance settings.
 
-The installer copies Toolscreen to `~/.config/toolscreen/dylibs` and adds a wrapper command to the instance. Your own commands stay. The old instance file stays next to the new one, with the ending `.before-toolscreen`.
+The installer copies Toolscreen to `~/.config/toolscreen/dylibs` and sets its own wrapper command in the instance, in place of any other one. Your other commands stay. The old instance file stays next to the new one, with the ending `.before-toolscreen`, and uninstalling brings your wrapper command back.
 
 - **MCSRLauncher:** its own Toolscreen option is for Windows. On macOS, use the installer in the instance folder
 - **Another launcher:** install Toolscreen for any instance first, then add `-agentpath:/Users/<your name>/.config/toolscreen/dylibs/liblogger.dylib -agentpath:/Users/<your name>/.config/toolscreen/dylibs/Toolscreen.dylib` to the Java arguments, in this order. Remove both before you uninstall Toolscreen, or the game does not start.

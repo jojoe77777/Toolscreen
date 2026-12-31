@@ -289,7 +289,7 @@ class Check:
 
         window = self.open_in(self.instances / "Practice/minecraft")
         self.need_text(window, f"Practice now has Toolscreen {self.version}", 60)
-        self.expect(f"\nWrapperCommand=/usr/bin/time {self.wrapper}\n" in self.config("Practice"), "its own command stays, also from the game folder")
+        self.expect(f"\nWrapperCommand={self.wrapper}\n" in self.config("Practice"), "ours replaces its wrapper command, also from the game folder")
         self.uninstall_from(window)
         self.close(window)
         self.expect(self.config("Practice") == PRISM["Practice"], "Uninstall brings the old settings back")
@@ -379,7 +379,7 @@ class Check:
             self.close(window)
         self.expect(all(self.wrapper in self.config(folder.name) for folder in folders) and self.installed_version() == self.version, "two installers at once both work")
 
-        # The wrapper that the player had stays the first one, and what a PC left does not stop the game.
+        # Ours replaces the wrapper that the player had, and what a PC left does not stop the game.
         name = "Caf\u00e9 \u914d [1] $HOME 'x' 100%"
         folder = self.instances / name
         folder.mkdir()
@@ -388,10 +388,10 @@ class Check:
         self.need_text(window, f"{name} now has Toolscreen", 60)
         self.capture(window, "odd-name")
         text = self.config(name)
-        self.expect(f'\nWrapperCommand="\\"/My Tools/w.sh\\" -x {self.wrapper}"\n' in text and "PreLaunchCommand" not in text, f"own wrapper, command from a PC and an odd name: {text!r}")
+        self.expect(f"\nWrapperCommand={self.wrapper}\n" in text and "PreLaunchCommand" not in text, f"own wrapper, command from a PC and an odd name: {text!r}")
         self.uninstall_from(window)
         self.close(window)
-        self.expect('\nWrapperCommand="\\"/My Tools/w.sh\\" -x"\n' in self.config(name), "Uninstall leaves the own wrapper")
+        self.expect('\nWrapperCommand="\\"/My Tools/w.sh\\" -x"\n' in self.config(name), "Uninstall brings the own wrapper back")
         for folder in (*folders, folder):
             shutil.rmtree(folder)
 

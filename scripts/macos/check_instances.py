@@ -12,6 +12,7 @@ import copy
 import itertools
 import json
 import os
+import random
 import re
 import shlex
 import shutil
@@ -168,6 +169,10 @@ class Cfg:
         values["WrapperCommand"] = change(values["WrapperCommand"])
         self.write(self.config, values)
 
+    def switch(self, on):
+        values, _ = read_cfg(self.config, self.plain)
+        self.write(self.config, {**values, "OverrideCommands": str(on).lower()})
+
     def commands(self):
         own, _ = read_cfg(self.config, self.plain)
         general, _ = read_cfg(self.shared)
@@ -225,6 +230,11 @@ class AtLauncher(Json):
     def __init__(self, data, _):
         self.instance, self.config, self.shared = data / "instances/One", data / "instances/One/instance.json", data / "configs/ATLauncher.json"
 
+    def switch(self, on):
+        root = self.read(self.config)
+        root["launcher"]["enableCommands"] = on
+        self.config.write_text(json.dumps(root))
+
     def commands(self):
         own, general = self.read(self.config).get("launcher") or {}, self.read(self.shared)
 
@@ -240,6 +250,11 @@ class Mcsr(Json):
 
     def __init__(self, data, _):
         self.instance, self.config, self.shared = data / "launcher/instances/One", data / "launcher/instances/One/instance.json", data / "launcher/options.json"
+
+    def switch(self, on):
+        root = self.read(self.config)
+        root["options"]["useLauncherWorkarounds"] = not on
+        self.config.write_text(json.dumps(root))
 
     def source(self):
         options = self.read(self.config).get("options") or {}
@@ -479,16 +494,13 @@ def check_case(app, home, case, older=None):
 
     def check_on(step):
         now = launcher.commands()
-        words = launcher.split(now["wrapper"])
-        expect(f"{step}: ours in the wrapper command", [word for word in words if is_ours(word)], [str(wrapper)])
-        place = words.index("%command%") if "%command%" in words else len(words)
-        expect(f"{step}: ours is right before java", words[place - 1:place], [str(wrapper)])
+        expect(f"{step}: ours is the whole wrapper command", now["wrapper"], str(wrapper))
         if is_old_command(now["pre"]):
             problems.append(f"{step}: the pre-launch command of Windows is still there")
         seen = simplify(now, step)
         if seen["pre"] in allowed_pre:
             seen["pre"] = before["pre"]
-        expect(f"{step}: the player's commands", seen, before)
+        expect(f"{step}: the player's commands", seen, {**before, "wrapper": []})
         expect(f"{step}: other settings", launcher.others(), others)
 
     def check_off(step, wanted):
@@ -565,6 +577,44 @@ def check_case(app, home, case, older=None):
         script("uninstall after turning off", "--remove")
         kept = {key: value for key, value in case["own"]["launcher"].items() if not is_old_command(str(value)) and "toolscreen-wrapper" not in str(value)}
         expect("uninstall after turning off", launcher.read(launcher.config)["launcher"], kept)
+
+    if case["changes"] and name != "Modrinth App":
+        # The player goes back to the commands of the launcher, and installs again later.
+        script("install once more")
+        launcher.switch(False)
+        wanted = simplify(launcher.commands(), "turned off")
+        script("install after turning off")
+        expect("install after turning off", launcher.commands()["wrapper"], str(wrapper))
+        script("uninstall after turning off", "--remove")
+        expect("uninstall after turning off", simplify(launcher.commands(), "uninstall after turning off"), wanted)
+
+    if case["changes"] and name != "Modrinth App":
+        # And has the old command when turning the own ones on again.
+        for step in ("reinstalling", "uninstalling"):
+            script("install once more")
+            launcher.edit(lambda _: "newer -x")
+            script("install over a newer command")
+            launcher.switch(False)
+            if step == "reinstalling":
+                script("install after turning off")
+            script("uninstall after turning off", "--remove")
+            launcher.switch(True)
+            expect(f"turned on again after {step}", launcher.split(launcher.commands()["wrapper"]), ["newer", "-x"])
+
+    if case["changes"]:
+        # What the player has set since the first installation counts.
+        script("install once more")
+        launcher.edit(lambda _: "newer -x")
+        script("install over a newer command")
+        expect("install over a newer command", launcher.commands()["wrapper"], str(wrapper))
+        script("uninstall after a newer command", "--remove")
+        expect("uninstall after a newer command", launcher.split(launcher.commands()["wrapper"]), ["newer", "-x"])
+        script("install once more")
+        launcher.edit(lambda command: f"both {command}")
+        script("install over both")
+        expect("install over both", launcher.commands()["wrapper"], str(wrapper))
+        script("uninstall after both", "--remove")
+        expect("uninstall after both", launcher.split(launcher.commands()["wrapper"]), ["both"])
 
     script("install once more")
     check_after = [word for word in launcher.split(launcher.commands()["wrapper"]) if is_ours(word)]
@@ -712,9 +762,9 @@ class Troubles:
             settings = self.home / FOLDERS["Prism"] / "prismlauncher.cfg"
             settings.parent.mkdir(parents=True)
             value = written.format(home=self.home) if written else write_qt(str(self.home / path))
-            settings.write_text(f"[General]\nConfigVersion=1.3\nInstanceDir={value}\nWrapperCommand=nice -n 5\n")
+            settings.write_text(f"[General]\nConfigVersion=1.3\nInstanceDir={value}\nPreLaunchCommand=echo general\n")
             self.run(0, "", folder)
-            self.expect("WrapperCommand=nice -n 5 /" in (folder / "instance.cfg").read_text(), f"{self.name}: the wrapper of the launcher is gone")
+            self.expect("PreLaunchCommand=echo general" in (folder / "instance.cfg").read_text(), f"{self.name}: the commands of the launcher are gone")
 
         self.start("settings folder elsewhere")
         (self.home / "dotfiles").mkdir()
@@ -732,7 +782,15 @@ class Troubles:
             self.start(f"cfg: {name}", text)
             self.run(0)
             data = self.config.read_bytes()
-            self.expect(b"toolscreen-wrapper" in data and (b"\xe9" not in text or b"name=Caf\xe9\n" in data and b"/T\xe9st/w.sh /" in data), f"cfg: {name}: {data!r}")
+            self.expect(b"toolscreen-wrapper" in data and (b"\xe9" not in text or b"name=Caf\xe9\n" in data), f"cfg: {name}: {data!r}")
+            self.run(0, "", "--remove", self.folder)
+            data = self.config.read_bytes()
+            self.expect(b"toolscreen-wrapper" not in data and (b"\xe9" not in text or data == text), f"cfg: {name}: after uninstalling: {data!r}")
+        self.start("a format that Prism changes", '[General]\nname=One\nOverrideCommands=true\nWrapperCommand="/My Tools/w.sh" -x\n')
+        self.run(0)
+        self.config.write_text(self.config.read_text().replace("name=One", "ConfigVersion=1.2\nname=One"))
+        self.run(0, "", "--remove", self.folder)
+        self.expect(split_qt(read_cfg(self.config)[0]["WrapperCommand"]) == ["/My Tools/w.sh", "-x"], f"a format that Prism changes: {self.config.read_text()!r}")
         self.start("a json with a byte order mark", b'\xef\xbb\xbf{"launcher": {"name": "\xf0\x9f\x8e\xae"}}', "instance.json")
         self.run(0)
         self.expect("\U0001f3ae" in self.config.read_text("utf-8-sig") and "toolscreen-wrapper" in self.config.read_text("utf-8-sig"), "a json with a byte order mark: not installed")
@@ -871,6 +929,7 @@ def main():
     cases = []
     for index, case in enumerate(make_cases(marker)):
         case["rewrite"] = index % 2 == 1
+        case["changes"] = random.Random(index).random() < 0.35
         if wanted in case["name"] and (everything or wanted or index % 17 == 0 or index % 29 == 3 or "commands" not in case["name"]):
             cases.append(case)
     subprocess.run(["/usr/bin/chflags", "-R", "nouchg", output], capture_output=True, check=False)

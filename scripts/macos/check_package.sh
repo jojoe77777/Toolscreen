@@ -39,25 +39,25 @@ trap 'rm -rf "$work"' EXIT
 # An instance from a PC has the wrapper command of Windows, which has to go.
 installer="$app/Contents/Resources/install.sh"
 wrapper=/Users/me/toolscreen-wrapper
-eval "$(sed -n -e '/^without_wrapper()/,/^}/p' -e '/^with_wrapper()/,/^}/p' "$installer")"
+eval "$(sed -n '/^without_wrapper()/,/^}/p' "$installer")"
 eval "$(sed -n '/^json_script()/,/^JXA$/p' "$installer")"$'\n}'
-check_command() {   # <true for Prism, false for MultiMC> <old value> <new value>
-  [[ "$(with_wrapper "$2" "$1")" == "$3" ]] || fail "The wrapper command $2 becomes $(with_wrapper "$2" "$1")."
+check_command() {   # <old value> <value without ours>
+  [[ "$(without_wrapper "$1")" == "$2" ]] || fail "The wrapper command $1 becomes $(without_wrapper "$1")."
 }
 pc='C:/Users/me/dlls/wrapper/toolscreen-wrapper.exe'
-check_command true "\"\\\"$pc\\\"\"" "$wrapper"
-check_command true '"\"C:/Users/John Doe/Jos\xe9/toolscreen-wrapper.exe\""' "$wrapper"
-check_command true "\"\\\"C:/My Tools/w.exe\\\" -x \\\"$pc\\\"\"" "\"\\\"C:/My Tools/w.exe\\\" -x $wrapper\""
-check_command true "\"C:/w.exe -x $pc\"" "\"C:/w.exe -x $wrapper\""
-check_command true '"/usr/bin/time -l /old/toolscreen-wrapper"' "\"/usr/bin/time -l $wrapper\""
-check_command false '\"C:/Users/John Doe/a\#b/toolscreen-wrapper.exe\"' "$wrapper"
-check_command false '"C:/Users/John Doe/José/toolscreen-wrapper.exe"' "$wrapper"
-check_command false "\"C:/My Tools/w.exe\" -x \"$pc\"" "\"C:/My Tools/w.exe\" -x $wrapper"
-check_command false "$pc" "$wrapper"
-check_command false '/a/toolscreen-wrapper-extra' "/a/toolscreen-wrapper-extra $wrapper"
+check_command "\"\\\"$pc\\\"\"" ""
+check_command '"\"C:/Users/John Doe/Jos\xe9/toolscreen-wrapper.exe\""' ""
+check_command "\"\\\"C:/My Tools/w.exe\\\" -x \\\"$pc\\\"\"" '"\"C:/My Tools/w.exe\" -x"'
+check_command "\"C:/w.exe -x $pc\"" '"C:/w.exe -x"'
+check_command '"/usr/bin/time -l /old/toolscreen-wrapper"' '"/usr/bin/time -l"'
+check_command '\"C:/Users/John Doe/a\#b/toolscreen-wrapper.exe\"' ""
+check_command '"C:/Users/John Doe/José/toolscreen-wrapper.exe"' ""
+check_command "\"C:/My Tools/w.exe\" -x \"$pc\"" '"C:/My Tools/w.exe" -x'
+check_command "$pc" ""
+check_command '/a/toolscreen-wrapper-extra' "/a/toolscreen-wrapper-extra"
 printf '{"launcher":{"enableCommands":true,"wrapperCommand":"C:/w.exe %s"}}' "$pc" >"$work/instance.json"
-[[ "$(json_script | osascript -l JavaScript - "$work/instance.json" "$work/none" "$work/none" "$work/new.json" "$wrapper" on)" == changed ]] &&
-  grep -q "\"C:/w.exe $wrapper\"" "$work/new.json" || fail "ATLauncher keeps the wrapper command of Windows."
+[[ "$(json_script | osascript -l JavaScript - "$work/instance.json" "$work/none" "$work/none" "$work/new.json" "$wrapper" on)" == changed-with-backup ]] &&
+  grep -q "\"$wrapper\"" "$work/new.json" || fail "ATLauncher keeps the wrapper command of Windows."
 
 cat >"$work/Window.java" <<'JAVA'
 public class Window {
