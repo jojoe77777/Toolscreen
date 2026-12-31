@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Tests Toolscreen.app with real button presses: installing into instances of each launcher, updating and uninstalling.
 
-check_app.py <unpacked package folder> <folder of the test programs> <output folder> [<Prism Launcher.app>]
+check_app.py <unpacked package folder> <folder of the test programs> <output folder> [<Prism Launcher.app>] [--jar <Toolscreen.jar> <java home>...]
 
-It works in a home folder of its own, with made-up instances, and a server on this Mac stands in for GitHub. With Prism Launcher it
+With --jar, the player double-clicks the .jar instead of the app, with a different Java each time. It has to contain the same package.
+check_instances.py tests the many states that an instance can be in, without windows. It works in a home folder of its own, with made-up instances, and a server on this Mac stands in for GitHub. With Prism Launcher it
 also checks that the installer closes and reopens it. It closes any Prism Launcher and MultiMC of this user. The program that runs
 this needs the Accessibility and Screen Recording permissions.
 """
@@ -17,6 +18,7 @@ import subprocess
 import sys
 import threading
 import time
+import unicodedata
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -36,6 +38,20 @@ SETTINGS = "configVersion = 6\n"
 
 class Stop(Exception):
     """The rest cannot run."""
+
+
+class JarWindow:
+    """The app that a .jar has started. The .jar ends with its exit code."""
+
+    def __init__(self, process, pid):
+        self.process, self.pid = process, pid
+
+    def poll(self):
+        return self.process.poll()
+
+    @property
+    def returncode(self):
+        return self.process.returncode
 
 
 class Server:
@@ -75,7 +91,8 @@ class Server:
 
 
 class Check:
-    def __init__(self, package, tests, output, prism):
+    def __init__(self, package, tests, output, prism, jar=None, javas=()):
+        self.jar, self.javas, self.jar_starts = jar, javas, 0
         self.driver, self.output, self.prism = tests / "toolscreen_game_driver", output, prism
         # A copy, because the test marks files in it
         self.package = output / "package" / package.name
@@ -126,7 +143,8 @@ class Check:
         return " / ".join(text.splitlines())
 
     def need_text(self, process, text, seconds=20):
-        if not self.wait_for(lambda: text in (self.drive("texts", process.pid) or ""), seconds):
+        # macOS writes an accent in a file name in two characters.
+        if not self.wait_for(lambda: text in unicodedata.normalize("NFC", self.drive("texts", process.pid) or ""), seconds):
             raise Stop(f"The window does not show: {text}. {self.describe(process)}")
         self.expect(True, f"the window shows: {text}")
 
@@ -140,8 +158,8 @@ class Check:
             self.pictures += 1
             subprocess.run(["/usr/sbin/screencapture", "-x", f"-l{window[0]}", self.output / f"{self.pictures}-{name}.png"], timeout=30, check=False)
 
-    def start(self, *command, environment=None):
-        process = subprocess.Popen(list(map(str, command)), env=environment or self.environment, stdin=subprocess.DEVNULL,
+    def start(self, *command, environment=None, folder=None):
+        process = subprocess.Popen(list(map(str, command)), env=environment or self.environment, stdin=subprocess.DEVNULL, cwd=folder,
                                    stdout=open(self.output / f"program-{len(self.processes) + 1}.log", "wb"), stderr=subprocess.STDOUT)
         self.processes.append(process)
         return process
@@ -201,11 +219,33 @@ class Check:
             subprocess.run(["/usr/bin/xattr", "-w", "com.apple.quarantine", "0083;00000000;Safari;", library], check=True)
         self.server.offer(self.version, b"")
 
-    def open_in(self, folder):
-        """The player puts the app into a folder and double-clicks it"""
-        shutil.rmtree(folder / "Toolscreen.app", ignore_errors=True)
-        shutil.copytree(self.app, folder / "Toolscreen.app", symlinks=True)
-        return self.start(folder / "Toolscreen.app/Contents/MacOS/Toolscreen")
+    def open_in(self, folder, keep=False, environment=None):
+        """The player puts the app or the .jar into a folder and double-clicks it. keep: it is there already."""
+        if self.jar:
+            jar = folder / "Toolscreen-double-click-me.jar"
+            if not keep:
+                shutil.copyfile(self.jar, jar)
+            return self.open_jar(jar, environment)
+        if not keep:
+            shutil.rmtree(folder / "Toolscreen.app", ignore_errors=True)
+            shutil.copytree(self.app, folder / "Toolscreen.app", symlinks=True)
+        return self.start(folder / "Toolscreen.app/Contents/MacOS/Toolscreen", environment=environment)
+
+    def open_jar(self, jar, environment=None):
+        java = self.javas[self.jar_starts % len(self.javas)]
+        self.jar_starts += 1
+        # The Finder passes no language and starts it in the root folder.
+        variables = {"PATH": "/usr/bin:/bin:/usr/sbin:/sbin", **{name: value for name, value in (environment or self.environment).items() if name in ("HOME", "TMPDIR", "USER", "TOOLSCREEN_UPDATE_URL")}}
+        process = self.start(java / "bin/java", "-jar", jar, environment=variables, folder="/")
+        child = self.wait_for(lambda: self.find_window(process) or process.poll() is not None)
+        if not child or child is True:
+            raise Stop(f"The .jar shows no window with {java}. {self.describe(process)}")
+        return JarWindow(process, int(child))
+
+    def find_window(self, process):
+        """The child of this process that has a window"""
+        children = subprocess.run(["/usr/bin/pgrep", "-P", str(process.pid)], capture_output=True, text=True).stdout.split()
+        return next((child for child in children if self.drive("window", child)), None)
 
     def expect_end(self, window, code):
         self.expect(self.wait_for(lambda: window.poll() is not None) and window.returncode == code, f"the installer ends with {code}")
@@ -256,7 +296,7 @@ class Check:
         self.expect(self.wrapper in self.config("Speedrun"), "and leaves the other instance alone")
 
         (self.instances / "Practice").chmod(0o555)
-        window = self.start(self.instances / "Practice/minecraft/Toolscreen.app/Contents/MacOS/Toolscreen")
+        window = self.open_in(self.instances / "Practice/minecraft", keep=True)
         self.need_text(window, "Toolscreen could not be installed", 60)
         self.capture(window, "failed")
         self.press(window, "Close")
@@ -265,12 +305,12 @@ class Check:
 
         config = self.instances / "Practice/instance.cfg"
         config.chmod(0o444)
-        window = self.start(self.instances / "Practice/minecraft/Toolscreen.app/Contents/MacOS/Toolscreen")
+        window = self.open_in(self.instances / "Practice/minecraft", keep=True)
         self.need_text(window, "Access to instance.cfg was denied.", 60)
         self.press(window, "Close")
         self.expect_end(window, 1)
         config.chmod(0o644)
-        window = self.start(self.instances / "Practice/minecraft/Toolscreen.app/Contents/MacOS/Toolscreen")
+        window = self.open_in(self.instances / "Practice/minecraft", keep=True)
         self.need_text(window, "Installation completed", 60)
         self.uninstall_from(window)
         self.close(window)
@@ -306,14 +346,132 @@ class Check:
         self.close(window)
         self.expect(json.loads(config.read_text()) == original, f"{launcher}: Uninstall brings the old settings back")
 
+    def refuse(self, folder, *texts, picture=None, keep=False):
+        """The installer says why it cannot do it, and changes nothing in the folder."""
+        def read():
+            return {path: path.read_bytes() for path in [*folder.glob("instance.*"), *folder.parent.parent.glob("app.db")] if path.is_file()}
+
+        before = read()
+        window = self.open_in(folder, keep)
+        for text in texts:
+            self.need_text(window, text, 60)
+        if picture:
+            self.capture(window, picture)
+        self.press(window, "Close")
+        self.expect_end(window, 1)
+        self.expect(read() == before, "and the instance is as before")
+
+    def install_again(self):
+        before = self.config("Speedrun")
+        window = self.open_in(self.instances / "Speedrun")
+        self.need_text(window, "Installation completed", 60)
+        self.close(window)
+        self.expect(self.config("Speedrun") == before, "a second installation changes nothing in the instance")
+
+        # Two at once, for different instances
+        folders = [self.instances / name for name in ("First", "Second")]
+        for folder in folders:
+            folder.mkdir()
+            (folder / "instance.cfg").write_text(PRISM["Speedrun"])
+        windows = [self.open_in(folder) for folder in folders]
+        for window, folder in zip(windows, folders):
+            self.need_text(window, f"{folder.name} now has Toolscreen", 60)
+            self.close(window)
+        self.expect(all(self.wrapper in self.config(folder.name) for folder in folders) and self.installed_version() == self.version, "two installers at once both work")
+
+        # The wrapper that the player had stays the first one, and what a PC left does not stop the game.
+        name = "Caf\u00e9 \u914d [1] $HOME 'x' 100%"
+        folder = self.instances / name
+        folder.mkdir()
+        (folder / "instance.cfg").write_text(GENERAL + 'OverrideCommands=true\nWrapperCommand="\\"/My Tools/w.sh\\" -x"\nPreLaunchCommand="\\"$INST_DIR/Toolscreen.exe\\" --prelaunch"\n')
+        window = self.open_in(folder)
+        self.need_text(window, f"{name} now has Toolscreen", 60)
+        self.capture(window, "odd-name")
+        text = self.config(name)
+        self.expect(f'\nWrapperCommand="\\"/My Tools/w.sh\\" -x {self.wrapper}"\n' in text and "PreLaunchCommand" not in text, f"own wrapper, command from a PC and an odd name: {text!r}")
+        self.uninstall_from(window)
+        self.close(window)
+        self.expect('\nWrapperCommand="\\"/My Tools/w.sh\\" -x"\n' in self.config(name), "Uninstall leaves the own wrapper")
+        for folder in (*folders, folder):
+            shutil.rmtree(folder)
+
+    def refuse_troubles(self):
+        folder = self.instances / "Practice"
+        subprocess.run(["/usr/bin/chflags", "uchg", folder / "instance.cfg"], check=True)
+        self.refuse(folder, "Access to instance.cfg was denied.")
+        subprocess.run(["/usr/bin/chflags", "nouchg", folder / "instance.cfg"], check=True)
+
+        config = self.at_launcher / "instance.json"
+        config.write_text('{"launcher": ')
+        self.refuse(self.at_launcher, "Something went wrong: The settings of this instance are damaged:")
+        config.write_text(json.dumps(AT_LAUNCHER))
+
+        path = self.modrinth.parent.parent / "app.db"
+        good = path.read_bytes()
+        database = sqlite3.connect(path)
+        database.execute("ALTER TABLE settings ADD COLUMN sandbox TEXT")
+        database.execute("""UPDATE settings SET sandbox = '{"mode": "always"}'""")
+        database.commit()
+        database.close()
+        self.refuse(self.modrinth, "Modrinth App runs this instance in a sandbox", "Turn off sandboxing for this instance", picture="sandbox")
+        path.write_bytes(b"not a database" * 100)
+        self.refuse(self.modrinth, "Toolscreen could not read this instance from Modrinth App.", picture="database")
+        path.write_bytes(good)
+
+        if not self.jar:
+            library = folder / "Toolscreen.app/Contents/Resources/files/Toolscreen.dylib"
+            shutil.rmtree(folder / "Toolscreen.app", ignore_errors=True)
+            shutil.copytree(self.app, folder / "Toolscreen.app", symlinks=True)
+            library.write_bytes(library.read_bytes()[:200000])
+            self.refuse(folder, "Toolscreen.dylib is damaged. Download Toolscreen again.", keep=True, picture="damaged")
+        shutil.rmtree(folder / "Toolscreen.app", ignore_errors=True)
+        self.expect(self.installed_version() == self.version and (self.target / "Toolscreen.dylib").stat().st_size > 200000, "after all of that, the installed files are whole")
+
+        before = json.loads(config.read_text())
+        running = subprocess.Popen(["/bin/sh", "-c", "sleep 60; :", "ATLauncher.jar"])
+        window = self.open_in(self.at_launcher)
+        self.need_text(window, "Close ATLauncher first")
+        self.press(window, "Cancel")
+        self.expect_end(window, 1)
+        self.expect(json.loads(config.read_text()) == before, "Cancel changes nothing")
+        subprocess.run(["/usr/bin/pkill", "-P", str(running.pid)], check=False)
+        running.kill()
+        running.wait()
+
+    def use_jar(self):
+        """What only a .jar can get wrong"""
+        for name in ("a+b %20 #1 \u00e9;x", "100%"):
+            folder = self.instances / name
+            (folder / ".minecraft").mkdir(parents=True)
+            (folder / "instance.cfg").write_text(PRISM["Speedrun"])
+            jar = folder / ".minecraft" / f"Toolscreen {name}.jar"
+            shutil.copyfile(self.jar, jar)
+            for _ in self.javas:
+                window = self.open_jar(jar)
+                self.need_text(window, f"{name} now has Toolscreen", 60)
+                self.close(window)
+            self.expect(self.wrapper in self.config(name), f"a .jar with an odd path works with each Java: {name}")
+            shutil.rmtree(folder)
+        def find_unpacked():
+            return set(Path(os.environ.get("TMPDIR", "/tmp")).glob("toolscreen-installer*"))
+
+        before = find_unpacked()
+        window = self.open_in(self.instances / "Speedrun")
+        self.need_text(window, "Installation completed", 60)
+        self.expect(find_unpacked() > before, "it unpacks the app into the temporary folder")
+        self.close(window)
+        self.expect(find_unpacked() == before, "and leaves nothing there")
+        for java in self.javas:  # An instance from a PC can still have it as the pre-launch command.
+            result = subprocess.run([java / "bin/java", "-jar", self.jar], env={**self.environment, "INST_ID": "x"}, capture_output=True, text=True, timeout=30, check=False)
+            self.expect(result.returncode == 0 and "does nothing on macOS" in result.stdout, "as a pre-launch command it lets the game start")
+
     def refuse_home(self):
         """MCSR Launcher cannot run a wrapper from a path with a space, and Java cannot load an agent from one with a ="""
-        app = self.instances / "Speedrun/Toolscreen.app/Contents/MacOS/Toolscreen"
         before = self.config("Speedrun")
         for name in ("my home", "home=1"):
             home = self.output / name
             home.mkdir(exist_ok=True)
-            window = self.start(app, environment={**self.environment, "HOME": str(home)})
+            window = self.open_in(self.instances / "Speedrun", keep=True, environment={**self.environment, "HOME": str(home)})
             self.need_text(window, "Something went wrong: The path of your home folder has a space or a special character")
             self.capture(window, "home-folder")
             self.press(window, "Close")
@@ -333,7 +491,7 @@ class Check:
         before = shared.read_text() if shared.exists() else None
         shared.parent.mkdir(exist_ok=True)
         shared.write_text("{ damaged")
-        window = self.start(self.at_launcher / "Toolscreen.app/Contents/MacOS/Toolscreen")
+        window = self.open_in(self.at_launcher, keep=True)
         self.need_text(window, "Something went wrong: Could not change ")
         self.press(window, "Close")
         self.expect_end(window, 1)
@@ -399,11 +557,7 @@ class Check:
 
     def find_dialog(self, launcher):
         """The app that the wrapper runs"""
-        def find():
-            children = subprocess.run(["/usr/bin/pgrep", "-P", str(launcher.pid)], capture_output=True, text=True).stdout.split()
-            return next((child for child in children if self.drive("window", child)), None)
-
-        child = self.wait_for(find)
+        child = self.wait_for(lambda: self.find_window(launcher))
         if not child:
             raise Stop("No dialog came up before the game.")
         return type("Dialog", (), {"pid": int(child)})
@@ -485,6 +639,10 @@ class Check:
         try:
             self.prepare()
             self.install()
+            self.install_again()
+            self.refuse_troubles()
+            if self.jar:
+                self.use_jar()
             self.refuse_home()
             self.refuse_json()
             self.install_json(self.at_launcher, AT_LAUNCHER, "ATLauncher", "ATLauncher.jar", lambda config: config["launcher"]["wrapperCommand"], "atlauncher")
@@ -500,18 +658,24 @@ class Check:
         finally:
             for process in self.processes:
                 if process.poll() is None:
+                    subprocess.run(["/usr/bin/pkill", "-9", "-P", str(process.pid)], check=False)
                     process.kill()
         return self.failures
 
 
 def main():
-    if len(sys.argv) not in (4, 5):
+    paths = [argument if argument == "--jar" else Path(argument).resolve() for argument in sys.argv[1:]]
+    place = paths.index("--jar") if "--jar" in paths else len(paths)
+    jar, *javas = paths[place + 1:] or [None]
+    if place not in (3, 4) or (jar and not javas):
         sys.exit(__doc__)
-    package, tests, output, prism = [Path(argument).resolve() for argument in sys.argv[1:]] + [None] * (5 - len(sys.argv))
+    package, tests, output, prism = paths[:place] + [None] * (4 - place)
     output.mkdir(parents=True, exist_ok=True)
-    if Check(package, tests, output, prism).run():
+    if Path("/Applications/MultiMC.app/Data").exists():
+        sys.exit("MultiMC in /Applications has its instances there, and the last step would uninstall Toolscreen from them.")
+    if Check(package, tests, output, prism, jar, javas).run():
         sys.exit(1)
-    print("Toolscreen.app works.")
+    print("The .jar works." if jar else "Toolscreen.app works.")
 
 
 if __name__ == "__main__":

@@ -167,6 +167,15 @@ jobs:
           python3 -u scripts/macos/check_game.py arm64 out/package-macos/Toolscreen-*-macos "${{ steps.java_arm64.outputs.path }}" \
             out/build-macos/bin/Release out/game/arm64 2>&1 | tee out/ci/game-arm64.log
 
+      - name: Install into instances in many states
+        id: instances
+        if: ${{ !cancelled() && steps.package.outcome == 'success' }}
+        timeout-minutes: 15
+        shell: bash
+        run: |
+          set -o pipefail
+          python3 -u scripts/macos/check_instances.py out/package-macos/Toolscreen-*-macos out/instances 2>&1 | tee out/ci/instances.log
+
       - name: Use Toolscreen.app
         id: app
         if: ${{ !cancelled() && steps.package.outcome == 'success' }}
@@ -205,6 +214,10 @@ jobs:
       - name: Show what failed (Java)
         if: ${{ !cancelled() && steps.java.outcome == 'failure' }}
         run: python3 scripts/ci_report_failures.py out/ci/java.log
+
+      - name: Show what failed (instances)
+        if: ${{ !cancelled() && steps.instances.outcome == 'failure' }}
+        run: python3 scripts/ci_report_failures.py out/ci/instances.log
 
       - name: Show what failed (app)
         if: ${{ !cancelled() && steps.app.outcome == 'failure' }}
