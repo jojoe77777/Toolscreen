@@ -1,6 +1,6 @@
 #!/bin/sh
 # Launchers run this as: toolscreen-wrapper <java> <java arguments...>
-# It adds Toolscreen to the JVM. When something is wrong, the game starts without Toolscreen.
+# It runs prelaunch.txt and adds Toolscreen to the JVM. A failed pre-launch command stops the game.
 # The launcher talks to the game through stdin and can pass the login token as an argument: do not read stdin, do not print "$@".
 
 say() { printf '[Toolscreen] %s\n' "$1" >&2; }
@@ -25,6 +25,42 @@ logger="$directory/liblogger.dylib"
 for file in "$library" "$logger"; do
   [ -r "$file" ] || start_without "$file is missing. Install Toolscreen again." "$@"
 done
+
+# Keep the game's folder and the launcher's stdin for Java. Each line gets a fresh shell in the instance folder.
+run_prelaunch() (
+  instance=${INST_DIR:-}
+  if [ ! -d "$instance" ]; then
+    # As in install.sh, an instance itself can be named minecraft.
+    instance=$(pwd -P) || exit 1
+    parent=${instance%/*}
+    case "${instance##*/}" in
+      [Mm]inecraft|.[Mm]inecraft)
+        if [ ! -f instance.cfg ] && [ ! -f instance.json ] &&
+           { [ "${parent##*/}" != profiles ] || [ -f ../instance.cfg ] || [ -f ../instance.json ]; }; then
+          instance=$parent
+        fi
+        ;;
+    esac
+  fi
+  file="$instance/prelaunch.txt"
+  [ -f "$file" ] && [ -s "$file" ] || exit 0
+  CDPATH='' cd -- "$instance" || exit 1
+  bom=$(printf '\357\273\277')
+  number=0
+  while IFS= read -r line || [ -n "$line" ]; do
+    number=$((number + 1))
+    if [ "$number" = 1 ]; then line=${line#"$bom"}; fi
+    line=${line#"${line%%[![:space:]]*}"}
+    line=${line%"${line##*[![:space:]]}"}
+    case "$line" in ''|'#'*|';'*|'//'*) continue ;; esac
+    /bin/sh -c -- "$line" </dev/null >&2 || {
+      say "prelaunch.txt line $number failed with exit code $?. The game does not start."
+      exit 1
+    }
+  done <prelaunch.txt
+)
+
+run_prelaunch || exit 1
 
 # Asks the player when there is a newer version, and then replaces the files that are used below. Without a connection it gives up
 # after a few seconds.

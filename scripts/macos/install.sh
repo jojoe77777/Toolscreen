@@ -604,6 +604,10 @@ change_instance() {   # <folder> <on|off>
     modrinth) "$helper" --modrinth "$2" "$instance" "$wrapper" || exit "$(modrinth_status "$?")" ;;
     *) change_json "$instance" "$2" "$kind" ;;
   esac
+  # Like the Windows installer, leave an empty file for the player's commands if possible.
+  if [[ "$2" == on && ! -e "$instance/prelaunch.txt" && ! -L "$instance/prelaunch.txt" ]]; then
+    : >>"$instance/prelaunch.txt" || true
+  fi
   if [[ -d "$target" ]]; then remember_instance "$instance" "$2"; fi
   printf 'Toolscreen is %s for: %s\n' "$2" "$instance"
 }

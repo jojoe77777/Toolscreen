@@ -12,6 +12,10 @@ To uninstall, double-click Toolscreen.app in the instance folder again and click
 
 Before each start of the game, Toolscreen looks for a newer version on GitHub and asks whether you want it.
 
+To run commands before the update check and the game, edit prelaunch.txt in the instance folder.
+Each line runs in a fresh /bin/sh shell from that folder. Blank lines and lines starting with #, ; or // are ignored.
+If a command fails, the launch stops. Review prelaunch.txt before launching a shared instance.
+
 Without the app, in Terminal:   bash Toolscreen.app/Contents/Resources/install.sh --help
 
 If the game does not start with Toolscreen, look for lines with [Toolscreen] in the launcher's log.

@@ -59,6 +59,46 @@ printf '{"launcher":{"enableCommands":true,"wrapperCommand":"C:/w.exe %s"}}' "$p
 [[ "$(json_script | osascript -l JavaScript - "$work/instance.json" "$work/none" "$work/none" "$work/new.json" "$wrapper" on)" == changed-with-backup ]] &&
   grep -q "\"$wrapper\"" "$work/new.json" || fail "ATLauncher keeps the wrapper command of Windows."
 
+# Stand in for the updater and game so we can see the order and what reaches Java on stdin.
+check_prelaunch() (
+  local instance="$work/My instance" tools="$work/tools" updater="$work/tools/Toolscreen.app/Contents/MacOS"
+  mkdir -p "$instance/.minecraft" "$updater"
+  cp "$files/"{toolscreen-wrapper,Toolscreen.dylib,liblogger.dylib} "$tools/"
+  export trace="$work/trace"
+  unset INST_DIR TOOLSCREEN_NO_UPDATE TOOLSCREEN_DISABLE
+  printf '%s\n' '#!/bin/sh' 'echo update >>"$trace"' >"$updater/Toolscreen"
+  cat >"$work/java" <<'SH'
+#!/bin/sh
+if [ "${TOOLSCREEN_CHECK_ONLY:-}" = 1 ]; then echo 'java version "17"'; exit 0; fi
+cat >>"$trace"
+SH
+  chmod +x "$work/java" "$updater/Toolscreen"
+  launch() {
+    : >"$trace"
+    echo game | "$tools/toolscreen-wrapper" "$work/java" 2>"$work/launch.log"
+  }
+  cd "$instance/.minecraft"
+  printf '\357\273\277  echo first >"my file"\r\n\t; skip\r\n # skip\n\n // skip\ncat\ncat "my file" >>"$trace"' >../prelaunch.txt
+  launch
+  [[ "$(cat "$trace")" == $'first\nupdate\ngame' && -f ../"my file" ]] || fail "prelaunch.txt: order, working folder or stdin."
+
+  printf 'echo before >>"$trace"\nexit 9\necho after >>"$trace"\n' >../prelaunch.txt
+  if launch; then fail "A failed command in prelaunch.txt did not stop the launch."; fi
+  [[ "$(cat "$trace")" == before ]] && grep -q 'prelaunch.txt line 2 failed with exit code 9' "$work/launch.log" ||
+    fail "prelaunch.txt: wrong command or exit code."
+  TOOLSCREEN_DISABLE=1 launch
+  [[ "$(cat "$trace")" == game ]] || fail "prelaunch.txt ran with Toolscreen disabled."
+
+  mkdir -p "$work/profiles/minecraft"
+  echo 'echo profile >>"$trace"' >"$work/profiles/minecraft/prelaunch.txt"
+  INST_DIR="$work/profiles/minecraft" TOOLSCREEN_NO_UPDATE=1 launch
+  [[ "$(cat "$trace")" == $'profile\ngame' ]] || fail "prelaunch.txt: INST_DIR or disabled updates."
+  cd "$work/profiles/minecraft"
+  launch
+  [[ "$(cat "$trace")" == $'profile\nupdate\ngame' ]] || fail "prelaunch.txt: profile named minecraft."
+)
+check_prelaunch
+
 cat >"$work/Window.java" <<'JAVA'
 public class Window {
     public static void main(String[] arguments) throws Exception {

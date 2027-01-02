@@ -494,6 +494,7 @@ def check_case(app, home, case, older=None):
 
     def check_on(step):
         now = launcher.commands()
+        expect(f"{step}: prelaunch.txt in the instance folder", (launcher.instance / "prelaunch.txt").is_file(), True)
         expect(f"{step}: ours is the whole wrapper command", now["wrapper"], str(wrapper))
         if is_old_command(now["pre"]):
             problems.append(f"{step}: the pre-launch command of Windows is still there")
@@ -726,6 +727,17 @@ class Troubles:
         subprocess.run(["/usr/bin/chflags", flags[0], *flags[1:]], check=True)
 
     def files_and_folders(self):
+        self.start("prelaunch.txt")
+        game = self.folder / ".minecraft"
+        game.mkdir()
+        commands = self.folder / "prelaunch.txt"
+        self.run(0, "", game)
+        self.expect(commands.is_file() and not commands.read_bytes(), "no empty prelaunch.txt in the instance folder")
+        commands.write_text("echo hello\n")
+        self.run(0)
+        self.run(0, "", "--remove", self.folder)
+        self.expect(commands.read_text() == "echo hello\n", "reinstalling or uninstalling changed prelaunch.txt")
+
         self.refuses("locked in the Finder", 76, "instance.cfg", before=lambda: self.flags("uchg", self.config), after=lambda: self.flags("nouchg", self.config))
         self.refuses("read-only file", 76, "instance.cfg", before=lambda: self.config.chmod(0o444), after=lambda: self.config.chmod(0o644))
         self.refuses("read-only folder", 76, "instance.cfg", before=lambda: self.folder.chmod(0o555), after=lambda: self.folder.chmod(0o755))

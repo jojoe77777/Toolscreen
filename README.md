@@ -69,6 +69,8 @@ If you share an instance, the other player has to run the installer in it too, o
 
 Before each start of the game, Toolscreen looks for a newer version on GitHub and asks whether you want it. To turn that off, set the environment variable `TOOLSCREEN_NO_UPDATE=1` in the instance settings.
 
+To run commands before the update check and the game, edit `prelaunch.txt` in the instance folder. The installer creates it if missing. The wrapper runs each line in order in a fresh `/bin/sh` shell from that folder, even with updates off. Blank lines and lines starting with `#`, `;` or `//` are ignored. If a command fails, the launch stops and the launcher log shows the line number and exit code. Review this file before launching a shared instance. Windows commands may need rewriting for macOS.
+
 The installer copies Toolscreen to `~/.config/toolscreen/dylibs` and sets its own wrapper command in the instance, in place of any other one. Your other commands stay. The old instance file stays next to the new one, with the ending `.before-toolscreen`, and uninstalling brings your wrapper command back.
 
 - **MCSRLauncher:** its own Toolscreen option is for Windows. On macOS, use the installer in the instance folder
