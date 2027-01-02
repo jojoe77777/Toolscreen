@@ -1,6 +1,7 @@
 #include "launchers.h"
 
 #include "install_script.h"
+#include "installer.h"
 
 #import <AppKit/AppKit.h>
 
@@ -86,7 +87,9 @@ std::vector<Launcher> FindLaunchers() {
         NSString* const program = @(path);
         NSString* const name = program.lastPathComponent.lowercaseString;
         if ([name isEqualToString:@"prismlauncher"] || [name isEqualToString:@"multimc"]) {
-            launchers.push_back({ process, program, GetDataFolder(process) });
+            // macOS can unmount the translocated app as soon as the launcher quits.
+            NSString* const original = OriginalURL([NSURL fileURLWithPath:program]).path;
+            launchers.push_back({ process, original, GetDataFolder(process) });
         }
     }
     return launchers;

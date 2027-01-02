@@ -176,17 +176,18 @@ int InstallInto(NSString* folder) {
     return problem.kind == Problem::Kind::None ? 0 : 1;
 }
 
-NSString* GetAppFolder() {
-    NSURL* url = NSBundle.mainBundle.bundleURL;
+NSURL* OriginalURL(NSURL* url) {
     // macOS runs a downloaded app from a random folder until the player has moved it in the Finder. Only the Security framework knows
     // where the app is, and its header does not have these.
     const auto isMoved = reinterpret_cast<Boolean (*)(CFURLRef, bool*, CFErrorRef*)>(dlsym(RTLD_DEFAULT, "SecTranslocateIsTranslocatedURL"));
     const auto getOriginal = reinterpret_cast<CFURLRef (*)(CFURLRef, CFErrorRef*)>(dlsym(RTLD_DEFAULT, "SecTranslocateCreateOriginalPathForURL"));
     bool isTranslocated = false;
     if (isMoved && getOriginal && isMoved((__bridge CFURLRef)url, &isTranslocated, nullptr) && isTranslocated) {
-        if (NSURL* const original = CFBridgingRelease(getOriginal((__bridge CFURLRef)url, nullptr))) { url = original; }
+        if (NSURL* const original = CFBridgingRelease(getOriginal((__bridge CFURLRef)url, nullptr))) { return original; }
     }
-    return url.path.stringByDeletingLastPathComponent;
+    return url;
 }
+
+NSString* GetAppFolder() { return OriginalURL(NSBundle.mainBundle.bundleURL).path.stringByDeletingLastPathComponent; }
 
 } // namespace installer

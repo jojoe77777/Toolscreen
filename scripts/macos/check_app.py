@@ -5,7 +5,8 @@ check_app.py <unpacked package folder> <folder of the test programs> <output fol
 
 With --jar, the player double-clicks the .jar instead of the app, with a different Java each time. It has to contain the same package.
 check_instances.py tests the many states that an instance can be in, without windows. It works in a home folder of its own, with made-up instances, and a server on this Mac stands in for GitHub. With Prism Launcher it
-also checks that the installer closes and reopens it. It closes any Prism Launcher and MultiMC of this user. The program that runs
+also checks that the installer closes and reopens it. Pass a copy opened from Downloads without moving it in Finder to test App Translocation.
+It closes any Prism Launcher and MultiMC of this user. The program that runs
 this needs the Accessibility and Screen Recording permissions.
 """
 import hashlib
@@ -525,6 +526,18 @@ class Check:
             found = subprocess.run(["/usr/bin/pgrep", "-fl", "/prismlauncher --dir"], capture_output=True, text=True).stdout.split(maxsplit=1)
             return found if len(found) == 2 else None
 
+        def finish(window, previous):
+            # Reopening immediately can work even with the wrong path, before macOS unmounts the temporary app.
+            if previous and "/AppTranslocation/" in previous[1]:
+                program = Path(previous[1].split(" --dir ", 1)[0])
+                self.expect(self.wait_for(lambda: not program.exists()), "macOS unmounted the temporary copy of Prism Launcher")
+            self.press(window, "Done")
+            self.expect_end(window, 0)
+            current = self.wait_for(find)
+            self.expect(current and previous and current[0] != previous[0] and current[1].strip().endswith(f"--dir {self.prism_data}")
+                        and self.wait_for(lambda: self.drive("window", current[0])), f"Prism Launcher opens again with the same data folder: {current}")
+            return current
+
         subprocess.run(["/usr/bin/open", "-n", self.prism, "--args", "--dir", self.prism_data], check=True)
         first = self.wait_for(find)
         time.sleep(4)
@@ -532,18 +545,13 @@ class Check:
         self.need_text(window, "Installation completed", 60)
         self.expect(first and not find(), "Prism Launcher is closed")
         self.expect(self.wrapper in self.config("Practice"), "and did not overwrite the change")
-        self.press(window, "Done")
-        self.expect_end(window, 0)
-        second = self.wait_for(find)
-        self.expect(second and second[0] != first[0] and second[1].strip().endswith(f"--dir {self.prism_data}"), f"it opens again: {second}")
+        second = finish(window, first)
         time.sleep(4)
         self.expect(self.wrapper in self.config("Practice"), "and keeps the wrapper command")
         window = self.open_in(self.instances / "Practice")
         self.need_text(window, "Installation completed", 60)
         self.uninstall_from(window)
-        self.press(window, "Done")
-        self.expect_end(window, 0)
-        last = self.wait_for(find)
+        last = finish(window, second)
         self.expect(last and self.wrapper not in self.config("Practice"), "Uninstall opens it again as well")
         if last:
             subprocess.run(["/bin/kill", "-9", last[0]], check=False)
